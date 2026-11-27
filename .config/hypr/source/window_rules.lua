@@ -295,6 +295,14 @@ hl.window_rule({
     center = true
 })
 
+--- Dusky Calculator (pure Rust, self-sizes per Basic/Scientific/Programmer mode) ---
+hl.window_rule({
+    name = "dusky_calculator_window",
+    match = { class = "^(dusky_calculator)$" },
+    float = true,
+    center = true
+})
+
 --- Gnome Camera ---
 hl.window_rule({
     name = "gnome-camera",

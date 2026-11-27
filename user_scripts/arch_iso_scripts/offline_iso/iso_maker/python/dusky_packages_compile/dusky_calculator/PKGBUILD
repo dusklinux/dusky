@@ -1,0 +1,31 @@
+pkgname=dusky_calculator
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Dusky Calculator native Rust calculator for Hyprland'
+arch=('x86_64')
+license=('custom')
+depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd')
+makedepends=('cargo' 'python')
+options=('!debug')
+
+build() {
+  rm -rf "$srcdir/project"
+  cp -aL -- "$DUSKY_PACKAGE_SOURCE" "$srcdir/project"
+  python "$DUSKY_BUILD_RUST" "$srcdir/project" "$srcdir/binary-output/dusky_calculator"
+}
+
+package() {
+  install -Dm755 "$srcdir/binary-output/dusky_calculator" \
+    "$pkgdir/usr/bin/dusky_calculator"
+  install -dm755 "$pkgdir/usr/share/dusky_calculator"
+  python - "$srcdir/project" "$DUSKY_BUILD_RUST" > "$pkgdir/usr/share/dusky_calculator/source.sha256" <<'PY'
+import sys
+from pathlib import Path
+
+project = Path(sys.argv[1])
+sys.path.insert(0, str(Path(sys.argv[2]).resolve().parent))
+from build_rust import shared
+print(shared.source_digest(project, recipe="calculator-native-v1-frozen-tmpfs"))
+PY
+  chmod 0644 "$pkgdir/usr/share/dusky_calculator/source.sha256"
+}

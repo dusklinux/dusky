@@ -5,6 +5,7 @@
 
 packages = [
     "dusky_bluetooth",
+    "dusky_calculator",
     "dusky_calendar",
     "dusky_casts",
     "dusky_center",

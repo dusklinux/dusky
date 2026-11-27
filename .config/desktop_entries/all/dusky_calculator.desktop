@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Dusky Calculator
+GenericName=Calculator
+Comment=Native Wayland calculator with Basic, Scientific, and Programmer modes
+Exec=dusky_calculator
+Icon=accessories-calculator
+Terminal=false
+Categories=Utility;Calculator;
+Keywords=Calculator;Math;Scientific;Programmer;Hex;Binary;Bitwise;dusky;
+StartupNotify=true
+StartupWMClass=dusky_calculator
