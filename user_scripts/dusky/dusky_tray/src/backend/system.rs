@@ -152,6 +152,7 @@ pub struct PanelMonitor {
     pub x: f32,
     pub y: f32,
     pub size: iced_core::Size,
+    pub scale: f32,
 }
 impl PanelMonitor {
     pub fn limit(self) -> iced_core::Size {
@@ -163,6 +164,21 @@ impl PanelMonitor {
         )
     }
 }
+
+/// Normalize a compositor scale to the exact Wayland `wp-fractional-scale-v1`
+/// `1/120` grid, rejecting non-finite or non-positive values.
+pub fn normalize_wayland_scale(raw: f64) -> Option<f32> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let numer = (raw * 120.0).round();
+    if !numer.is_finite() {
+        return None;
+    }
+    let scale = (numer.max(1.0) / 120.0) as f32;
+    (scale.is_finite() && scale > 0.0).then_some(scale)
+}
+
 pub fn panel_monitor() -> Option<PanelMonitor> {
     let response = hyprland_ipc("j/monitors")?;
     let monitors: serde_json::Value = serde_json::from_str(&response).ok()?;
@@ -170,7 +186,7 @@ pub fn panel_monitor() -> Option<PanelMonitor> {
         .as_array()?
         .iter()
         .find(|m| m["focused"].as_bool() == Some(true))?;
-    let scale = monitor["scale"].as_f64()? as f32;
+    let scale = normalize_wayland_scale(monitor["scale"].as_f64()?)?;
     let mut width = monitor["width"].as_f64()? as f32;
     let mut height = monitor["height"].as_f64()? as f32;
     if monitor["transform"].as_u64()? % 2 == 1 {
@@ -180,6 +196,7 @@ pub fn panel_monitor() -> Option<PanelMonitor> {
         x: monitor["x"].as_f64()? as f32,
         y: monitor["y"].as_f64()? as f32,
         size: iced_core::Size::new(width / scale, height / scale),
+        scale,
     })
 }
 pub fn fit_panel(monitor: PanelMonitor, size: iced_core::Size) -> bool {
@@ -4311,5 +4328,39 @@ mod tests {
         assert_eq!(resolve_python3_with(None, &missing), "/usr/bin/python3");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn wayland_scale_normalization_snaps_to_120ths_and_rejects_invalid() {
+        assert_eq!(normalize_wayland_scale(1.0), Some(1.0));
+        assert_eq!(
+            normalize_wayland_scale(1.0666667),
+            Some((128.0_f64 / 120.0) as f32)
+        );
+        assert_eq!(
+            normalize_wayland_scale(1.07),
+            Some((128.0_f64 / 120.0) as f32)
+        );
+        assert_eq!(normalize_wayland_scale(1.25), Some(1.25));
+        assert_eq!(
+            normalize_wayland_scale(1.33),
+            Some((160.0_f64 / 120.0) as f32)
+        );
+        assert_eq!(normalize_wayland_scale(1.5), Some(1.5));
+        assert_eq!(normalize_wayland_scale(2.0), Some(2.0));
+        assert_eq!(
+            normalize_wayland_scale(0.001),
+            Some((1.0_f64 / 120.0) as f32)
+        );
+        for invalid in [
+            0.0,
+            -1.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::MAX,
+        ] {
+            assert_eq!(normalize_wayland_scale(invalid), None, "{invalid:?}");
+        }
     }
 }

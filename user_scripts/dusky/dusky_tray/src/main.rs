@@ -340,6 +340,7 @@ fn main() -> Result<(), iced_winit::Error> {
         eprintln!("Could not determine the focused Hyprland monitor");
         std::process::exit(1);
     };
+    renderer::set_initial_scale(monitor.scale);
     iced_winit::run(TrayProgram(app_config, monitor))
 }
 

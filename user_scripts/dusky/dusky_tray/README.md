@@ -85,7 +85,7 @@ The notification timestamp daemon runs independently.
   wrap. Left, middle, and right mouse commands are supported.
 - Compact 22 × 44 px Wi-Fi / Bluetooth switches and power profile controls retain
   the existing desktop integrations. Click the Wi-Fi icon to open the network TUI,
-  or left-click the Bluetooth icon to open Blueman, independently of their radio switches.
+  or left-click the Bluetooth icon to open the Rust-based Dusky Bluetooth manager, independently of their radio switches.
   Right-click the Bluetooth icon for master Bluetooth recovery: pause proximity
   monitoring, unblock Bluetooth, restart BlueZ, power on detected adapters, then
   restore monitoring only if it was running. Paired-device identities are retained.

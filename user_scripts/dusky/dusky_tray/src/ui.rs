@@ -778,7 +778,7 @@ impl TrayApp {
                 return iced_runtime::exit();
             }
             Message::BluetoothManager => {
-                execute_detached("blueman-manager");
+                execute_detached("~/.local/bin/dusky_bluetooth");
                 return iced_runtime::exit();
             }
             Message::BluetoothRecovery => {
@@ -3340,6 +3340,7 @@ mod tests {
             x: 0.0,
             y: 0.0,
             size: iced_core::Size::new(1280.0, 720.0),
+            scale: 1.0,
         });
         app.window_id = Some(iced_core::window::Id::unique());
         app
