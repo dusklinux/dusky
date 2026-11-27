@@ -208,23 +208,19 @@ fn print_help() {
     println!("Dusky Clock (Rust)");
     println!("Usage: dusky_clock [OPTIONS]\n");
     println!("Options:");
-    println!(" --version, -v Show version and exit");
-    println!(" --daemon Run headless background alarm & timer daemon");
-    println!(" --tab, --view Open to tab: world, alarms, stopwatch, or timers");
-    println!(" --data-dir Override the local persistent storage directory");
-    println!(" --width, -w Set initial window width (min 420)");
-    println!(" --height Set initial window height (min 500)");
-    println!(" --toggle Close an existing instance if running, otherwise launch");
-    println!(" --help, -h Show this help\n");
+    println!("  --version, -v           Show version and exit");
+    println!("  --daemon                Run headless background alarm & timer daemon");
+    println!("  --tab, --view <TAB>     Open to tab: world, alarms, stopwatch, or timers");
+    println!("  --data-dir <PATH>       Override the local persistent storage directory");
+    println!("  --width, -w <PX>        Set initial window width (min 420)");
+    println!("  --height <PX>           Set initial window height (min 500)");
+    println!("  --toggle                Close an existing instance if running, otherwise launch");
+    println!("  --help, -h              Show this help\n");
     println!("Behavior:");
     println!(
-        " Native Wayland/Hyprland clocks app with world clocks, alarms,
-stopwatch, and timers."
+        "  Native Wayland/Hyprland clocks app with world clocks, alarms, stopwatch, and timers."
     );
-    println!(
-        " Re-launching focuses the running instance and optionally switches
-tabs."
-    );
+    println!("  Re-launching focuses the running instance and optionally switches tabs.");
 }
 
 pub fn runtime_dir() -> PathBuf {
