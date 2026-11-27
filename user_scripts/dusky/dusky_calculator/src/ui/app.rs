@@ -268,7 +268,10 @@ impl CalculatorApp {
     }
 
     fn sync_cursor_end(&self) -> Task<Message> {
-        operation::move_cursor_to_end(self.input_id.clone())
+        Task::batch([
+            operation::focus(self.input_id.clone()),
+            operation::move_cursor_to_end(self.input_id.clone()),
+        ])
     }
 
     fn push_history(&mut self, entry: HistoryEntry) {
@@ -286,11 +289,34 @@ impl CalculatorApp {
         }
     }
 
+    fn auto_close_parens(expr: &str) -> String {
+        let mut open = 0usize;
+        let mut close = 0usize;
+        for ch in expr.chars() {
+            match ch {
+                '(' => open += 1,
+                ')' => close += 1,
+                _ => {}
+            }
+        }
+        if open > close {
+            let mut balanced = String::with_capacity(expr.len() + (open - close));
+            balanced.push_str(expr);
+            for _ in 0..(open - close) {
+                balanced.push(')');
+            }
+            balanced
+        } else {
+            expr.to_string()
+        }
+    }
+
     fn evaluate_and_commit(&mut self) -> Task<Message> {
-        let expr = self.expression.trim().to_string();
-        if expr.is_empty() {
+        let raw_expr = self.expression.trim();
+        if raw_expr.is_empty() {
             return Task::none();
         }
+        let expr = Self::auto_close_parens(raw_expr);
 
         match self.mode {
             CalcMode::Basic | CalcMode::Advanced => {
@@ -561,6 +587,9 @@ impl CalculatorApp {
                 Some("r") if self.mode != CalcMode::Programmer => {
                     return self.update(Message::InsertFunction("√("));
                 }
+                Some("i") if self.mode != CalcMode::Programmer => {
+                    return self.update(Message::InsertReciprocal);
+                }
                 _ => {}
             }
         }
@@ -679,6 +708,37 @@ impl CalculatorApp {
                     return self.evaluate_and_commit();
                 }
                 self.snapshot_for_undo();
+                if self.committed_result
+                    && let Some(added) = next.strip_prefix(&self.expression)
+                    && added.chars().count() == 1
+                {
+                    let ch = added.chars().next().unwrap();
+                    let starts_fresh = match self.mode {
+                        CalcMode::Programmer => {
+                            ch == '('
+                                || ch
+                                    .to_ascii_uppercase()
+                                    .to_digit(16)
+                                    .is_some_and(|d| self.base.allows_digit(d))
+                        }
+                        CalcMode::Basic | CalcMode::Advanced => {
+                            ch.is_ascii_digit()
+                                || ch == '.'
+                                || ch == '('
+                                || ch.is_ascii_alphabetic()
+                        }
+                    };
+                    if starts_fresh {
+                        self.expression = if ch == '.' {
+                            "0.".to_string()
+                        } else {
+                            added.to_string()
+                        };
+                        self.committed_result = false;
+                        self.recompute_preview();
+                        return self.sync_cursor_end();
+                    }
+                }
                 self.expression = next;
                 self.committed_result = false;
                 self.recompute_preview();
@@ -690,8 +750,20 @@ impl CalculatorApp {
                     self.expression.clear();
                     self.committed_result = false;
                 }
-                if token == "." && self.expression.is_empty() {
-                    self.expression.push_str("0.");
+                if token == "." {
+                    let tail = self
+                        .expression
+                        .rsplit(|c: char| !c.is_ascii_digit() && c != '.')
+                        .next()
+                        .unwrap_or("");
+                    if tail.contains('.') {
+                        return self.sync_cursor_end();
+                    }
+                    if tail.is_empty() {
+                        self.expression.push_str("0.");
+                    } else {
+                        self.expression.push('.');
+                    }
                 } else {
                     self.expression.push_str(token);
                 }

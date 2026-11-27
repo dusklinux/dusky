@@ -280,17 +280,17 @@ impl AppTheme {
 
     pub fn digit_key_bg(&self) -> Color {
         if self.is_light() {
-            mix(self.card_bg, Color::WHITE, 0.45)
+            mix(self.card_bg, Color::WHITE, 0.55)
         } else {
-            mix(self.card_bg, self.fg, 0.03)
+            mix(self.card_bg, self.fg, 0.065)
         }
     }
 
     pub fn digit_key_hover(&self) -> Color {
         if self.is_light() {
-            mix(self.card_bg, Color::BLACK, 0.05)
+            mix(self.card_bg, Color::BLACK, 0.045)
         } else {
-            mix(self.card_bg, self.fg, 0.09)
+            mix(self.card_bg, self.fg, 0.115)
         }
     }
 
@@ -312,17 +312,17 @@ impl AppTheme {
 
     pub fn function_key_bg(&self) -> Color {
         if self.is_light() {
-            mix(self.bg, Color::BLACK, 0.065)
+            mix(self.bg, Color::BLACK, 0.055)
         } else {
-            mix(self.bg, self.fg, 0.055)
+            mix(self.bg, self.fg, 0.032)
         }
     }
 
     pub fn function_key_hover(&self) -> Color {
         if self.is_light() {
-            mix(self.bg, Color::BLACK, 0.115)
+            mix(self.bg, Color::BLACK, 0.105)
         } else {
-            mix(self.bg, self.fg, 0.115)
+            mix(self.bg, self.fg, 0.085)
         }
     }
 }

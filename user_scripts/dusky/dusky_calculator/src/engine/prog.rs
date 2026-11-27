@@ -29,6 +29,7 @@ enum Token {
     Not,
     Shl,
     Shr,
+    UShr,
     LParen,
     RParen,
 }
@@ -166,9 +167,25 @@ fn tokenize(input: &str, base: NumBase) -> Result<Vec<SpannedToken>, CalcError> 
                 i += 2;
                 Token::Shl
             }
+            '>' if i + 2 < len && bytes[i + 1] == b'>' && bytes[i + 2] == b'>' => {
+                i += 3;
+                Token::UShr
+            }
             '>' if i + 1 < len && bytes[i + 1] == b'>' => {
                 i += 2;
                 Token::Shr
+            }
+            '≪' => {
+                i += ch_len;
+                Token::Shl
+            }
+            '≫' => {
+                i += ch_len;
+                Token::Shr
+            }
+            '⋙' => {
+                i += ch_len;
+                Token::UShr
             }
             '+' => {
                 i += 1;
@@ -190,20 +207,20 @@ fn tokenize(input: &str, base: NumBase) -> Result<Vec<SpannedToken>, CalcError> 
                 i += 1;
                 Token::Mod
             }
-            '&' => {
-                i += 1;
+            '&' | '∧' => {
+                i += ch_len;
                 Token::And
             }
-            '|' => {
-                i += 1;
+            '|' | '∨' => {
+                i += ch_len;
                 Token::Or
             }
-            '^' => {
-                i += 1;
+            '^' | '⊻' => {
+                i += ch_len;
                 Token::Xor
             }
-            '~' => {
-                i += 1;
+            '~' | '¬' => {
+                i += ch_len;
                 Token::Not
             }
             '(' => {
@@ -312,7 +329,7 @@ fn infix_binding_power(token: Token) -> Option<(u8, u8)> {
         Token::Or => Some((OR_L_BP, OR_R_BP)),
         Token::Xor => Some((XOR_L_BP, XOR_R_BP)),
         Token::And => Some((AND_L_BP, AND_R_BP)),
-        Token::Shl | Token::Shr => Some((SHIFT_L_BP, SHIFT_R_BP)),
+        Token::Shl | Token::Shr | Token::UShr => Some((SHIFT_L_BP, SHIFT_R_BP)),
         Token::Plus | Token::Minus => Some((ADD_L_BP, ADD_R_BP)),
         Token::Mul | Token::Div | Token::Mod => Some((MUL_L_BP, MUL_R_BP)),
         _ => None,
@@ -362,6 +379,16 @@ fn apply_binary(op: Token, lhs: u64, rhs: u64, cfg: ProgConfig) -> Result<u64, C
                 0
             } else {
                 ws.truncate(lhs << (rhs as u32))
+            }
+        }
+        Token::UShr => {
+            if cfg.signedness == Signedness::Signed && ws.to_signed(rhs) < 0 {
+                return Err(CalcError::Domain("Negative shift count".into()));
+            }
+            if rhs >= ws.bits() as u64 {
+                0
+            } else {
+                ws.truncate(lhs >> (rhs as u32))
             }
         }
         Token::Shr => match cfg.signedness {

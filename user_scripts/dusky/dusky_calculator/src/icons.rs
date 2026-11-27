@@ -58,6 +58,15 @@ pub fn render_icon<'a, Message: 'static>(
     size: f32,
     color: Color,
 ) -> Element<'a, Message> {
+    render_icon_hover(name, size, color, color)
+}
+
+pub fn render_icon_hover<'a, Message: 'static>(
+    name: &str,
+    size: f32,
+    idle_color: Color,
+    hover_color: Color,
+) -> Element<'a, Message> {
     static CACHE: OnceLock<RwLock<HashMap<Box<str>, svg::Handle>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
 
@@ -76,7 +85,12 @@ pub fn render_icon<'a, Message: 'static>(
     svg(handle)
         .width(size)
         .height(size)
-        .style(move |_, _| svg::Style { color: Some(color) })
+        .style(move |_, status| svg::Style {
+            color: Some(match status {
+                svg::Status::Hovered => hover_color,
+                svg::Status::Idle => idle_color,
+            }),
+        })
         .into()
 }
 

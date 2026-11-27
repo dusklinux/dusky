@@ -9,6 +9,14 @@ use std::time::Duration;
 const TOOLTIP_DELAY: Duration = Duration::from_millis(450);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineTone {
+    Primary,
+    Muted,
+    Accent,
+    DangerMuted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
     Digit,
     Operator,
@@ -68,9 +76,29 @@ pub fn display_card(theme: AppTheme) -> impl Fn(&iced_core::Theme) -> container:
         background: Some(Background::Color(theme.card_bg)),
         text_color: Some(theme.fg),
         border: Border {
-            color: theme.surface_border(),
+            color: mix(
+                theme.bg,
+                theme.border,
+                if theme.is_light() { 0.46 } else { 0.38 },
+            ),
             width: 1.0,
-            radius: 10.0.into(),
+            radius: 12.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, if theme.is_light() { 0.06 } else { 0.22 }),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 10.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn history_well(theme: AppTheme) -> impl Fn(&iced_core::Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(mix(theme.card_bg, theme.bg, 0.38))),
+        border: Border {
+            radius: 8.0.into(),
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -175,6 +203,24 @@ pub fn toast_card(
     }
 }
 
+pub fn toast_dismiss_button(
+    theme: AppTheme,
+) -> impl Fn(&iced_core::Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: match status {
+            button::Status::Hovered => Some(Background::Color(mix(theme.card_bg, theme.fg, 0.08))),
+            button::Status::Pressed => Some(Background::Color(mix(theme.card_bg, theme.fg, 0.14))),
+            _ => None,
+        },
+        text_color: theme.fg,
+        border: Border {
+            radius: 7.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 pub fn segment_button(
     theme: AppTheme,
     selected: bool,
@@ -183,20 +229,20 @@ pub fn segment_button(
         let (bg, fg) = if selected {
             let fill = match status {
                 button::Status::Hovered => theme.accent_hover,
+                button::Status::Pressed => mix(theme.accent, theme.bg, 0.14),
                 _ => theme.accent,
             };
             (Some(Background::Color(fill)), contrasting_fg(fill))
         } else {
-            (
-                match status {
-                    button::Status::Hovered => Some(Background::Color(theme.card_hover)),
-                    button::Status::Pressed => {
-                        Some(Background::Color(mix(theme.card_bg, theme.accent, 0.16)))
-                    }
-                    _ => None,
-                },
-                mix(theme.fg, theme.fg_muted, 0.35),
-            )
+            let (fill, text_col) = match status {
+                button::Status::Hovered => (Some(Background::Color(theme.card_hover)), theme.fg),
+                button::Status::Pressed => (
+                    Some(Background::Color(mix(theme.card_bg, theme.accent, 0.18))),
+                    theme.fg,
+                ),
+                _ => (None, mix(theme.fg, theme.fg_muted, 0.40)),
+            };
+            (fill, text_col)
         };
         button::Style {
             background: bg,
@@ -342,88 +388,103 @@ pub fn keypad_button(
         if matches!(status, button::Status::Disabled) {
             return button::Style {
                 background: Some(Background::Color(mix(theme.bg, theme.card_bg, 0.45))),
-                text_color: mix(theme.bg, theme.fg_muted, 0.30),
+                text_color: mix(theme.bg, theme.fg_muted, 0.28),
                 border: Border {
-                    color: mix(theme.bg, theme.border, 0.16),
+                    color: mix(theme.bg, theme.border, 0.14),
                     width: 1.0,
-                    radius: 8.0.into(),
+                    radius: 9.0.into(),
                 },
                 ..Default::default()
             };
         }
 
+        let rest_hairline = mix(
+            theme.bg,
+            theme.border,
+            if theme.is_light() { 0.30 } else { 0.22 },
+        );
+        let hover_hairline = mix(rest_hairline, theme.accent, 0.38);
+        let press_hairline = mix(rest_hairline, theme.accent, 0.58);
+
         let (bg, fg, border_col) = match kind {
-            KeyKind::Digit => {
-                let fill = match status {
-                    button::Status::Active => theme.digit_key_bg(),
-                    button::Status::Hovered => theme.digit_key_hover(),
-                    button::Status::Pressed => mix(theme.digit_key_hover(), theme.accent, 0.20),
-                    button::Status::Disabled => unreachable!(),
-                };
-                (fill, theme.fg, theme.grid_line())
-            }
+            KeyKind::Digit => match status {
+                button::Status::Active => (theme.digit_key_bg(), theme.fg, rest_hairline),
+                button::Status::Hovered => (theme.digit_key_hover(), theme.fg, hover_hairline),
+                button::Status::Pressed => (
+                    mix(theme.digit_key_hover(), theme.accent, 0.16),
+                    theme.fg,
+                    press_hairline,
+                ),
+                button::Status::Disabled => unreachable!(),
+            },
             KeyKind::Operator => {
-                let fill = match status {
-                    button::Status::Active => theme.operator_key_bg(),
-                    button::Status::Hovered => theme.operator_key_hover(),
-                    button::Status::Pressed => mix(theme.operator_key_hover(), theme.accent, 0.24),
+                let op_rest = mix(theme.card_bg, theme.secondary, 0.28);
+                match status {
+                    button::Status::Active => (theme.operator_key_bg(), theme.fg, op_rest),
+                    button::Status::Hovered => (
+                        theme.operator_key_hover(),
+                        theme.fg,
+                        mix(op_rest, theme.accent, 0.42),
+                    ),
+                    button::Status::Pressed => (
+                        mix(theme.operator_key_hover(), theme.accent, 0.20),
+                        theme.fg,
+                        press_hairline,
+                    ),
                     button::Status::Disabled => unreachable!(),
-                };
-                (fill, theme.fg, mix(theme.card_bg, theme.secondary, 0.32))
+                }
             }
-            KeyKind::Function => {
-                let fill = match status {
-                    button::Status::Active => theme.function_key_bg(),
-                    button::Status::Hovered => theme.function_key_hover(),
-                    button::Status::Pressed => mix(theme.function_key_hover(), theme.accent, 0.22),
-                    button::Status::Disabled => unreachable!(),
-                };
-                (fill, theme.fg, theme.grid_line())
-            }
+            KeyKind::Function => match status {
+                button::Status::Active => (theme.function_key_bg(), theme.fg, rest_hairline),
+                button::Status::Hovered => (theme.function_key_hover(), theme.fg, hover_hairline),
+                button::Status::Pressed => (
+                    mix(theme.function_key_hover(), theme.accent, 0.18),
+                    theme.fg,
+                    press_hairline,
+                ),
+                button::Status::Disabled => unreachable!(),
+            },
             KeyKind::Accent | KeyKind::ToggleActive => {
                 let fill = match status {
                     button::Status::Active => theme.accent,
                     button::Status::Hovered => theme.accent_hover,
-                    button::Status::Pressed => mix(theme.accent, theme.fg, 0.14),
+                    button::Status::Pressed => mix(theme.accent, theme.bg, 0.14),
                     button::Status::Disabled => unreachable!(),
                 };
                 (fill, contrasting_fg(fill), fill)
             }
-            KeyKind::Clear => {
-                let (fill, text_col, b_col) = match status {
-                    button::Status::Active => (
-                        mix(
-                            theme.card_bg,
-                            theme.danger,
-                            if theme.is_light() { 0.16 } else { 0.18 },
-                        ),
-                        if theme.is_light() {
-                            mix(theme.danger_bg, Color::BLACK, 0.10)
-                        } else {
-                            theme.danger
-                        },
-                        mix(theme.card_bg, theme.danger, 0.42),
+            KeyKind::Clear => match status {
+                button::Status::Active => (
+                    mix(
+                        theme.card_bg,
+                        theme.danger,
+                        if theme.is_light() { 0.15 } else { 0.16 },
                     ),
-                    button::Status::Hovered => (
-                        mix(
-                            theme.card_bg,
-                            theme.danger,
-                            if theme.is_light() { 0.26 } else { 0.28 },
-                        ),
-                        if theme.is_light() {
-                            theme.danger_bg
-                        } else {
-                            theme.danger_fg
-                        },
-                        mix(theme.card_bg, theme.danger, 0.65),
+                    if theme.is_light() {
+                        mix(theme.danger_bg, Color::BLACK, 0.10)
+                    } else {
+                        theme.danger
+                    },
+                    mix(theme.card_bg, theme.danger, 0.36),
+                ),
+                button::Status::Hovered => (
+                    mix(
+                        theme.card_bg,
+                        theme.danger,
+                        if theme.is_light() { 0.24 } else { 0.26 },
                     ),
-                    button::Status::Pressed => {
-                        (theme.danger, contrasting_fg(theme.danger), theme.danger)
-                    }
-                    button::Status::Disabled => unreachable!(),
-                };
-                (fill, text_col, b_col)
-            }
+                    if theme.is_light() {
+                        theme.danger_bg
+                    } else {
+                        theme.danger_fg
+                    },
+                    mix(theme.card_bg, theme.danger, 0.62),
+                ),
+                button::Status::Pressed => {
+                    (theme.danger, contrasting_fg(theme.danger), theme.danger)
+                }
+                button::Status::Disabled => unreachable!(),
+            },
         };
 
         button::Style {
@@ -432,7 +493,7 @@ pub fn keypad_button(
             border: Border {
                 color: border_col,
                 width: 1.0,
-                radius: 8.0.into(),
+                radius: 9.0.into(),
             },
             ..Default::default()
         }
@@ -447,24 +508,25 @@ pub fn base_label_button(
         let (bg, fg) = if active {
             let fill = match status {
                 button::Status::Hovered => theme.accent_hover,
+                button::Status::Pressed => mix(theme.accent, theme.bg, 0.14),
                 _ => theme.accent,
             };
             (Some(Background::Color(fill)), contrasting_fg(fill))
         } else {
-            let fill = match status {
-                button::Status::Hovered => Some(Background::Color(theme.card_hover)),
-                button::Status::Pressed => {
-                    Some(Background::Color(mix(theme.card_bg, theme.accent, 0.20)))
-                }
-                _ => None,
-            };
-            (fill, theme.fg_muted)
+            match status {
+                button::Status::Hovered => (Some(Background::Color(theme.card_hover)), theme.fg),
+                button::Status::Pressed => (
+                    Some(Background::Color(mix(theme.card_bg, theme.accent, 0.20))),
+                    theme.fg,
+                ),
+                _ => (None, theme.fg_muted),
+            }
         };
         button::Style {
             background: bg,
             text_color: fg,
             border: Border {
-                radius: 4.0.into(),
+                radius: 5.0.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -474,19 +536,49 @@ pub fn base_label_button(
 
 pub fn subtle_inline_button(
     theme: AppTheme,
-    accent_text: bool,
+    tone: InlineTone,
 ) -> impl Fn(&iced_core::Theme, button::Status) -> button::Style {
     move |_, status| {
+        let hovered_or_pressed =
+            matches!(status, button::Status::Hovered | button::Status::Pressed);
         let background = match status {
-            button::Status::Hovered => Some(Background::Color(theme.card_hover)),
-            button::Status::Pressed => {
-                Some(Background::Color(mix(theme.card_bg, theme.accent, 0.20)))
-            }
+            button::Status::Hovered => Some(Background::Color(match tone {
+                InlineTone::DangerMuted => mix(theme.card_bg, theme.danger, 0.18),
+                _ => theme.card_hover,
+            })),
+            button::Status::Pressed => Some(Background::Color(match tone {
+                InlineTone::DangerMuted => mix(theme.card_bg, theme.danger, 0.28),
+                _ => mix(theme.card_bg, theme.accent, 0.20),
+            })),
             _ => None,
+        };
+        let text_color = match tone {
+            InlineTone::Primary => theme.fg,
+            InlineTone::Muted => {
+                if hovered_or_pressed {
+                    theme.fg
+                } else {
+                    theme.fg_muted
+                }
+            }
+            InlineTone::Accent => {
+                if hovered_or_pressed {
+                    theme.accent_hover
+                } else {
+                    theme.accent
+                }
+            }
+            InlineTone::DangerMuted => {
+                if hovered_or_pressed {
+                    theme.danger
+                } else {
+                    theme.fg_muted
+                }
+            }
         };
         button::Style {
             background,
-            text_color: if accent_text { theme.accent } else { theme.fg },
+            text_color,
             border: Border {
                 radius: 5.0.into(),
                 ..Default::default()
@@ -501,8 +593,7 @@ pub fn expression_input_style(
 ) -> impl Fn(&iced_core::Theme, text_input::Status) -> text_input::Style {
     move |_, status| {
         let border_color = match status {
-            text_input::Status::Focused { .. } => mix(theme.card_bg, theme.accent, 0.55),
-            text_input::Status::Hovered => theme.grid_line(),
+            text_input::Status::Hovered => mix(theme.card_bg, theme.border, 0.28),
             _ => Color::TRANSPARENT,
         };
         text_input::Style {

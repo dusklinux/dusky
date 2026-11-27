@@ -5,7 +5,7 @@
 //! - Crisp Basic, Scientific, and Programmer keypads with narrow-tile reflow
 
 use crate::engine::{CalcMode, NumBase, prog};
-use crate::icons::render_icon;
+use crate::icons::{render_icon, render_icon_hover};
 use crate::theme::AppTheme;
 use crate::ui::Element;
 use crate::ui::app::{CalculatorApp, Message, PreviewState};
@@ -68,11 +68,7 @@ pub fn render(app: &CalculatorApp) -> Element<'_, Message> {
         )
         .padding(Padding::from([6, 12]))
         .on_press(Message::DismissToast(toast.id))
-        .style(move |_, _| button::Style {
-            background: None,
-            text_color: theme.fg,
-            ..Default::default()
-        });
+        .style(style::toast_dismiss_button(theme));
 
         let toast_overlay =
             container(container(toast_pill).style(style::toast_card(theme, toast.kind)))
@@ -179,7 +175,7 @@ fn header_bar(app: &CalculatorApp) -> Element<'_, Message> {
     }
 
     if app.can_undo() {
-        let undo_btn = button(render_icon("undo", 15.0, theme.fg_muted))
+        let undo_btn = button(render_icon_hover("undo", 15.0, theme.fg_muted, theme.fg))
             .padding(Padding::from([5, 6]))
             .on_press(Message::Undo)
             .style(style::icon_button(theme, false));
@@ -192,7 +188,7 @@ fn header_bar(app: &CalculatorApp) -> Element<'_, Message> {
     }
 
     if app.can_redo() {
-        let redo_btn = button(render_icon("redo", 15.0, theme.fg_muted))
+        let redo_btn = button(render_icon_hover("redo", 15.0, theme.fg_muted, theme.fg))
             .padding(Padding::from([5, 6]))
             .on_press(Message::Redo)
             .style(style::icon_button(theme, false));
@@ -209,7 +205,12 @@ fn header_bar(app: &CalculatorApp) -> Element<'_, Message> {
     } else {
         theme.fg_muted
     };
-    let hist_btn = button(render_icon("history", 15.0, hist_color))
+    let hist_hover = if app.history_expanded {
+        theme.accent_hover
+    } else {
+        theme.fg
+    };
+    let hist_btn = button(render_icon_hover("history", 15.0, hist_color, hist_hover))
         .padding(Padding::from([5, 6]))
         .on_press(Message::ToggleHistory)
         .style(style::icon_button(theme, app.history_expanded));
@@ -225,7 +226,12 @@ fn header_bar(app: &CalculatorApp) -> Element<'_, Message> {
     } else {
         theme.muted_fg()
     };
-    let mut copy_btn = button(render_icon("copy", 15.0, copy_color))
+    let copy_hover = if app.has_copyable_result() {
+        theme.fg
+    } else {
+        copy_color
+    };
+    let mut copy_btn = button(render_icon_hover("copy", 15.0, copy_color, copy_hover))
         .padding(Padding::from([5, 6]))
         .style(style::icon_button(theme, false));
     if app.has_copyable_result() {
@@ -238,14 +244,26 @@ fn header_bar(app: &CalculatorApp) -> Element<'_, Message> {
         Position::Bottom,
     ));
 
+    right_controls = right_controls.push(
+        container(space::vertical())
+            .width(Length::Fixed(1.0))
+            .height(Length::Fixed(14.0))
+            .style(style::hairline_rule(theme)),
+    );
+
     let close_msg = app
         .window_id
         .map(Message::CloseRequested)
         .unwrap_or(Message::IpcReceived(crate::IpcCommand::Toggle));
-    let close_btn = button(render_icon("close", 15.0, theme.fg_muted))
-        .padding(Padding::from([5, 6]))
-        .on_press(close_msg)
-        .style(style::close_button(theme));
+    let close_btn = button(render_icon_hover(
+        "close",
+        15.0,
+        theme.fg_muted,
+        theme.danger,
+    ))
+    .padding(Padding::from([5, 6]))
+    .on_press(close_msg)
+    .style(style::close_button(theme));
     right_controls = right_controls.push(style::tooltip(
         theme,
         close_btn,
@@ -302,12 +320,14 @@ fn display_section(app: &CalculatorApp) -> Element<'_, Message> {
             let preview_btn = button(
                 text(format!("= {display}"))
                     .size(17)
-                    .font(style::mono_bold_font())
-                    .color(theme.accent),
+                    .font(style::mono_bold_font()),
             )
             .padding(Padding::from([2, 6]))
             .on_press(Message::CopyResult)
-            .style(style::subtle_inline_button(theme, true));
+            .style(style::subtle_inline_button(
+                theme,
+                style::InlineTone::Accent,
+            ));
             container(style::tooltip(
                 theme,
                 preview_btn,
@@ -323,12 +343,14 @@ fn display_section(app: &CalculatorApp) -> Element<'_, Message> {
             let preview_btn = button(
                 text(format!("= {formatted}"))
                     .size(16)
-                    .font(style::mono_bold_font())
-                    .color(theme.accent),
+                    .font(style::mono_bold_font()),
             )
             .padding(Padding::from([2, 6]))
             .on_press(Message::CopyResult)
-            .style(style::subtle_inline_button(theme, true));
+            .style(style::subtle_inline_button(
+                theme,
+                style::InlineTone::Accent,
+            ));
             container(style::tooltip(
                 theme,
                 preview_btn,
@@ -385,15 +407,18 @@ fn history_drawer(app: &CalculatorApp) -> Element<'_, Message> {
     if !app.history.is_empty() {
         let clear_btn = button(
             row![
-                render_icon("trash", 12.0, theme.fg_muted),
-                text("Clear").size(11).color(theme.fg_muted),
+                render_icon_hover("trash", 12.0, theme.fg_muted, theme.danger),
+                text("Clear").size(11),
             ]
             .spacing(4.0)
             .align_y(Alignment::Center),
         )
         .padding(Padding::from([2, 6]))
         .on_press(Message::ClearHistory)
-        .style(style::subtle_inline_button(theme, false));
+        .style(style::subtle_inline_button(
+            theme,
+            style::InlineTone::DangerMuted,
+        ));
         header = header.push(clear_btn);
     }
 
@@ -409,22 +434,23 @@ fn history_drawer(app: &CalculatorApp) -> Element<'_, Message> {
             let expr_btn = button(
                 text(entry.expression.as_str())
                     .size(12)
-                    .font(style::mono_font())
-                    .color(theme.fg_muted),
+                    .font(style::mono_font()),
             )
             .padding(Padding::from([3, 6]))
             .on_press(Message::ReuseHistoryExpr(idx))
-            .style(style::subtle_inline_button(theme, false));
+            .style(style::subtle_inline_button(theme, style::InlineTone::Muted));
 
             let res_btn = button(
                 text(format!("= {}", entry.display_result))
                     .size(12)
-                    .font(style::mono_bold_font())
-                    .color(theme.accent),
+                    .font(style::mono_bold_font()),
             )
             .padding(Padding::from([3, 6]))
             .on_press(Message::ReuseHistoryResult(idx))
-            .style(style::subtle_inline_button(theme, true));
+            .style(style::subtle_inline_button(
+                theme,
+                style::InlineTone::Accent,
+            ));
 
             rows = rows.push(
                 row![
@@ -452,9 +478,10 @@ fn history_drawer(app: &CalculatorApp) -> Element<'_, Message> {
             .into()
     };
 
-    column![header, list_body]
-        .spacing(4.0)
+    container(column![header, list_body].spacing(4.0).width(Length::Fill))
+        .padding(Padding::from([6, 6]))
         .width(Length::Fill)
+        .style(style::history_well(theme))
         .into()
 }
 
@@ -479,7 +506,6 @@ fn programmer_base_strip(app: &CalculatorApp) -> Element<'_, Message> {
             } else {
                 style::mono_font()
             })
-            .color(if active { theme.fg } else { theme.fg_muted })
             .wrapping(text::Wrapping::WordOrGlyph);
 
         let val_btn = button(
@@ -490,7 +516,14 @@ fn programmer_base_strip(app: &CalculatorApp) -> Element<'_, Message> {
         .width(Length::Fill)
         .padding(Padding::from([3, 6]))
         .on_press(Message::CopyBaseValue(base))
-        .style(style::subtle_inline_button(theme, false));
+        .style(style::subtle_inline_button(
+            theme,
+            if active {
+                style::InlineTone::Primary
+            } else {
+                style::InlineTone::Muted
+            },
+        ));
 
         let base_row = container(
             row![
@@ -507,11 +540,11 @@ fn programmer_base_strip(app: &CalculatorApp) -> Element<'_, Message> {
                     Position::Left,
                 ),
             ]
-            .spacing(6.0)
+            .spacing(2.0)
             .align_y(Alignment::Center)
             .width(Length::Fill),
         )
-        .padding(Padding::from([2, 4]))
+        .padding(Padding::from([1, 3]))
         .width(Length::Fill)
         .style(style::base_row_card(theme, active));
 
@@ -1245,15 +1278,27 @@ fn scientific_keypad(app: &CalculatorApp) -> Element<'_, Message> {
             Some(Message::InsertConstant("e")),
             Some("Euler's Number")
         ),
-        key_btn(
-            theme,
-            "π",
-            16,
-            false,
-            KeyKind::Function,
-            Some(Message::InsertConstant("π")),
-            Some("Pi [Ctrl+P]")
-        ),
+        if inv {
+            key_btn(
+                theme,
+                "2^x",
+                13,
+                false,
+                shifted_kind,
+                Some(Message::InsertFunction("2^(")),
+                Some("Base-2 Exponential"),
+            )
+        } else {
+            key_btn(
+                theme,
+                "x³",
+                15,
+                false,
+                KeyKind::Function,
+                Some(Message::InsertPostfix("³")),
+                Some("Cube"),
+            )
+        },
         key_btn(
             theme,
             "ans",
