@@ -31,3 +31,7 @@ user space:
         aur
         ~/user_scripts/arch_setup_scripts/scripts/package_profiles/aur/updater_packages
 
+
+
+Optional pacakges that can be downlaoded per user preference
+~/user_scripts/arch_setup_scripts/scripts/090_paru_packages_optional.sh
