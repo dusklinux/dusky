@@ -1,5 +1,6 @@
-//! World Clocks tab: local time hero card, offline IANA timezone search,
-//! reorderable world clock cards, and warm first-launch empty state.
+//! World Clocks tab: local time hero card, offline IANA timezone search with
+//! auto-focus & Enter-to-add, Dawn/Day/Dusk/Night phase cues, reorderable
+//! world clock cards, and warm first-launch empty state.
 
 use crate::icons::render_icon;
 use crate::model::format_clock_parts;
@@ -9,8 +10,13 @@ use crate::ui::app::ClockApp;
 use crate::ui::{COMPACT_WIDTH, Element, Message, style};
 use chrono::Timelike;
 use iced_core::alignment::{Horizontal, Vertical};
-use iced_core::{Alignment, Length, Padding};
+use iced_core::widget::Id;
+use iced_core::{Alignment, Background, Border, Length, Padding};
 use iced_widget::{Column, Row, button, container, scrollable, text, text_input, tooltip};
+
+pub fn search_input_id() -> Id {
+    Id::new("world-search-input")
+}
 
 pub fn view(app: &ClockApp) -> Element<'_, Message> {
     let theme = app.theme;
@@ -37,15 +43,11 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         content = content.push(cards);
     }
 
-    scrollable(
-        container(content)
-            .width(Length::Fill)
-            .padding(Padding::from([14, 16])),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(style::clean_scrollable(theme))
-    .into()
+    scrollable(style::centered_page(content, Padding::from([14, 16])))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(style::clean_scrollable(theme))
+        .into()
 }
 
 fn local_hero_card(app: &ClockApp, compact: bool) -> Element<'_, Message> {
@@ -67,10 +69,18 @@ fn local_hero_card(app: &ClockApp, compact: bool) -> Element<'_, Message> {
                 .color(theme.fg),
         )
         .push(
-            text(secs)
-                .size(if compact { 18 } else { 22 })
-                .font(style::mono_font())
-                .color(theme.fg_muted),
+            container(
+                text(secs)
+                    .size(if compact { 18 } else { 22 })
+                    .font(style::mono_font())
+                    .color(theme.fg_muted),
+            )
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: if compact { 3.0 } else { 4.0 },
+                left: 1.0,
+            }),
         );
 
     if let Some(m) = meridiem {
@@ -84,7 +94,7 @@ fn local_hero_card(app: &ClockApp, compact: bool) -> Element<'_, Message> {
             .padding(Padding {
                 top: 0.0,
                 right: 0.0,
-                bottom: 4.0,
+                bottom: if compact { 4.0 } else { 5.0 },
                 left: 6.0,
             }),
         );
@@ -137,7 +147,7 @@ fn local_hero_card(app: &ClockApp, compact: bool) -> Element<'_, Message> {
         if app.world_search_open {
             "Close timezone search (Esc)"
         } else {
-            "Search offline IANA timezones"
+            "Search offline IANA timezones (Ctrl+N)"
         },
         tooltip::Position::Bottom,
     );
@@ -168,7 +178,9 @@ fn search_panel(app: &ClockApp) -> Element<'_, Message> {
                 "Search city, region, or IANA zone (e.g. Tokyo, London, UTC)...",
                 &app.world_search_query,
             )
+            .id(search_input_id())
             .on_input(Message::WorldSearchChanged)
+            .on_submit(Message::SubmitWorldSearch)
             .padding(Padding::from([7, 10]))
             .size(13)
             .width(Length::Fill)
@@ -261,9 +273,9 @@ fn search_panel(app: &ClockApp) -> Element<'_, Message> {
     }
 
     let hint = if app.world_search_query.trim().is_empty() {
-        "Popular timezones (offline IANA database)"
+        "Popular timezones · press Enter to add top match"
     } else {
-        "Matching IANA timezones"
+        "Matching IANA timezones · press Enter to add top match"
     };
 
     let list_view = scrollable(results_col)
@@ -292,12 +304,30 @@ fn zone_card(
     compact: bool,
 ) -> Element<'_, Message> {
     let theme = app.theme;
-    let cue_icon = if snap.is_daytime { "sun" } else { "moon" };
-    let cue_color = if snap.is_daytime {
-        theme.day_cue_color()
-    } else {
-        theme.night_cue_color()
-    };
+    let (phase_bg, phase_fg) = theme.day_phase_colors(snap.day_phase);
+
+    let phase_pill = container(
+        Row::new()
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .push(render_icon(snap.day_phase.icon_name(), 11.0, phase_fg))
+            .push(
+                text(snap.day_phase.label())
+                    .size(10)
+                    .font(style::bold_font())
+                    .color(phase_fg),
+            ),
+    )
+    .padding(Padding::from([2, 7]))
+    .style(move |_| iced_widget::container::Style {
+        background: Some(Background::Color(phase_bg)),
+        border: Border {
+            color: mix(phase_bg, phase_fg, 0.30),
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        ..Default::default()
+    });
 
     let day_bg = if snap.day_relation == "Today" {
         mix(theme.card_bg, theme.fg, 0.08)
@@ -314,6 +344,7 @@ fn zone_card(
         .spacing(6)
         .align_y(Alignment::Center)
         .push(style::badge_pill(snap.day_relation, day_bg, day_fg))
+        .push(phase_pill)
         .push(
             text(snap.offset_relation)
                 .size(12)
@@ -327,12 +358,11 @@ fn zone_card(
         );
 
     let left = Column::new()
-        .spacing(4)
+        .spacing(5)
         .push(
             Row::new()
                 .spacing(7)
                 .align_y(Alignment::Center)
-                .push(render_icon(cue_icon, 14.0, cue_color))
                 .push(
                     text(snap.city)
                         .size(15)
@@ -344,7 +374,7 @@ fn zone_card(
         .push(meta_row);
 
     let mut time_row = Row::new()
-        .spacing(2)
+        .spacing(1)
         .align_y(Alignment::End)
         .push(
             text(snap.time_hm)
@@ -353,10 +383,18 @@ fn zone_card(
                 .color(theme.fg),
         )
         .push(
-            text(format!(":{}", snap.seconds))
-                .size(13)
-                .font(style::mono_font())
-                .color(theme.muted_fg()),
+            container(
+                text(format!(":{}", snap.seconds))
+                    .size(13)
+                    .font(style::mono_font())
+                    .color(theme.muted_fg()),
+            )
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: if compact { 1.5 } else { 2.5 },
+                left: 1.0,
+            }),
         );
 
     if let Some(m) = snap.meridiem {
@@ -370,47 +408,51 @@ fn zone_card(
             .padding(Padding {
                 top: 0.0,
                 right: 0.0,
-                bottom: 2.0,
+                bottom: if compact { 2.0 } else { 3.0 },
                 left: 4.0,
             }),
         );
     }
 
-    let up_btn = style::tooltip(
-        theme,
-        button(render_icon(
-            "chevron_up",
-            13.0,
-            if index > 0 {
-                theme.fg_muted
-            } else {
-                theme.muted_fg()
-            },
-        ))
-        .padding(Padding::from([4, 5]))
-        .style(style::icon_button(theme, false))
-        .on_press_maybe((index > 0).then_some(Message::MoveWorldZoneUp(index))),
-        "Move up",
-        tooltip::Position::Top,
-    );
+    let can_move_up = index > 0;
+    let up_btn_raw = button(render_icon(
+        "chevron_up",
+        13.0,
+        if can_move_up {
+            theme.fg_muted
+        } else {
+            theme.muted_fg()
+        },
+    ))
+    .padding(Padding::from([4, 5]))
+    .style(style::icon_button(theme, false))
+    .on_press_maybe(can_move_up.then_some(Message::MoveWorldZoneUp(index)));
 
-    let down_btn = style::tooltip(
-        theme,
-        button(render_icon(
-            "chevron_down",
-            13.0,
-            if index + 1 < total {
-                theme.fg_muted
-            } else {
-                theme.muted_fg()
-            },
-        ))
-        .padding(Padding::from([4, 5]))
-        .style(style::icon_button(theme, false))
-        .on_press_maybe((index + 1 < total).then_some(Message::MoveWorldZoneDown(index))),
-        "Move down",
-        tooltip::Position::Top,
-    );
+    let up_btn: Element<'_, Message> = if can_move_up {
+        style::tooltip(theme, up_btn_raw, "Move up", tooltip::Position::Top)
+    } else {
+        up_btn_raw.into()
+    };
+
+    let can_move_down = index + 1 < total;
+    let down_btn_raw = button(render_icon(
+        "chevron_down",
+        13.0,
+        if can_move_down {
+            theme.fg_muted
+        } else {
+            theme.muted_fg()
+        },
+    ))
+    .padding(Padding::from([4, 5]))
+    .style(style::icon_button(theme, false))
+    .on_press_maybe(can_move_down.then_some(Message::MoveWorldZoneDown(index)));
+
+    let down_btn: Element<'_, Message> = if can_move_down {
+        style::tooltip(theme, down_btn_raw, "Move down", tooltip::Position::Top)
+    } else {
+        down_btn_raw.into()
+    };
 
     let del_btn = style::tooltip(
         theme,
@@ -460,7 +502,7 @@ fn empty_state(app: &ClockApp) -> Element<'_, Message> {
                     .spacing(5)
                     .align_y(Alignment::Center)
                     .push(render_icon("plus", 12.0, theme.accent))
-                    .push(text(label).size(12).font(style::bold_font()).color(theme.fg)),
+                    .push(text(label).size(12).font(style::bold_font())),
             )
             .padding(Padding::from([6, 10]))
             .style(style::secondary_button(theme))
@@ -472,7 +514,7 @@ fn empty_state(app: &ClockApp) -> Element<'_, Message> {
         Column::new()
             .spacing(10)
             .align_x(Alignment::Center)
-            .push(render_icon("globe", 34.0, theme.accent))
+            .push(style::icon_medallion(theme, "globe", theme.accent))
             .push(
                 text("Track time around the world")
                     .size(16)

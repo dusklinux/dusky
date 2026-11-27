@@ -75,15 +75,15 @@ pub fn timer_completion_banner(app: &ClockApp) -> Element<'_, Message> {
     .padding(Padding::from([8, 12]))
     .style(style::completion_banner(theme));
 
-    container(banner)
-        .width(Length::Fill)
-        .padding(Padding {
+    style::centered_page(
+        banner,
+        Padding {
             top: 8.0,
             right: 16.0,
             bottom: 0.0,
             left: 16.0,
-        })
-        .into()
+        },
+    )
 }
 
 pub fn toast_overlay(app: &ClockApp) -> Element<'_, Message> {
@@ -187,7 +187,7 @@ pub fn ringing_alarm_overlay(app: &ClockApp) -> Element<'_, Message> {
     let mut card_col = Column::new()
         .spacing(12)
         .align_x(Alignment::Center)
-        .push(render_icon("bell", 36.0, theme.tertiary))
+        .push(style::icon_medallion(theme, "bell", theme.tertiary))
         .push(header_badges)
         .push(
             text(time_str)
@@ -209,7 +209,7 @@ pub fn ringing_alarm_overlay(app: &ClockApp) -> Element<'_, Message> {
             button(
                 text(format!("Dismiss All ({total_ringing})"))
                     .size(12)
-                    .color(theme.danger_fg),
+                    .font(style::bold_font()),
             )
             .padding(Padding::from([6, 12]))
             .style(style::danger_button(theme))

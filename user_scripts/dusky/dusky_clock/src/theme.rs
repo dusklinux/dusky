@@ -4,6 +4,7 @@
 //! stat-gated `ThemeStamp` checks so idle ticks cost a single `stat()` syscall
 //! and wallpaper changes re-harmonize the entire UI.
 
+use crate::model::world::DayPhase;
 use iced_core::Color;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -273,6 +274,35 @@ impl AppTheme {
         }
     }
 
+    /// Subtle stepped fill for buttons and controls nested inside cards so they
+    /// stay visually distinct from their parent `card_bg` surface.
+    pub fn control_bg(&self) -> Color {
+        if self.is_light() {
+            mix(self.card_bg, Color::BLACK, 0.038)
+        } else {
+            mix(self.card_bg, self.fg, 0.048)
+        }
+    }
+
+    /// Calibrated hover surface with a clear tonal delta over both `card_bg`
+    /// and `control_bg` in dark and light Matugen palettes.
+    pub fn control_hover(&self) -> Color {
+        if self.is_light() {
+            mix(self.card_bg, Color::BLACK, 0.088)
+        } else {
+            mix(self.card_bg, self.fg, 0.105)
+        }
+    }
+
+    /// Crisp subtle border lift applied to interactive controls on hover.
+    pub fn hover_border(&self) -> Color {
+        mix(
+            self.surface_border(),
+            self.accent,
+            if self.is_light() { 0.44 } else { 0.38 },
+        )
+    }
+
     pub fn grid_line(&self) -> Color {
         mix(self.bg, self.border, if self.is_light() { 0.36 } else { 0.30 })
     }
@@ -299,7 +329,7 @@ impl AppTheme {
 
     pub fn input_bg(&self) -> Color {
         if self.is_light() {
-            mix(self.card_bg, Color::WHITE, 0.55)
+            mix(self.card_bg, Color::BLACK, 0.045)
         } else {
             mix(self.bg, Color::BLACK, 0.28)
         }
@@ -372,11 +402,55 @@ impl AppTheme {
             self.secondary
         }
     }
+
+    /// Returns `(pill_bg, cue_fg)` harmonized with Matugen for Dawn, Day, Dusk, and Night.
+    pub fn day_phase_colors(&self, phase: DayPhase) -> (Color, Color) {
+        let tint_strength = if self.is_light() { 0.18 } else { 0.15 };
+        let fg_adjust = |c: Color| {
+            if self.is_light() {
+                mix(c, Color::BLACK, 0.28)
+            } else {
+                c
+            }
+        };
+
+        match phase {
+            DayPhase::Dawn => {
+                let tone = mix(self.tertiary, self.accent, 0.28);
+                (mix(self.card_bg, tone, tint_strength), fg_adjust(tone))
+            }
+            DayPhase::Day => (
+                mix(self.card_bg, self.tertiary, tint_strength),
+                self.day_cue_color(),
+            ),
+            DayPhase::Dusk => {
+                let tone = mix(self.tertiary, self.secondary, 0.56);
+                (mix(self.card_bg, tone, tint_strength), fg_adjust(tone))
+            }
+            DayPhase::Night => (
+                mix(self.card_bg, self.secondary, tint_strength),
+                self.night_cue_color(),
+            ),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn light_theme_fixture() -> AppTheme {
+        AppTheme {
+            bg: Color::from_rgb8(245, 246, 250),
+            sidebar_bg: Color::from_rgb8(245, 246, 250),
+            surface: Color::from_rgb8(245, 246, 250),
+            card_bg: Color::from_rgb8(255, 255, 255),
+            card_hover: Color::from_rgb8(236, 238, 245),
+            fg: Color::from_rgb8(24, 26, 32),
+            fg_muted: Color::from_rgb8(90, 94, 108),
+            ..AppTheme::default()
+        }
+    }
 
     #[test]
     fn theme_stamp_skips_unchanged_detects_atomic_replace_and_retries_malformed() {
@@ -434,18 +508,39 @@ mod tests {
         assert_eq!(dark.progress_fill(false), dark.accent);
         assert_eq!(dark.progress_fill(true), dark.profiles[0]);
 
-        let light = AppTheme {
-            bg: Color::from_rgb8(245, 246, 250),
-            sidebar_bg: Color::from_rgb8(245, 246, 250),
-            surface: Color::from_rgb8(245, 246, 250),
-            card_bg: Color::from_rgb8(255, 255, 255),
-            card_hover: Color::from_rgb8(236, 238, 245),
-            fg: Color::from_rgb8(24, 26, 32),
-            fg_muted: Color::from_rgb8(90, 94, 108),
-            ..AppTheme::default()
-        };
+        let light = light_theme_fixture();
         assert!(light.is_light());
         assert_ne!(light.chrome_bg(), light.bg);
         assert_ne!(light.progress_track(), light.card_bg);
+    }
+
+    #[test]
+    fn control_hover_and_day_phase_helpers_step_cleanly_in_dark_and_light() {
+        for theme in [AppTheme::default(), light_theme_fixture()] {
+            assert_ne!(theme.control_bg(), theme.card_bg);
+            assert_ne!(theme.control_hover(), theme.control_bg());
+            assert_ne!(theme.hover_border(), theme.surface_border());
+
+            let dark_lum_card = relative_luminance(theme.card_bg);
+            let lum_ctrl = relative_luminance(theme.control_bg());
+            let lum_hover = relative_luminance(theme.control_hover());
+            if theme.is_light() {
+                assert!(lum_hover < lum_ctrl && lum_ctrl < dark_lum_card);
+            } else {
+                assert!(lum_hover > lum_ctrl && lum_ctrl > dark_lum_card);
+            }
+
+            let dawn = theme.day_phase_colors(DayPhase::Dawn);
+            let day = theme.day_phase_colors(DayPhase::Day);
+            let dusk = theme.day_phase_colors(DayPhase::Dusk);
+            let night = theme.day_phase_colors(DayPhase::Night);
+
+            for (bg, fg) in [dawn, day, dusk, night] {
+                assert_ne!(bg, theme.card_bg);
+                assert_ne!(fg, bg);
+            }
+            assert_ne!(day.1, night.1);
+            assert_ne!(dawn.1, dusk.1);
+        }
     }
 }

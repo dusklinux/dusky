@@ -1,51 +1,80 @@
-//! Alarms tab: recurring & one-shot alarms list, snooze status,
-//! warm empty state, and modal create/edit dialog.
+//! Alarms tab: compact next-alarm status bar, clickable recurring & one-shot
+//! alarm cards, snooze & missed cues, warm empty state, and modal create/edit
+//! dialog with snooze presets, sound preview, and duplicate-time warning.
 
 use crate::icons::render_icon;
-use crate::model::alarm::{Alarm, WEEKDAY_LETTER, WEEKDAY_SHORT};
+use crate::model::alarm::{Alarm, SNOOZE_PRESETS, WEEKDAY_LETTER, WEEKDAY_SHORT};
 use crate::model::format_clock_parts;
 use crate::theme::{contrasting_fg, mix};
 use crate::ui::app::ClockApp;
 use crate::ui::{COMPACT_WIDTH, Element, Message, style};
 use iced_core::alignment::{Horizontal, Vertical};
 use iced_core::{Alignment, Length, Padding};
-use iced_widget::{Column, Row, Stack, button, container, mouse_area, opaque, scrollable, text, text_input, tooltip};
+use iced_widget::{
+    Column, Row, Stack, button, container, mouse_area, opaque, scrollable, text, text_input,
+    tooltip,
+};
 
 pub fn view(app: &ClockApp) -> Element<'_, Message> {
     let theme = app.theme;
     let compact = app.window_size.width < COMPACT_WIDTH;
 
     let active_count = app.alarms.active_count();
-    let subtitle = match active_count {
+    let count_label = match active_count {
         0 => "No active alarms".to_string(),
         1 => "1 active alarm".to_string(),
         n => format!("{n} active alarms"),
     };
 
-    let new_btn = button(
-        Row::new()
-            .spacing(6)
-            .align_y(Alignment::Center)
-            .push(render_icon("plus", 14.0, contrasting_fg(theme.accent)))
-            .push(text("New Alarm").size(13).font(style::bold_font())),
-    )
-    .padding(Padding::from([8, 12]))
-    .style(style::primary_button(theme))
-    .on_press(Message::OpenNewAlarm);
+    let next_summary = app.alarms.next_active_summary(app.now_local);
+    let mut status_row = Row::new()
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .push(
+            text(count_label)
+                .size(14)
+                .font(style::bold_font())
+                .color(theme.fg),
+        );
+
+    if let Some(next_text) = next_summary {
+        status_row = status_row.push(style::badge_pill(
+            next_text,
+            mix(theme.card_bg, theme.accent, 0.16),
+            theme.accent,
+        ));
+    }
+
+    let hint_text = if app.alarms.alarms.is_empty() {
+        "Schedule one-shot or recurring weekday alarms"
+    } else {
+        "Click an alarm to edit time, repeat days, or snooze"
+    };
+
+    let new_btn = style::tooltip(
+        theme,
+        button(
+            Row::new()
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .push(render_icon("plus", 14.0, contrasting_fg(theme.accent)))
+                .push(text("New Alarm").size(13).font(style::bold_font())),
+        )
+        .padding(Padding::from([8, 12]))
+        .style(style::primary_button(theme))
+        .on_press(Message::OpenNewAlarm),
+        "Create a new alarm (Ctrl+N)",
+        tooltip::Position::Bottom,
+    );
 
     let toolbar = Row::new()
         .spacing(10)
         .align_y(Alignment::Center)
         .push(
             Column::new()
-                .spacing(2)
-                .push(
-                    text("Alarms")
-                        .size(16)
-                        .font(style::bold_font())
-                        .color(theme.fg),
-                )
-                .push(text(subtitle).size(12).color(theme.fg_muted)),
+                .spacing(3)
+                .push(status_row)
+                .push(text(hint_text).size(12).color(theme.fg_muted)),
         )
         .push(style::h_spacer(Length::Fill))
         .push(new_btn);
@@ -65,20 +94,17 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         body = body.push(cards);
     }
 
-    scrollable(
-        container(body)
-            .width(Length::Fill)
-            .padding(Padding::from([14, 16])),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(style::clean_scrollable(theme))
-    .into()
+    scrollable(style::centered_page(body, Padding::from([14, 16])))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(style::clean_scrollable(theme))
+        .into()
 }
 
 fn alarm_card<'a>(app: &'a ClockApp, alarm: &'a Alarm, compact: bool) -> Element<'a, Message> {
     let theme = app.theme;
-    let is_active = alarm.enabled || alarm.snoozed_until.is_some();
+    let is_snoozed = alarm.snoozed_until.is_some();
+    let is_active = alarm.enabled || is_snoozed;
     let (time_digits, meridiem) = format_clock_parts(alarm.hour, alarm.minute, None, app.use_24h);
 
     let time_color = if is_active {
@@ -125,8 +151,16 @@ fn alarm_card<'a>(app: &'a ClockApp, alarm: &'a Alarm, compact: bool) -> Element
             }),
     );
 
+    if alarm.missed {
+        detail_row = detail_row.push(style::badge_pill(
+            "Missed",
+            mix(theme.card_bg, theme.danger, 0.24),
+            theme.danger,
+        ));
+    }
+
     if let Some(eta) = alarm.next_trigger_summary(app.now_local) {
-        let (bg, fg) = if alarm.snoozed_until.is_some() {
+        let (bg, fg) = if is_snoozed {
             (mix(theme.card_bg, theme.tertiary, 0.22), theme.tertiary)
         } else {
             (mix(theme.card_bg, theme.accent, 0.16), theme.accent)
@@ -152,6 +186,11 @@ fn alarm_card<'a>(app: &'a ClockApp, alarm: &'a Alarm, compact: bool) -> Element
                 12.0,
                 theme.muted_fg(),
             ))
+            .push(
+                text(format!("Snooze {}m", alarm.snooze_minutes))
+                    .size(11)
+                    .color(theme.muted_fg()),
+            )
             .into()
     } else {
         let mut chips = Row::new().spacing(4).align_y(Alignment::Center);
@@ -191,27 +230,43 @@ fn alarm_card<'a>(app: &'a ClockApp, alarm: &'a Alarm, compact: bool) -> Element
                     }),
             );
         }
-        chips = chips.push(style::h_spacer(Length::Fixed(4.0))).push(render_icon(
-            if alarm.sound_enabled {
-                "volume_on"
-            } else {
-                "volume_off"
-            },
-            12.0,
-            theme.muted_fg(),
-        ));
+        chips = chips
+            .push(style::h_spacer(Length::Fixed(4.0)))
+            .push(render_icon(
+                if alarm.sound_enabled {
+                    "volume_on"
+                } else {
+                    "volume_off"
+                },
+                12.0,
+                theme.muted_fg(),
+            ))
+            .push(
+                text(format!("{}m", alarm.snooze_minutes))
+                    .size(11)
+                    .color(theme.muted_fg()),
+            );
         chips.into()
     };
 
-    let left = Column::new()
-        .spacing(5)
-        .push(time_row)
-        .push(detail_row)
-        .push(schedule_row);
+    // Clickable card body sits as a sibling of the right-hand controls so there
+    // are no nested buttons while still offering a crisp Pointer cursor & hover lift.
+    let card_body = button(
+        Column::new()
+            .spacing(5)
+            .width(Length::Fill)
+            .push(time_row)
+            .push(detail_row)
+            .push(schedule_row),
+    )
+    .width(Length::Fill)
+    .padding(Padding::from([6, 8]))
+    .style(style::clickable_card_body(theme))
+    .on_press(Message::OpenEditAlarm(alarm.id.clone()));
 
     let mut controls = Row::new().spacing(6).align_y(Alignment::Center);
 
-    if alarm.snoozed_until.is_some() {
+    if is_snoozed {
         controls = controls.push(style::tooltip(
             theme,
             button(
@@ -228,16 +283,6 @@ fn alarm_card<'a>(app: &'a ClockApp, alarm: &'a Alarm, compact: bool) -> Element
             tooltip::Position::Top,
         ));
     }
-
-    let edit_btn = style::tooltip(
-        theme,
-        button(render_icon("edit", 14.0, theme.fg_muted))
-            .padding(Padding::from([6, 6]))
-            .style(style::icon_button(theme, false))
-            .on_press(Message::OpenEditAlarm(alarm.id.clone())),
-        "Edit alarm",
-        tooltip::Position::Top,
-    );
 
     let del_btn = style::tooltip(
         theme,
@@ -267,23 +312,30 @@ fn alarm_card<'a>(app: &'a ClockApp, alarm: &'a Alarm, compact: bool) -> Element
         tooltip::Position::Top,
     );
 
-    controls = controls.push(edit_btn).push(del_btn).push(toggle_btn);
+    controls = controls.push(del_btn).push(toggle_btn);
 
-    let is_snoozed = alarm.snoozed_until.is_some();
+    let controls_wrap = container(controls).padding(Padding {
+        top: 0.0,
+        right: 6.0,
+        bottom: 0.0,
+        left: 2.0,
+    });
 
+    let is_enabled = alarm.enabled;
     container(
         Row::new()
-            .spacing(12)
+            .spacing(8)
             .align_y(Alignment::Center)
-            .push(left)
-            .push(style::h_spacer(Length::Fill))
-            .push(controls),
+            .push(card_body)
+            .push(controls_wrap),
     )
     .width(Length::Fill)
-    .padding(Padding::from([12, 14]))
+    .padding(Padding::from([6, 6]))
     .style(move |t| {
         if is_snoozed {
             style::accent_card(theme, 11.0)(t)
+        } else if is_enabled {
+            style::active_card(theme, 11.0)(t)
         } else {
             style::flat_card(theme, 11.0)(t)
         }
@@ -308,7 +360,7 @@ fn empty_state(app: &ClockApp) -> Element<'_, Message> {
         Column::new()
             .spacing(10)
             .align_x(Alignment::Center)
-            .push(render_icon("bell", 34.0, theme.accent))
+            .push(style::icon_medallion(theme, "bell", theme.accent))
             .push(
                 text("No alarms scheduled")
                     .size(16)
@@ -437,7 +489,9 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
                     .style(style::toggle_chip(theme, editor.is_pm))
                     .on_press(Message::AlarmSetPm(true)),
             );
-        time_picker = time_picker.push(style::h_spacer(Length::Fixed(4.0))).push(am_pm_col);
+        time_picker = time_picker
+            .push(style::h_spacer(Length::Fixed(4.0)))
+            .push(am_pm_col);
     }
 
     let label_input = text_input("Alarm label (optional)", &editor.label)
@@ -515,6 +569,73 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
         "Repeats on selected days"
     };
 
+    // Snooze duration preset strip.
+    let mut snooze_chips = Row::new().spacing(5).align_y(Alignment::Center);
+    for &mins in SNOOZE_PRESETS {
+        let selected = editor.snooze_minutes == mins;
+        snooze_chips = snooze_chips.push(
+            button(
+                text(format!("{mins}m"))
+                    .size(11)
+                    .font(if selected {
+                        style::mono_bold_font()
+                    } else {
+                        style::mono_font()
+                    })
+                    .width(Length::Fill)
+                    .align_x(Horizontal::Center),
+            )
+            .padding(Padding::from([5, 0]))
+            .width(Length::Fill)
+            .style(style::toggle_chip(theme, selected))
+            .on_press(Message::AlarmSetSnoozeMinutes(mins)),
+        );
+    }
+
+    let snooze_section = Column::new()
+        .spacing(6)
+        .push(
+            Row::new()
+                .align_y(Alignment::Center)
+                .push(
+                    text("Snooze")
+                        .size(12)
+                        .font(style::bold_font())
+                        .color(theme.fg_muted),
+                )
+                .push(style::h_spacer(Length::Fill))
+                .push(
+                    text(format!("{} minutes", editor.snooze_minutes))
+                        .size(11)
+                        .color(theme.muted_fg()),
+                ),
+        )
+        .push(snooze_chips);
+
+    let test_btn = style::tooltip(
+        theme,
+        button(
+            Row::new()
+                .spacing(4)
+                .align_y(Alignment::Center)
+                .push(render_icon(
+                    "play",
+                    10.0,
+                    if editor.sound_enabled {
+                        theme.accent
+                    } else {
+                        theme.muted_fg()
+                    },
+                ))
+                .push(text("Test").size(11).font(style::bold_font())),
+        )
+        .padding(Padding::from([5, 9]))
+        .style(style::secondary_button(theme))
+        .on_press_maybe(editor.sound_enabled.then_some(Message::TestAlarmSound)),
+        "Play a short preview chime",
+        tooltip::Position::Top,
+    );
+
     let sound_row = Row::new()
         .spacing(8)
         .align_y(Alignment::Center)
@@ -529,6 +650,7 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
         ))
         .push(text("Alarm sound").size(13).color(theme.fg))
         .push(style::h_spacer(Length::Fill))
+        .push(test_btn)
         .push(
             button(
                 text(if editor.sound_enabled { "On" } else { "Silent" })
@@ -540,8 +662,16 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
             .on_press(Message::AlarmToggleSound),
         );
 
+    let is_duplicate = editor
+        .resolve_hour_minute(app.use_24h)
+        .ok()
+        .is_some_and(|(h, m)| {
+            app.alarms
+                .has_duplicate_time(h, m, editor.editing_id.as_deref())
+        });
+
     let mut card_col = Column::new()
-        .spacing(12)
+        .spacing(11)
         .push(header)
         .push(
             container(time_picker)
@@ -567,7 +697,27 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
                 .push(days_row)
                 .push(presets_row),
         )
+        .push(snooze_section)
         .push(sound_row);
+
+    if is_duplicate {
+        card_col = card_col.push(
+            container(
+                Row::new()
+                    .spacing(7)
+                    .align_y(Alignment::Center)
+                    .push(render_icon("warning", 14.0, theme.tertiary))
+                    .push(
+                        text("Another alarm is already set for this time")
+                            .size(12)
+                            .color(theme.fg),
+                    ),
+            )
+            .width(Length::Fill)
+            .padding(Padding::from([7, 10]))
+            .style(style::warning_banner(theme)),
+        );
+    }
 
     if let Some(err) = &editor.error {
         card_col = card_col.push(
@@ -578,9 +728,24 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
         );
     }
 
-    let footer = Row::new()
-        .spacing(8)
-        .align_y(Alignment::Center)
+    let mut footer = Row::new().spacing(8).align_y(Alignment::Center);
+
+    if let Some(edit_id) = &editor.editing_id {
+        footer = footer.push(
+            button(
+                Row::new()
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+                    .push(render_icon("trash", 13.0, theme.danger_fg))
+                    .push(text("Delete").size(12).font(style::bold_font())),
+            )
+            .padding(Padding::from([7, 11]))
+            .style(style::danger_button(theme))
+            .on_press(Message::DeleteAlarm(edit_id.clone())),
+        );
+    }
+
+    footer = footer
         .push(style::h_spacer(Length::Fill))
         .push(
             button(text("Cancel").size(13))
@@ -599,7 +764,7 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
 
     let modal_card = opaque(
         container(card_col)
-            .width(Length::Fixed(372.0))
+            .width(Length::Fixed(384.0))
             .padding(Padding::from([16, 18]))
             .style(style::card_surface(theme, 14.0)),
     );

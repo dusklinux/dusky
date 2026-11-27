@@ -1,6 +1,7 @@
-//! Concurrent monotonic countdown timers, quick presets, and completion notices.
+//! Concurrent monotonic countdown timers, quick presets, active-first sorting, and completion notices.
 
 use crate::storage::SavedTimer;
+use chrono::{DateTime, Local, TimeDelta};
 use std::time::{Duration, Instant};
 
 pub const MAX_TIMER_SECS: u64 = 99 * 3600 + 59 * 60 + 59;
@@ -10,6 +11,8 @@ pub const QUICK_PRESETS: &[(&str, u64)] = &[
     ("5m", 5 * 60),
     ("10m", 10 * 60),
     ("15m", 15 * 60),
+    ("30m", 30 * 60),
+    ("1h", 60 * 60),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +28,8 @@ pub struct CountdownTimer {
     pub id: String,
     pub label: String,
     pub initial_duration: Duration,
+    /// Runtime total denominator that expands smoothly when `+1m` extends remaining time past `initial_duration`.
+    effective_total: Duration,
     remaining_paused: Duration,
     pub state: TimerState,
     pub sound_enabled: bool,
@@ -36,6 +41,7 @@ impl CountdownTimer {
             id: uuid::Uuid::new_v4().to_string(),
             label: label.trim().to_string(),
             initial_duration: duration,
+            effective_total: duration,
             remaining_paused: duration,
             state: TimerState::Idle,
             sound_enabled,
@@ -55,6 +61,7 @@ impl CountdownTimer {
             },
             label: saved.label.trim().to_string(),
             initial_duration: duration,
+            effective_total: duration,
             remaining_paused: duration,
             state: TimerState::Idle,
             sound_enabled: saved.sound_enabled,
@@ -74,7 +81,10 @@ impl CountdownTimer {
         if !self.label.is_empty() {
             self.label.clone()
         } else {
-            format!("{} Timer", format_duration_compact(self.initial_duration.as_secs()))
+            format!(
+                "{} Timer",
+                format_duration_compact(self.initial_duration.as_secs())
+            )
         }
     }
 
@@ -98,9 +108,23 @@ impl CountdownTimer {
         }
     }
 
+    /// Projected local wall-clock completion timestamp for a running timer.
+    pub fn projected_end_time(
+        &self,
+        now_instant: Instant,
+        now_local: DateTime<Local>,
+    ) -> Option<DateTime<Local>> {
+        if !self.is_running() {
+            return None;
+        }
+        let rem = self.remaining_at(now_instant);
+        let rem_ms = rem.as_millis().min(i64::MAX as u128) as i64;
+        Some(now_local + TimeDelta::milliseconds(rem_ms))
+    }
+
     /// Elapsed completion progress quantized to `0..=1000` for zero-allocation quad layout.
     pub fn progress_permille_at(&self, now: Instant) -> u16 {
-        let total = self.initial_duration.as_secs_f64();
+        let total = self.effective_total.as_secs_f64();
         if total <= 0.0 {
             return 1000;
         }
@@ -113,6 +137,7 @@ impl CountdownTimer {
         match self.state {
             TimerState::Idle | TimerState::Paused => {
                 let dur = if self.remaining_paused.is_zero() {
+                    self.effective_total = self.initial_duration;
                     self.initial_duration
                 } else {
                     self.remaining_paused
@@ -141,12 +166,46 @@ impl CountdownTimer {
         }
     }
 
+    /// Extends an active (running or paused) countdown by `extra`, capped at `MAX_TIMER_SECS`.
+    pub fn add_time_at(&mut self, extra: Duration, now: Instant) -> bool {
+        if extra.is_zero() {
+            return false;
+        }
+        let max_dur = Duration::from_secs(MAX_TIMER_SECS);
+        match self.state {
+            TimerState::Running { deadline } => {
+                let current_rem = deadline.saturating_duration_since(now);
+                let new_rem = current_rem.saturating_add(extra).min(max_dur);
+                if new_rem == current_rem {
+                    return false;
+                }
+                self.state = TimerState::Running {
+                    deadline: now + new_rem,
+                };
+                self.effective_total = self.effective_total.max(new_rem);
+                true
+            }
+            TimerState::Paused => {
+                let new_rem = self.remaining_paused.saturating_add(extra).min(max_dur);
+                if new_rem == self.remaining_paused {
+                    return false;
+                }
+                self.remaining_paused = new_rem;
+                self.effective_total = self.effective_total.max(new_rem);
+                true
+            }
+            TimerState::Idle | TimerState::Completed => false,
+        }
+    }
+
     pub fn reset(&mut self) {
+        self.effective_total = self.initial_duration;
         self.remaining_paused = self.initial_duration;
         self.state = TimerState::Idle;
     }
 
     pub fn restart_at(&mut self, now: Instant) {
+        self.effective_total = self.initial_duration;
         self.remaining_paused = self.initial_duration;
         self.state = TimerState::Running {
             deadline: now + self.initial_duration,
@@ -223,6 +282,13 @@ impl TimerStore {
         true
     }
 
+    pub fn add_time_at(&mut self, id: &str, extra: Duration, now: Instant) -> bool {
+        let Some(timer) = self.timers.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
+        timer.add_time_at(extra, now)
+    }
+
     pub fn reset(&mut self, id: &str) -> bool {
         let Some(timer) = self.timers.iter_mut().find(|t| t.id == id) else {
             return false;
@@ -287,6 +353,23 @@ impl TimerStore {
             }
         }
         newly_completed
+    }
+
+    /// Returns timer indices ordered for display: Completed first, then Running
+    /// (soonest completion first), then Paused (shortest remaining first), then Idle
+    /// in their stable saved order.
+    pub fn sorted_indices(&self, now: Instant) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.timers.len()).collect();
+        indices.sort_by_key(|&idx| {
+            let timer = &self.timers[idx];
+            match timer.state {
+                TimerState::Completed => (0_u8, Duration::ZERO, idx),
+                TimerState::Running { .. } => (1_u8, timer.remaining_at(now), idx),
+                TimerState::Paused => (2_u8, timer.remaining_at(now), idx),
+                TimerState::Idle => (3_u8, Duration::ZERO, idx),
+            }
+        });
+        indices
     }
 
     pub fn any_running(&self) -> bool {
@@ -366,6 +449,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn quick_presets_include_extended_durations() {
+        assert!(QUICK_PRESETS.contains(&("1m", 60)));
+        assert!(QUICK_PRESETS.contains(&("30m", 30 * 60)));
+        assert!(QUICK_PRESETS.contains(&("1h", 3600)));
+    }
+
+    #[test]
     fn parse_hms_fields_validates_bounds_and_overflow() {
         assert_eq!(
             parse_hms_fields("", "5", "").unwrap(),
@@ -422,11 +512,111 @@ mod tests {
     }
 
     #[test]
-    fn countdown_formatting_ceils_subseconds_when_running() {
+    fn add_time_bumps_running_and_paused_timers_and_reset_restores_initial() {
+        let mut store = TimerStore::default();
+        let t0 = Instant::now();
+        let id = store
+            .add_and_start_at("Coffee".into(), Duration::from_secs(60), true, t0)
+            .unwrap();
+
+        // After 20s (40s left), adding +1m yields 100s remaining and scales effective_total to 100s.
+        let t1 = t0 + Duration::from_secs(20);
+        assert!(store.add_time_at(&id, Duration::from_secs(60), t1));
+        let timer = store.timers.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(timer.remaining_at(t1), Duration::from_secs(100));
+        assert_eq!(timer.initial_duration, Duration::from_secs(60));
+        assert_eq!(timer.progress_permille_at(t1), 0);
+
+        // Pause after 50s -> 50s left -> 50% of 100s effective total.
+        let t2 = t1 + Duration::from_secs(50);
+        assert!(store.toggle_at(&id, t2));
+        let timer = store.timers.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(timer.progress_permille_at(t2), 500);
+
+        // Bump while paused -> 110s remaining, bounded and valid.
+        assert!(store.add_time_at(&id, Duration::from_secs(60), t2));
+        let timer = store.timers.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(timer.remaining_at(t2), Duration::from_secs(110));
+        assert!(timer.progress_permille_at(t2) <= 1000);
+
+        // Reset restores original 60s duration; bumping an idle timer is ignored.
+        assert!(store.reset(&id));
+        assert!(!store.add_time_at(&id, Duration::from_secs(60), t2));
+        let timer = store.timers.iter().find(|t| t.id == id).unwrap();
+        assert_eq!(timer.remaining_at(t2), Duration::from_secs(60));
+
+        // Clamping respects MAX_TIMER_SECS.
+        let max_id = store
+            .add_and_start_at(
+                "Long".into(),
+                Duration::from_secs(MAX_TIMER_SECS - 10),
+                true,
+                t2,
+            )
+            .unwrap();
+        assert!(store.add_time_at(&max_id, Duration::from_secs(60), t2));
+        let max_timer = store.timers.iter().find(|t| t.id == max_id).unwrap();
+        assert_eq!(max_timer.remaining_at(t2), Duration::from_secs(MAX_TIMER_SECS));
+        assert!(!store.add_time_at(&max_id, Duration::from_secs(60), t2));
+    }
+
+    #[test]
+    fn sorted_indices_orders_completed_then_running_then_paused_then_idle() {
+        let t0 = Instant::now();
+        let mut store = TimerStore::from_saved(&[
+            SavedTimer {
+                id: "idle-a".into(),
+                label: "Idle A".into(),
+                duration_secs: 600,
+                sound_enabled: true,
+            },
+            SavedTimer {
+                id: "idle-b".into(),
+                label: "Idle B".into(),
+                duration_secs: 120,
+                sound_enabled: true,
+            },
+        ]);
+
+        let run_long = store
+            .add_and_start_at("Run Long".into(), Duration::from_secs(300), true, t0)
+            .unwrap();
+        let paused_short = store
+            .add_and_start_at("Paused Short".into(), Duration::from_secs(45), true, t0)
+            .unwrap();
+        let run_short = store
+            .add_and_start_at("Run Short".into(), Duration::from_secs(90), true, t0)
+            .unwrap();
+        let done_id = store
+            .add_and_start_at("Done".into(), Duration::from_secs(5), true, t0)
+            .unwrap();
+
+        let t1 = t0 + Duration::from_secs(5);
+        store.toggle_at(&paused_short, t1);
+        store.tick_at(t1);
+
+        let ordered_ids: Vec<&str> = store
+            .sorted_indices(t1)
+            .into_iter()
+            .map(|i| store.timers[i].id.as_str())
+            .collect();
+
         assert_eq!(
-            format_countdown(Duration::from_millis(500), true),
-            "00:01"
+            ordered_ids,
+            vec![
+                done_id.as_str(),
+                run_short.as_str(),
+                run_long.as_str(),
+                paused_short.as_str(),
+                "idle-a",
+                "idle-b",
+            ]
         );
+    }
+
+    #[test]
+    fn countdown_formatting_ceils_subseconds_when_running() {
+        assert_eq!(format_countdown(Duration::from_millis(500), true), "00:01");
         assert_eq!(format_countdown(Duration::ZERO, true), "00:00");
         assert_eq!(
             format_countdown(Duration::from_secs(3665), false),

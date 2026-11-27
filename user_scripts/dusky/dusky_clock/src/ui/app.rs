@@ -128,6 +128,24 @@ impl ClockApp {
                 if self.last_alarm_check_epoch_sec != Some(epoch_sec) {
                     self.last_alarm_check_epoch_sec = Some(epoch_sec);
                     let alarm_res = self.alarms.tick(self.now_local);
+
+                    if !alarm_res.timed_out.is_empty() {
+                        if !self.alarms.any_ringing_with_sound() {
+                            self.alerts.stop_alarm_sound();
+                        }
+                        if alarm_res.timed_out.len() == 1 {
+                            self.show_toast(
+                                ToastKind::Warning,
+                                format!("Alarm '{}' timed out (missed)", alarm_res.timed_out[0].label),
+                            );
+                        } else {
+                            self.show_toast(
+                                ToastKind::Warning,
+                                format!("{} alarms timed out (missed)", alarm_res.timed_out.len()),
+                            );
+                        }
+                    }
+
                     for fired in alarm_res.newly_fired {
                         let time_str =
                             format_clock_time(fired.hour, fired.minute, None, self.use_24h);
@@ -235,10 +253,12 @@ impl ClockApp {
             // ── World Clocks ────────────────────────────────────────────────
             Message::ToggleWorldSearch => {
                 self.world_search_open = !self.world_search_open;
-                if !self.world_search_open {
+                if self.world_search_open {
+                    iced::widget::operation::focus(world::search_input_id())
+                } else {
                     self.world_search_query.clear();
+                    Task::none()
                 }
-                Task::none()
             }
 
             Message::WorldSearchChanged(query) => {
@@ -249,6 +269,23 @@ impl ClockApp {
 
             Message::ClearWorldSearch => {
                 self.world_search_query.clear();
+                iced::widget::operation::focus(world::search_input_id())
+            }
+
+            Message::SubmitWorldSearch => {
+                if let Some(iana) = self.world.first_unadded_match(&self.world_search_query) {
+                    if self.world.add_zone(iana) {
+                        self.world_search_query.clear();
+                        self.world_search_open = false;
+                        self.persist_now();
+                        self.show_toast(
+                            ToastKind::Success,
+                            format!("Added {}", crate::model::world::format_city_name(iana)),
+                        );
+                    }
+                } else if !self.world_search_query.trim().is_empty() {
+                    self.show_toast(ToastKind::Info, "No new matching timezone to add");
+                }
                 Task::none()
             }
 
@@ -308,6 +345,9 @@ impl ClockApp {
 
             Message::CancelAlarmEditor => {
                 self.alarm_editor = None;
+                if !self.alarms.any_ringing_with_sound() {
+                    self.alerts.stop_all_sound();
+                }
                 Task::none()
             }
 
@@ -369,9 +409,31 @@ impl ClockApp {
                 Task::none()
             }
 
+            Message::AlarmSetSnoozeMinutes(mins) => {
+                if let Some(editor) = &mut self.alarm_editor {
+                    editor.snooze_minutes = mins.clamp(1, 120);
+                }
+                Task::none()
+            }
+
             Message::AlarmToggleSound => {
                 if let Some(editor) = &mut self.alarm_editor {
                     editor.sound_enabled = !editor.sound_enabled;
+                    if !editor.sound_enabled && !self.alarms.any_ringing_with_sound() {
+                        self.alerts.stop_all_sound();
+                    }
+                }
+                Task::none()
+            }
+
+            Message::TestAlarmSound => {
+                if !self.sound_enabled {
+                    self.show_toast(ToastKind::Warning, "Global alert sounds are muted");
+                } else if !self.alerts.preview_alarm_sound() {
+                    self.show_toast(
+                        ToastKind::Warning,
+                        "No audio player or alarm sound available",
+                    );
                 }
                 Task::none()
             }
@@ -382,7 +444,8 @@ impl ClockApp {
                 };
                 match editor.resolve_hour_minute(self.use_24h) {
                     Ok((hour, minute)) => {
-                        if let Some(existing_id) = editor.editing_id {
+                        self.now_local = Local::now();
+                        let saved_id = if let Some(existing_id) = editor.editing_id {
                             self.alarms.update(
                                 &existing_id,
                                 editor.label,
@@ -390,19 +453,37 @@ impl ClockApp {
                                 minute,
                                 editor.days,
                                 editor.sound_enabled,
+                                editor.snooze_minutes,
                             );
-                            self.show_toast(ToastKind::Success, "Alarm updated");
+                            let msg = self
+                                .alarms
+                                .alarm_eta_summary(&existing_id, self.now_local)
+                                .map(|eta| format!("Alarm updated · {eta}"))
+                                .unwrap_or_else(|| "Alarm updated".to_string());
+                            self.show_toast(ToastKind::Success, msg);
+                            existing_id
                         } else {
-                            self.alarms.add(
+                            let new_id = self.alarms.add(
                                 editor.label,
                                 hour,
                                 minute,
                                 editor.days,
                                 editor.sound_enabled,
+                                editor.snooze_minutes,
                             );
-                            self.show_toast(ToastKind::Success, "Alarm added");
-                        }
+                            let msg = self
+                                .alarms
+                                .alarm_eta_summary(&new_id, self.now_local)
+                                .map(|eta| format!("Alarm set · {eta}"))
+                                .unwrap_or_else(|| "Alarm added".to_string());
+                            self.show_toast(ToastKind::Success, msg);
+                            new_id
+                        };
+                        let _ = saved_id;
                         self.alarm_editor = None;
+                        if !self.alarms.any_ringing_with_sound() {
+                            self.alerts.stop_all_sound();
+                        }
                         self.persist_now();
                     }
                     Err(msg) => {
@@ -423,7 +504,12 @@ impl ClockApp {
                     .map(|a| !a.enabled);
                 if let Some(enabled) = target_enabled {
                     self.alarms.set_enabled(&id, enabled);
-                    if !self.alarms.any_ringing_with_sound() {
+                    if enabled {
+                        self.now_local = Local::now();
+                        if let Some(eta) = self.alarms.alarm_eta_summary(&id, self.now_local) {
+                            self.show_toast(ToastKind::Info, format!("Alarm set · {eta}"));
+                        }
+                    } else if !self.alarms.any_ringing_with_sound() {
                         self.alerts.stop_alarm_sound();
                     }
                     self.persist_now();
@@ -443,6 +529,14 @@ impl ClockApp {
 
             Message::DeleteAlarm(id) => {
                 if self.alarms.remove(&id) {
+                    if self
+                        .alarm_editor
+                        .as_ref()
+                        .and_then(|ed| ed.editing_id.as_deref())
+                        == Some(id.as_str())
+                    {
+                        self.alarm_editor = None;
+                    }
                     if !self.alarms.any_ringing_with_sound() {
                         self.alerts.stop_alarm_sound();
                     }
@@ -581,6 +675,13 @@ impl ClockApp {
                 Task::none()
             }
 
+            Message::TimerAddMinute(id) => {
+                self.now_instant = Instant::now();
+                self.timers
+                    .add_time_at(&id, Duration::from_secs(60), self.now_instant);
+                Task::none()
+            }
+
             Message::TimerReset(id) => {
                 self.now_instant = Instant::now();
                 self.timers.reset(&id);
@@ -685,6 +786,27 @@ impl ClockApp {
     fn handle_shortcut(&mut self, shortcut: Shortcut) -> Task<Message> {
         match shortcut {
             Shortcut::Quit => self.shutdown_and_exit(),
+            Shortcut::New => {
+                if self.alarm_editor.is_some() || self.alarms.any_ringing() {
+                    return Task::none();
+                }
+                match self.active_tab {
+                    ClockTab::World => {
+                        self.world_search_open = true;
+                        iced::widget::operation::focus(world::search_input_id())
+                    }
+                    ClockTab::Alarms => {
+                        self.now_local = Local::now();
+                        self.alarm_editor = Some(AlarmEditorState::new_default(
+                            self.now_local,
+                            self.use_24h,
+                            self.sound_enabled,
+                        ));
+                        Task::none()
+                    }
+                    ClockTab::Stopwatch | ClockTab::Timers => Task::none(),
+                }
+            }
             Shortcut::Tab(tab) => {
                 if self.alarm_editor.is_none()
                     && !self.alarms.any_ringing()
@@ -704,6 +826,9 @@ impl ClockApp {
                     }
                 } else if self.alarm_editor.is_some() {
                     self.alarm_editor = None;
+                    if !self.alarms.any_ringing_with_sound() {
+                        self.alerts.stop_all_sound();
+                    }
                 } else if self.world_search_open {
                     self.world_search_open = false;
                     self.world_search_query.clear();
@@ -843,7 +968,8 @@ fn handle_runtime_event(
                         "2" => Some(Message::Shortcut(Shortcut::Tab(ClockTab::Alarms))),
                         "3" => Some(Message::Shortcut(Shortcut::Tab(ClockTab::Stopwatch))),
                         "4" => Some(Message::Shortcut(Shortcut::Tab(ClockTab::Timers))),
-                        "q" | "Q" => Some(Message::Shortcut(Shortcut::Quit)),
+                        "n" | "N" => Some(Message::Shortcut(Shortcut::New)),
+                        "q" | "Q" | "w" | "W" => Some(Message::Shortcut(Shortcut::Quit)),
                         _ => None,
                     };
                 }

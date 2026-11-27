@@ -1,20 +1,24 @@
-//! Frameless custom Wayland header bar with window drag, 4-tab switcher,
-//! live activity badges, 12h/24h toggle, sound mute toggle, and close button.
+//! Frameless custom Wayland header bar with a full-bleed window-drag layer,
+//! 4-tab switcher with live activity indicators, 12h/24h toggle, sound mute
+//! toggle, and close button.
 
 use crate::icons::render_icon;
 use crate::model::ClockTab;
 use crate::theme::{contrasting_fg, mix};
 use crate::ui::app::ClockApp;
 use crate::ui::{COMPACT_WIDTH, Element, Message, NARROW_WIDTH, style};
+use iced_core::alignment::Vertical;
 use iced_core::{Alignment, Length, Padding, mouse};
-use iced_widget::{Column, Row, button, container, mouse_area, text, tooltip};
+use iced_widget::{Column, Row, Stack, button, container, mouse_area, text, tooltip};
+
+const HEADER_HEIGHT: f32 = 48.0;
 
 pub fn view(app: &ClockApp) -> Element<'_, Message> {
     let theme = app.theme;
     let compact = app.window_size.width < COMPACT_WIDTH;
     let narrow = app.window_size.width < NARROW_WIDTH;
 
-    // Left brand / drag handle.
+    // Left brand identity (passes pointer events through to the full-bleed drag layer).
     let mut brand_row = Row::new()
         .spacing(7)
         .align_y(Alignment::Center)
@@ -29,19 +33,15 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         );
     }
 
-    let left_drag = mouse_area(
-        container(brand_row)
-            .padding(Padding::from([6, 4]))
-            .align_y(Alignment::Center),
-    )
-    .on_press(Message::DragWindow)
-    .interaction(mouse::Interaction::Grab);
+    let left_brand = container(brand_row)
+        .padding(Padding::from([4, 4]))
+        .align_y(Vertical::Center);
 
     // Center 4-tab segmented switcher with live indicators.
     let mut tabs_row = Row::new().spacing(2).align_y(Alignment::Center);
     for tab in ClockTab::ALL {
         let selected = app.active_tab == tab;
-        let fg = if selected {
+        let icon_fg = if selected {
             contrasting_fg(theme.accent)
         } else {
             mix(theme.fg, theme.fg_muted, 0.35)
@@ -50,9 +50,10 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         let mut content = Row::new()
             .spacing(if narrow { 4 } else { 6 })
             .align_y(Alignment::Center)
-            .push(render_icon(tab.icon_name(), 14.0, fg));
+            .push(render_icon(tab.icon_name(), 14.0, icon_fg));
 
         if !narrow {
+            // Do not hardcode `.color(...)` here so `segment_button` controls hover/active contrast.
             content = content.push(
                 text(tab.label())
                     .size(if compact { 12 } else { 13 })
@@ -60,8 +61,7 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
                         style::bold_font()
                     } else {
                         style::regular_font()
-                    })
-                    .color(fg),
+                    }),
             );
         }
 
@@ -71,7 +71,7 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
 
         let tab_btn = button(content)
             .padding(if narrow {
-                Padding::from([6, 10])
+                Padding::from([5, 10])
             } else if compact {
                 Padding::from([5, 9])
             } else {
@@ -92,35 +92,14 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         .padding(Padding::from([3, 3]))
         .style(style::segmented_track(theme));
 
-    // Flexible draggable space on both sides of the tab switcher.
-    let spacer_left = mouse_area(
-        container(Row::new())
-            .width(Length::Fill)
-            .height(Length::Fixed(32.0)),
-    )
-    .on_press(Message::DragWindow)
-    .interaction(mouse::Interaction::Grab);
-    let spacer_right = mouse_area(
-        container(Row::new())
-            .width(Length::Fill)
-            .height(Length::Fixed(32.0)),
-    )
-    .on_press(Message::DragWindow)
-    .interaction(mouse::Interaction::Grab);
-
     // Right controls: 12h/24h toggle, global sound mute toggle, close button.
     let format_label = if app.use_24h { "24h" } else { "12h" };
     let format_btn = style::tooltip(
         theme,
-        button(
-            text(format_label)
-                .size(12)
-                .font(style::mono_bold_font())
-                .color(if app.use_24h { theme.fg } else { theme.accent }),
-        )
-        .padding(Padding::from([5, 8]))
-        .style(style::icon_button(theme, !app.use_24h))
-        .on_press(Message::Toggle24h),
+        button(text(format_label).size(12).font(style::mono_bold_font()))
+            .padding(Padding::from([5, 8]))
+            .style(style::icon_button(theme, !app.use_24h))
+            .on_press(Message::Toggle24h),
         if app.use_24h {
             "Switch to 12-hour format"
         } else {
@@ -170,18 +149,39 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         .push(sound_btn)
         .push(close_btn);
 
-    let bar = container(
+    // Bottom full-bleed drag layer covers all padding and gaps with `Grab` cursor,
+    // while top-layer interactive buttons naturally capture clicks and show `Pointer`.
+    let drag_backdrop = mouse_area(
+        container(Row::new())
+            .width(Length::Fill)
+            .height(Length::Fill),
+    )
+    .on_press(Message::DragWindow)
+    .interaction(mouse::Interaction::Grab);
+
+    let controls_layer = container(
         Row::new()
             .spacing(8)
             .align_y(Alignment::Center)
-            .push(left_drag)
-            .push(spacer_left)
+            .push(left_brand)
+            .push(style::h_spacer(Length::Fill))
             .push(tab_switcher)
-            .push(spacer_right)
+            .push(style::h_spacer(Length::Fill))
             .push(right_controls),
     )
     .width(Length::Fill)
-    .padding(Padding::from([7, 12]))
+    .height(Length::Fill)
+    .padding(Padding::from([0, 12]))
+    .align_y(Vertical::Center);
+
+    let bar = container(
+        Stack::new()
+            .width(Length::Fill)
+            .height(Length::Fixed(HEADER_HEIGHT))
+            .push(drag_backdrop)
+            .push(controls_layer),
+    )
+    .width(Length::Fill)
     .style(style::header_bar(theme));
 
     let rule = container(Row::new())

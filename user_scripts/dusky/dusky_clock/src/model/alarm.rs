@@ -1,10 +1,12 @@
-//! Recurring and one-shot alarm scheduling, snooze management, and ringing queue.
+//! Recurring and one-shot alarm scheduling, snooze management, ring auto-timeout, and ringing queue.
 
 use crate::storage::{DEFAULT_SNOOZE_MINUTES, SavedAlarm};
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveTime, TimeDelta, TimeZone, Timelike};
 
 pub const WEEKDAY_SHORT: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 pub const WEEKDAY_LETTER: [&str; 7] = ["M", "T", "W", "T", "F", "S", "S"];
+pub const SNOOZE_PRESETS: &[u16] = &[5, DEFAULT_SNOOZE_MINUTES, 10, 15, 30];
+pub const RING_TIMEOUT_MINUTES: i64 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alarm {
@@ -19,6 +21,8 @@ pub struct Alarm {
     pub snooze_minutes: u16,
     pub snoozed_until: Option<DateTime<Local>>,
     pub last_triggered_minute: Option<(NaiveDate, u8, u8)>,
+    /// Runtime-only indicator set when an unattended alarm auto-times out.
+    pub missed: bool,
 }
 
 impl Alarm {
@@ -28,6 +32,7 @@ impl Alarm {
         minute: u8,
         days: [bool; 7],
         sound_enabled: bool,
+        snooze_minutes: u16,
     ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
@@ -37,9 +42,10 @@ impl Alarm {
             days,
             enabled: true,
             sound_enabled,
-            snooze_minutes: DEFAULT_SNOOZE_MINUTES,
+            snooze_minutes: snooze_minutes.clamp(1, 120),
             snoozed_until: None,
             last_triggered_minute: None,
+            missed: false,
         }
     }
 
@@ -59,6 +65,7 @@ impl Alarm {
             snooze_minutes: saved.snooze_minutes.clamp(1, 120),
             snoozed_until: None,
             last_triggered_minute: None,
+            missed: false,
         }
     }
 
@@ -191,11 +198,13 @@ pub struct RingingAlarm {
     pub sound_enabled: bool,
     pub snooze_minutes: u16,
     pub is_snooze_followup: bool,
+    pub ringing_since: DateTime<Local>,
 }
 
 #[derive(Debug, Default)]
 pub struct AlarmTickResult {
     pub newly_fired: Vec<RingingAlarm>,
+    pub timed_out: Vec<RingingAlarm>,
     /// True when one-shot alarm auto-disable mutated persistent state.
     pub state_changed: bool,
 }
@@ -225,7 +234,11 @@ impl AlarmStore {
             a.hour
                 .cmp(&b.hour)
                 .then_with(|| a.minute.cmp(&b.minute))
-                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+                .then_with(|| {
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase())
+                })
                 .then_with(|| a.id.cmp(&b.id))
         });
     }
@@ -237,8 +250,9 @@ impl AlarmStore {
         minute: u8,
         days: [bool; 7],
         sound_enabled: bool,
+        snooze_minutes: u16,
     ) -> String {
-        let alarm = Alarm::new(label, hour, minute, days, sound_enabled);
+        let alarm = Alarm::new(label, hour, minute, days, sound_enabled, snooze_minutes);
         let id = alarm.id.clone();
         self.alarms.push(alarm);
         self.sort_alarms();
@@ -253,6 +267,7 @@ impl AlarmStore {
         minute: u8,
         days: [bool; 7],
         sound_enabled: bool,
+        snooze_minutes: u16,
     ) -> bool {
         let Some(alarm) = self.alarms.iter_mut().find(|a| a.id == id) else {
             return false;
@@ -262,8 +277,10 @@ impl AlarmStore {
         alarm.minute = minute.min(59);
         alarm.days = days;
         alarm.sound_enabled = sound_enabled;
+        alarm.snooze_minutes = snooze_minutes.clamp(1, 120);
         alarm.snoozed_until = None;
         alarm.last_triggered_minute = None;
+        alarm.missed = false;
         self.sort_alarms();
         true
     }
@@ -273,6 +290,7 @@ impl AlarmStore {
             return false;
         };
         alarm.enabled = enabled;
+        alarm.missed = false;
         if !enabled {
             alarm.snoozed_until = None;
             alarm.last_triggered_minute = None;
@@ -288,6 +306,7 @@ impl AlarmStore {
             return false;
         };
         if alarm.snoozed_until.take().is_some() {
+            alarm.missed = false;
             self.ringing.retain(|r| r.alarm_id != id);
             true
         } else {
@@ -302,8 +321,51 @@ impl AlarmStore {
         self.alarms.len() != before
     }
 
+    /// Returns `true` if another alarm (excluding `exclude_id`) already uses `(hour, minute)`.
+    pub fn has_duplicate_time(&self, hour: u8, minute: u8, exclude_id: Option<&str>) -> bool {
+        self.alarms.iter().any(|alarm| {
+            alarm.hour == hour
+                && alarm.minute == minute
+                && exclude_id != Some(alarm.id.as_str())
+        })
+    }
+
+    pub fn alarm_eta_summary(&self, id: &str, now: DateTime<Local>) -> Option<String> {
+        self.alarms
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.next_trigger_summary(now))
+    }
+
+    /// Returns a compact summary of the soonest scheduled or snoozed alarm, e.g. `"Next in 6h 12m"`.
+    pub fn next_active_summary(&self, now: DateTime<Local>) -> Option<String> {
+        let earliest = self
+            .alarms
+            .iter()
+            .filter_map(|alarm| alarm.next_trigger(now))
+            .min()?;
+        let eta = format_eta(earliest.signed_duration_since(now));
+        Some(format!("Next {}", eta.to_ascii_lowercase()))
+    }
+
     pub fn tick(&mut self, now: DateTime<Local>) -> AlarmTickResult {
         let mut result = AlarmTickResult::default();
+        let timeout_delta = TimeDelta::minutes(RING_TIMEOUT_MINUTES);
+
+        // 0. Auto-dismiss any unattended ringing alarms past the ring timeout.
+        let mut still_ringing = Vec::with_capacity(self.ringing.len());
+        for active in self.ringing.drain(..) {
+            if now.signed_duration_since(active.ringing_since) >= timeout_delta {
+                if let Some(alarm) = self.alarms.iter_mut().find(|a| a.id == active.alarm_id) {
+                    alarm.missed = true;
+                }
+                result.timed_out.push(active);
+            } else {
+                still_ringing.push(active);
+            }
+        }
+        self.ringing = still_ringing;
+
         let today = now.date_naive();
         let weekday_idx = today.weekday().num_days_from_monday() as usize;
         let now_hour = now.hour() as u8;
@@ -315,6 +377,7 @@ impl AlarmStore {
                 && now >= snooze_at
             {
                 alarm.snoozed_until = None;
+                alarm.missed = false;
                 let event = RingingAlarm {
                     alarm_id: alarm.id.clone(),
                     label: alarm.display_label().to_string(),
@@ -323,6 +386,7 @@ impl AlarmStore {
                     sound_enabled: alarm.sound_enabled,
                     snooze_minutes: alarm.snooze_minutes,
                     is_snooze_followup: true,
+                    ringing_since: now,
                 };
                 if !self.ringing.iter().any(|r| r.alarm_id == alarm.id) {
                     self.ringing.push(event.clone());
@@ -349,6 +413,7 @@ impl AlarmStore {
 
             alarm.last_triggered_minute = Some(minute_key);
             alarm.snoozed_until = None;
+            alarm.missed = false;
             if one_shot {
                 alarm.enabled = false;
                 result.state_changed = true;
@@ -362,6 +427,7 @@ impl AlarmStore {
                 sound_enabled: alarm.sound_enabled,
                 snooze_minutes: alarm.snooze_minutes,
                 is_snooze_followup: false,
+                ringing_since: now,
             };
             if !self.ringing.iter().any(|r| r.alarm_id == alarm.id) {
                 self.ringing.push(event.clone());
@@ -389,7 +455,10 @@ impl AlarmStore {
         }
     }
 
-    pub fn snooze_current(&mut self, now: DateTime<Local>) -> Option<(RingingAlarm, DateTime<Local>)> {
+    pub fn snooze_current(
+        &mut self,
+        now: DateTime<Local>,
+    ) -> Option<(RingingAlarm, DateTime<Local>)> {
         if self.ringing.is_empty() {
             return None;
         }
@@ -397,6 +466,7 @@ impl AlarmStore {
         let target = now + TimeDelta::minutes(item.snooze_minutes as i64);
         if let Some(alarm) = self.alarms.iter_mut().find(|a| a.id == item.alarm_id) {
             alarm.snoozed_until = Some(target);
+            alarm.missed = false;
         }
         Some((item, target))
     }
@@ -430,9 +500,9 @@ mod tests {
     }
 
     #[test]
-    fn one_shot_alarm_auto_disables_deduplicates_and_supports_snooze() {
+    fn one_shot_alarm_auto_disables_deduplicates_and_supports_custom_snooze() {
         let mut store = AlarmStore::default();
-        let id = store.add("Wake up".into(), 7, 30, [false; 7], true);
+        let id = store.add("Wake up".into(), 7, 30, [false; 7], true, 15);
 
         let before = local_dt(2026, 11, 27, 7, 29, 59);
         assert!(store.tick(before).newly_fired.is_empty());
@@ -449,12 +519,17 @@ mod tests {
         let same_min = local_dt(2026, 11, 27, 7, 30, 45);
         assert!(store.tick(same_min).newly_fired.is_empty());
 
-        // Snooze schedules 9 minutes later even though one-shot disabled itself.
+        // Snooze schedules 15 minutes later even though one-shot disabled itself.
         let (_, snooze_target) = store.snooze_current(same_min).unwrap();
         assert!(!store.any_ringing());
-        assert_eq!(snooze_target, same_min + TimeDelta::minutes(9));
+        assert_eq!(snooze_target, same_min + TimeDelta::minutes(15));
 
-        assert!(store.tick(snooze_target - TimeDelta::seconds(1)).newly_fired.is_empty());
+        assert!(
+            store
+                .tick(snooze_target - TimeDelta::seconds(1))
+                .newly_fired
+                .is_empty()
+        );
         let snooze_res = store.tick(snooze_target);
         assert_eq!(snooze_res.newly_fired.len(), 1);
         assert!(snooze_res.newly_fired[0].is_snooze_followup);
@@ -470,7 +545,14 @@ mod tests {
         let mut store = AlarmStore::default();
         let mut friday_only = [false; 7];
         friday_only[4] = true;
-        store.add("Friday Sync".into(), 10, 0, friday_only, true);
+        store.add(
+            "Friday Sync".into(),
+            10,
+            0,
+            friday_only,
+            true,
+            DEFAULT_SNOOZE_MINUTES,
+        );
 
         let thursday = local_dt(2026, 11, 26, 10, 0, 0);
         assert!(store.tick(thursday).newly_fired.is_empty());
@@ -482,7 +564,63 @@ mod tests {
         assert!(store.alarms[0].enabled);
 
         // Deduplicates within the same minute.
-        assert!(store.tick(local_dt(2026, 11, 27, 10, 0, 50)).newly_fired.is_empty());
+        assert!(
+            store
+                .tick(local_dt(2026, 11, 27, 10, 0, 50))
+                .newly_fired
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn unattended_ringing_alarm_auto_times_out_after_five_minutes_and_marks_missed() {
+        let mut store = AlarmStore::default();
+        let id = store.add("Standup".into(), 9, 0, [false; 7], true, 10);
+
+        let fired_at = local_dt(2026, 11, 27, 9, 0, 0);
+        assert_eq!(store.tick(fired_at).newly_fired.len(), 1);
+        assert!(store.any_ringing());
+        assert!(!store.alarms[0].missed);
+
+        // Just before 5 minutes: still ringing.
+        let before_timeout = fired_at + TimeDelta::minutes(RING_TIMEOUT_MINUTES) - TimeDelta::seconds(1);
+        let res_before = store.tick(before_timeout);
+        assert!(res_before.timed_out.is_empty());
+        assert!(store.any_ringing());
+
+        // At 5 minutes: auto-dismissed and marked missed.
+        let at_timeout = fired_at + TimeDelta::minutes(RING_TIMEOUT_MINUTES);
+        let res_timeout = store.tick(at_timeout);
+        assert_eq!(res_timeout.timed_out.len(), 1);
+        assert_eq!(res_timeout.timed_out[0].alarm_id, id);
+        assert!(!store.any_ringing());
+        assert!(store.alarms[0].missed);
+
+        // Re-enabling clears missed flag.
+        assert!(store.set_enabled(&id, true));
+        assert!(!store.alarms[0].missed);
+    }
+
+    #[test]
+    fn duplicate_time_detection_and_next_active_summary_work() {
+        let mut store = AlarmStore::default();
+        let id1 = store.add("Early".into(), 7, 15, [false; 7], true, 9);
+        let _id2 = store.add("Late".into(), 11, 0, [false; 7], true, 9);
+
+        assert!(store.has_duplicate_time(7, 15, None));
+        assert!(!store.has_duplicate_time(7, 15, Some(&id1)));
+        assert!(store.has_duplicate_time(11, 0, Some(&id1)));
+        assert!(!store.has_duplicate_time(8, 0, None));
+
+        let now = local_dt(2026, 11, 27, 6, 45, 0);
+        assert_eq!(store.next_active_summary(now), Some("Next in 30m".into()));
+        assert_eq!(store.alarm_eta_summary(&id1, now), Some("In 30m".into()));
+
+        store.set_enabled(&id1, false);
+        assert_eq!(
+            store.next_active_summary(now),
+            Some("Next in 4h 15m".into())
+        );
     }
 
     #[test]
@@ -494,6 +632,7 @@ mod tests {
             0,
             [true, true, true, true, true, false, false],
             true,
+            DEFAULT_SNOOZE_MINUTES,
         );
         assert_eq!(store.alarms[0].display_label(), "Alarm");
         assert_eq!(store.alarms[0].repeat_summary(), "Weekdays");

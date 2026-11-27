@@ -12,6 +12,7 @@ pub mod world;
 use crate::IpcCommand;
 use crate::model::ClockTab;
 use crate::model::alarm::Alarm;
+use crate::storage::DEFAULT_SNOOZE_MINUTES;
 use chrono::{DateTime, Local, TimeDelta, Timelike};
 use std::time::Instant;
 
@@ -39,6 +40,7 @@ pub struct Toast {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shortcut {
     Tab(ClockTab),
+    New,
     Quit,
     Escape,
     Space,
@@ -57,6 +59,7 @@ pub struct AlarmEditorState {
     pub is_pm: bool,
     pub days: [bool; 7],
     pub sound_enabled: bool,
+    pub snooze_minutes: u16,
     pub error: Option<String>,
 }
 
@@ -75,6 +78,7 @@ impl AlarmEditorState {
             is_pm: hour >= 12,
             days: [false; 7],
             sound_enabled: default_sound,
+            snooze_minutes: DEFAULT_SNOOZE_MINUTES,
             error: None,
         };
         editor.sync_time_inputs(use_24h);
@@ -92,6 +96,7 @@ impl AlarmEditorState {
             is_pm: alarm.hour >= 12,
             days: alarm.days,
             sound_enabled: alarm.sound_enabled,
+            snooze_minutes: alarm.snooze_minutes.clamp(1, 120),
             error: None,
         };
         editor.sync_time_inputs(use_24h);
@@ -258,6 +263,7 @@ pub enum Message {
     ToggleWorldSearch,
     WorldSearchChanged(String),
     ClearWorldSearch,
+    SubmitWorldSearch,
     AddWorldZone(String),
     RemoveWorldZone(chrono_tz::Tz),
     MoveWorldZoneUp(usize),
@@ -275,7 +281,9 @@ pub enum Message {
     AlarmSetPm(bool),
     AlarmToggleDay(usize),
     AlarmSetPresetDays([bool; 7]),
+    AlarmSetSnoozeMinutes(u16),
     AlarmToggleSound,
+    TestAlarmSound,
     SaveAlarm,
     ToggleAlarmEnabled(String),
     CancelAlarmSnooze(String),
@@ -297,6 +305,7 @@ pub enum Message {
     TimerDraftSecondsChanged(String),
     TimerCreateCustom,
     TimerToggle(String),
+    TimerAddMinute(String),
     TimerReset(String),
     TimerRestart(String),
     TimerToggleSound(String),
@@ -321,6 +330,7 @@ mod tests {
             is_pm: false,
             days: [false; 7],
             sound_enabled: true,
+            snooze_minutes: DEFAULT_SNOOZE_MINUTES,
             error: None,
         };
         editor.sync_time_inputs(false);
@@ -354,6 +364,7 @@ mod tests {
             is_pm: true,
             days: [false; 7],
             sound_enabled: true,
+            snooze_minutes: 15,
             error: None,
         };
         editor.step_minute(1, true);
@@ -364,5 +375,6 @@ mod tests {
 
         editor.step_hour(1, true);
         assert_eq!((editor.hour, editor.minute), (0, 59));
+        assert_eq!(editor.snooze_minutes, 15);
     }
 }

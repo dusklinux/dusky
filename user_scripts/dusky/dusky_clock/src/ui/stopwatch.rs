@@ -1,6 +1,6 @@
 //! Stopwatch tab: high-precision monotonic monospace display, Start/Pause/Lap/Reset
-//! controls with keyboard shortcut hints, and scrollable lap table with
-//! fastest/slowest highlights.
+//! controls with keyboard shortcut hints, active accent hero state, and scrollable
+//! lap table with fastest/slowest highlights.
 
 use crate::icons::render_icon;
 use crate::model::stopwatch::{format_lap_duration, format_stopwatch_parts};
@@ -83,7 +83,8 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         .push(digits_row);
 
     if !app.stopwatch.laps().is_empty() {
-        let current_lap = format_lap_duration(app.stopwatch.current_lap_elapsed_at(app.now_instant));
+        let current_lap =
+            format_lap_duration(app.stopwatch.current_lap_elapsed_at(app.now_instant));
         hero_col = hero_col.push(
             text(format!(
                 "Current lap #{} · {current_lap}",
@@ -120,45 +121,52 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         tooltip::Position::Bottom,
     );
 
-    let lap_btn = style::tooltip(
-        theme,
-        button(
-            Row::new()
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .push(render_icon(
-                    "lap",
-                    14.0,
-                    if running { theme.fg } else { theme.muted_fg() },
-                ))
-                .push(text("Lap").size(13).font(style::bold_font())),
-        )
-        .padding(Padding::from([10, 16]))
-        .style(style::secondary_button(theme))
-        .on_press_maybe(running.then_some(Message::StopwatchLap)),
-        "Record lap split (L)",
-        tooltip::Position::Bottom,
-    );
+    let lap_btn_raw = button(
+        Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(render_icon(
+                "lap",
+                14.0,
+                if running { theme.fg } else { theme.muted_fg() },
+            ))
+            .push(text("Lap").size(13).font(style::bold_font())),
+    )
+    .padding(Padding::from([10, 16]))
+    .style(style::secondary_button(theme))
+    .on_press_maybe(running.then_some(Message::StopwatchLap));
 
-    let reset_btn = style::tooltip(
-        theme,
-        button(
-            Row::new()
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .push(render_icon(
-                    "reset",
-                    14.0,
-                    if !idle { theme.fg } else { theme.muted_fg() },
-                ))
-                .push(text("Reset").size(13).font(style::bold_font())),
+    let lap_btn: Element<'_, Message> = if running {
+        style::tooltip(theme, lap_btn_raw, "Record lap split (L)", tooltip::Position::Bottom)
+    } else {
+        lap_btn_raw.into()
+    };
+
+    let reset_btn_raw = button(
+        Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(render_icon(
+                "reset",
+                14.0,
+                if !idle { theme.fg } else { theme.muted_fg() },
+            ))
+            .push(text("Reset").size(13).font(style::bold_font())),
+    )
+    .padding(Padding::from([10, 16]))
+    .style(style::secondary_button(theme))
+    .on_press_maybe((!idle).then_some(Message::StopwatchReset));
+
+    let reset_btn: Element<'_, Message> = if !idle {
+        style::tooltip(
+            theme,
+            reset_btn_raw,
+            "Reset stopwatch & clear laps (R)",
+            tooltip::Position::Bottom,
         )
-        .padding(Padding::from([10, 16]))
-        .style(style::secondary_button(theme))
-        .on_press_maybe((!idle).then_some(Message::StopwatchReset)),
-        "Reset stopwatch & clear laps (R)",
-        tooltip::Position::Bottom,
-    );
+    } else {
+        reset_btn_raw.into()
+    };
 
     let controls_row = Row::new()
         .spacing(10)
@@ -182,7 +190,13 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
     .width(Length::Fill)
     .padding(Padding::from([22, 18]))
     .align_x(Horizontal::Center)
-    .style(style::flat_card(theme, 12.0));
+    .style(move |t| {
+        if running {
+            style::accent_card(theme, 12.0)(t)
+        } else {
+            style::flat_card(theme, 12.0)(t)
+        }
+    });
 
     let mut page = Column::new()
         .spacing(12)
@@ -195,9 +209,9 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         page = page.push(
             container(
                 Column::new()
-                    .spacing(6)
+                    .spacing(8)
                     .align_x(Alignment::Center)
-                    .push(render_icon("lap", 22.0, theme.muted_fg()))
+                    .push(style::icon_medallion(theme, "lap", theme.muted_fg()))
                     .push(
                         text("No laps recorded yet")
                             .size(13)
@@ -211,7 +225,7 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
                     ),
             )
             .width(Length::Fill)
-            .padding(Padding::from([22, 16]))
+            .padding(Padding::from([24, 16]))
             .align_x(Horizontal::Center)
             .style(style::flat_card(theme, 12.0)),
         );
@@ -219,11 +233,7 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         page = page.push(laps_table(app));
     }
 
-    container(page)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(Padding::from([14, 16]))
-        .into()
+    style::centered_page_fill(page, Padding::from([14, 16]))
 }
 
 fn laps_table(app: &ClockApp) -> Element<'_, Message> {
@@ -293,10 +303,18 @@ fn laps_table(app: &ClockApp) -> Element<'_, Message> {
 
         if is_fastest {
             let c = theme.fastest_lap_color();
-            lap_col = lap_col.push(style::badge_pill("Fastest", mix(theme.card_bg, c, 0.20), c));
+            lap_col = lap_col.push(style::badge_pill(
+                "Fastest",
+                mix(theme.card_bg, c, 0.20),
+                c,
+            ));
         } else if is_slowest {
             let c = theme.slowest_lap_color();
-            lap_col = lap_col.push(style::badge_pill("Slowest", mix(theme.card_bg, c, 0.20), c));
+            lap_col = lap_col.push(style::badge_pill(
+                "Slowest",
+                mix(theme.card_bg, c, 0.20),
+                c,
+            ));
         }
 
         let row_bg = if is_fastest {
@@ -358,10 +376,14 @@ fn laps_table(app: &ClockApp) -> Element<'_, Message> {
             .push(header_row)
             .push(divider)
             .push(
-                scrollable(container(rows).width(Length::Fill).padding(Padding::from([4, 4])))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(style::clean_scrollable(theme)),
+                scrollable(
+                    container(rows)
+                        .width(Length::Fill)
+                        .padding(Padding::from([4, 4])),
+                )
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(style::clean_scrollable(theme)),
             ),
     )
     .width(Length::Fill)

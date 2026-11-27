@@ -119,6 +119,22 @@ impl AlertManager {
         }
     }
 
+    /// Plays a single non-looping alarm preview chime; returns `true` if queued.
+    pub fn preview_alarm_sound(&mut self) -> bool {
+        self.preview_sound_from_candidates(ALARM_SOUND_CANDIDATES)
+    }
+
+    fn preview_sound_from_candidates(&mut self, candidates: &[&str]) -> bool {
+        let Some(sound) = resolve_first_existing_sound(candidates) else {
+            return false;
+        };
+        let Some(worker) = self.ensure_audio_worker() else {
+            return false;
+        };
+        worker.send(AudioCmd::PlayOneShot(sound));
+        true
+    }
+
     pub fn stop_alarm_sound(&mut self) {
         if let Some(worker) = &self.worker {
             worker.send(AudioCmd::StopAlarmLoop);
@@ -240,7 +256,7 @@ fn run_audio_worker(player: AudioPlayer, rx: mpsc::Receiver<AudioCmd>) {
                 kill_and_reap(&mut active_child);
             }
             Ok(AudioCmd::PlayOneShot(path)) => {
-                // Active alarm loop takes priority over a timer completion chime.
+                // Active alarm loop takes priority over a timer completion or preview chime.
                 if looping_sound.is_none() {
                     kill_and_reap(&mut active_child);
                     if let Ok(child) = build_audio_command(&player, &path).spawn() {
@@ -405,5 +421,53 @@ mod tests {
         alerts.reap_notifications();
         alerts.shutdown();
         assert!(alerts.worker.is_none());
+    }
+
+    #[test]
+    fn preview_alarm_sound_handles_missing_candidates_and_mock_worker_playback() {
+        let root = env::temp_dir().join(format!("dusky-clock-preview-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        let missing = root.join("missing.oga");
+        let missing_str = missing.to_string_lossy().into_owned();
+        let mut alerts = AlertManager::new();
+        assert!(!alerts.preview_sound_from_candidates(&[missing_str.as_str()]));
+        assert!(alerts.worker.is_none());
+
+        // Exercise one-shot preview execution through a silent mock player script.
+        let marker = root.join("played.txt");
+        let sound_file = root.join("chime.oga");
+        fs::write(&sound_file, b"mock-audio").unwrap();
+
+        let mock_player = root.join("mock-play");
+        fs::write(
+            &mock_player,
+            format!("#!/bin/sh\nprintf '%s' \"$1\" > \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_player, fs::Permissions::from_mode(0o755)).unwrap();
+
+        alerts.worker = AudioWorker::spawn(AudioPlayer {
+            kind: AudioBackendKind::PwPlay,
+            binary: mock_player,
+        });
+        let sound_str = sound_file.to_string_lossy().into_owned();
+        assert!(alerts.preview_sound_from_candidates(&[sound_str.as_str()]));
+
+        // Wait briefly for the silent mock player to write its argument marker.
+        for _ in 0..40 {
+            if marker.is_file() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            fs::read_to_string(&marker).unwrap_or_default(),
+            sound_str
+        );
+
+        alerts.shutdown();
+        assert!(alerts.worker.is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 }

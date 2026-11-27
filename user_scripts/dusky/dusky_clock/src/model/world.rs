@@ -1,4 +1,4 @@
-//! Offline IANA world clock directory, search ranking, and offset formatting.
+//! Offline IANA world clock directory, search ranking, day-phase cues, and offset formatting.
 //!
 //! Backed entirely by `chrono-tz` (`TZ_VARIANTS`) with zero network calls.
 
@@ -13,6 +13,45 @@ pub const QUICK_ADD_ZONES: &[(&str, &str)] = &[
     ("Europe/London", "London"),
     ("Asia/Tokyo", "Tokyo"),
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DayPhase {
+    Dawn,
+    Day,
+    Dusk,
+    Night,
+}
+
+impl DayPhase {
+    pub fn from_hour(hour: u32) -> Self {
+        match hour % 24 {
+            5..=6 => Self::Dawn,
+            7..=17 => Self::Day,
+            18..=19 => Self::Dusk,
+            _ => Self::Night,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dawn => "Dawn",
+            Self::Day => "Day",
+            Self::Dusk => "Dusk",
+            Self::Night => "Night",
+        }
+    }
+
+    pub fn icon_name(self) -> &'static str {
+        match self {
+            Self::Dawn | Self::Day => "sun",
+            Self::Dusk | Self::Night => "moon",
+        }
+    }
+
+    pub fn is_daytime(self) -> bool {
+        matches!(self, Self::Dawn | Self::Day)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldZone {
@@ -57,7 +96,7 @@ pub struct WorldClockSnapshot {
     pub tz_abbr: String,
     pub day_relation: String,
     pub offset_relation: String,
-    pub is_daytime: bool,
+    pub day_phase: DayPhase,
 }
 
 #[derive(Debug, Clone)]
@@ -207,6 +246,14 @@ impl WorldClockStore {
         ranked.into_iter().take(limit).map(|(_, _, e)| e).collect()
     }
 
+    /// Returns the IANA identifier of the highest-ranked search match not yet added.
+    pub fn first_unadded_match(&self, query: &str) -> Option<&'static str> {
+        self.search(query, 32)
+            .into_iter()
+            .find(|entry| !self.has_zone(entry.tz))
+            .map(|entry| entry.iana)
+    }
+
     pub fn snapshot_all(
         &self,
         local_now: DateTime<Local>,
@@ -214,7 +261,9 @@ impl WorldClockStore {
     ) -> Vec<WorldClockSnapshot> {
         self.zones
             .iter()
-            .map(|zone| snapshot_zone_against(zone.tz, zone.custom_label.as_deref(), local_now, use_24h))
+            .map(|zone| {
+                snapshot_zone_against(zone.tz, zone.custom_label.as_deref(), local_now, use_24h)
+            })
             .collect()
     }
 }
@@ -251,7 +300,7 @@ pub fn snapshot_zone_against<RefTz: TimeZone>(
         tz_abbr: target.format("%Z").to_string(),
         day_relation: format_day_relation(target.date_naive(), reference.date_naive()),
         offset_relation: format_offset_diff(diff_secs),
-        is_daytime: (6..19).contains(&target.hour()),
+        day_phase: DayPhase::from_hour(target.hour()),
     }
 }
 
@@ -339,6 +388,40 @@ mod tests {
     use chrono::Utc;
 
     #[test]
+    fn day_phase_classifies_all_hours_and_metadata() {
+        for hour in 0..=4 {
+            assert_eq!(DayPhase::from_hour(hour), DayPhase::Night);
+        }
+        for hour in 5..=6 {
+            assert_eq!(DayPhase::from_hour(hour), DayPhase::Dawn);
+        }
+        for hour in 7..=17 {
+            assert_eq!(DayPhase::from_hour(hour), DayPhase::Day);
+        }
+        for hour in 18..=19 {
+            assert_eq!(DayPhase::from_hour(hour), DayPhase::Dusk);
+        }
+        for hour in 20..=23 {
+            assert_eq!(DayPhase::from_hour(hour), DayPhase::Night);
+        }
+
+        assert_eq!(DayPhase::Dawn.label(), "Dawn");
+        assert_eq!(DayPhase::Day.label(), "Day");
+        assert_eq!(DayPhase::Dusk.label(), "Dusk");
+        assert_eq!(DayPhase::Night.label(), "Night");
+
+        assert_eq!(DayPhase::Dawn.icon_name(), "sun");
+        assert_eq!(DayPhase::Day.icon_name(), "sun");
+        assert_eq!(DayPhase::Dusk.icon_name(), "moon");
+        assert_eq!(DayPhase::Night.icon_name(), "moon");
+
+        assert!(DayPhase::Dawn.is_daytime());
+        assert!(DayPhase::Day.is_daytime());
+        assert!(!DayPhase::Dusk.is_daytime());
+        assert!(!DayPhase::Night.is_daytime());
+    }
+
+    #[test]
     fn offset_formatting_handles_zero_whole_half_and_subhour_offsets() {
         assert_eq!(format_offset_diff(0), "Same time");
         assert_eq!(format_offset_diff(5 * 3600 + 30 * 60), "+5h 30m");
@@ -350,8 +433,8 @@ mod tests {
     #[test]
     fn day_relation_handles_international_date_line_two_day_gap() {
         // 2026-11-27 10:30 UTC is:
-        // - Pacific/Pago_Pago (UTC-11): 2026-11-26 23:30
-        // - Pacific/Kiritimati (UTC+14): 2026-11-28 00:30 (+2 days from Pago Pago!)
+        // - Pacific/Pago_Pago (UTC-11): 2026-11-26 23:30 (Night)
+        // - Pacific/Kiritimati (UTC+14): 2026-11-28 00:30 (+2 days from Pago Pago, Night)
         let utc_instant = Utc.with_ymd_and_hms(2026, 11, 27, 10, 30, 0).unwrap();
         let pago_pago = utc_instant.with_timezone(&Tz::Pacific__Pago_Pago);
         let kiritimati = utc_instant.with_timezone(&Tz::Pacific__Kiritimati);
@@ -359,19 +442,22 @@ mod tests {
         let snap_forward = snapshot_zone_against(Tz::Pacific__Kiritimati, None, pago_pago, true);
         assert_eq!(snap_forward.offset_relation, "+25h");
         assert_eq!(snap_forward.day_relation, "Sat, Nov 28");
+        assert_eq!(snap_forward.day_phase, DayPhase::Night);
 
         let snap_backward = snapshot_zone_against(Tz::Pacific__Pago_Pago, None, kiritimati, true);
         assert_eq!(snap_backward.offset_relation, "-25h");
         assert_eq!(snap_backward.day_relation, "Thu, Nov 26");
+        assert_eq!(snap_backward.day_phase, DayPhase::Night);
 
         let snap_same = snapshot_zone_against(Tz::UTC, None, utc_instant, true);
         assert_eq!(snap_same.offset_relation, "Same time");
         assert_eq!(snap_same.day_relation, "Today");
+        assert_eq!(snap_same.day_phase, DayPhase::Day);
     }
 
     #[test]
-    fn search_ranks_canonical_cities_first_and_supports_multi_token() {
-        let store = WorldClockStore::from_saved(&[]);
+    fn search_ranks_canonical_cities_first_and_first_unadded_skips_existing() {
+        let mut store = WorldClockStore::from_saved(&[]);
 
         let tokyo = store.search("tokyo", 5);
         assert_eq!(tokyo[0].iana, "Asia/Tokyo");
@@ -384,6 +470,13 @@ mod tests {
 
         let kolkata = store.search("asia kolk", 5);
         assert_eq!(kolkata[0].iana, "Asia/Kolkata");
+
+        assert_eq!(store.first_unadded_match(""), Some("UTC"));
+        assert!(store.add_zone("UTC"));
+        assert_eq!(store.first_unadded_match(""), Some("America/New_York"));
+        assert_eq!(store.first_unadded_match("tokyo"), Some("Asia/Tokyo"));
+        assert!(store.add_zone("Asia/Tokyo"));
+        assert_eq!(store.first_unadded_match("asia/tokyo"), None);
     }
 
     #[test]
