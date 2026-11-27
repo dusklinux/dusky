@@ -869,7 +869,8 @@ mod tests {
         let friday = local_dt(2026, 11, 27, 10, 0, 12);
         let res = store.tick(friday);
         assert_eq!(res.newly_fired.len(), 1);
-        // Recurring firing must report state_changed so last_triggered_minute is persisted. assert!(res.state_changed);
+        // Recurring firing must report state_changed so last_triggered_minute is persisted.
+        assert!(res.state_changed);
         assert!(store.alarms[0].enabled);
 
         // Reloading from persisted state within the same minute must NOT double-fire.

@@ -1043,7 +1043,8 @@ mod tests {
     #[test]
     fn daemon_exits_cleanly_immediately_when_isolated_state_is_idle() {
         let dir = temp_dir("idle-daemon");
-        // With no active alarms or running timers, run_daemon exits Ok(()) immediately. assert!(run_daemon(Some(&dir)).is_ok());
+        // With no active alarms or running timers, run_daemon exits Ok(()) immediately.
+        assert!(run_daemon(Some(&dir)).is_ok());
         assert!(!daemon_socket_path(Some(&dir)).exists());
         let _ = fs::remove_dir_all(&dir);
     }
