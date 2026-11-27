@@ -103,6 +103,7 @@ USER_SERVICES: Final[list[ServiceConfig]] = [
     # Optional / Disabled by Default:
     ServiceConfig("hyprsunset.service", False, "Hyprland blue-light temperature daemon"),
     ServiceConfig("dusky_notif_time.service", False, "Dusky Notification Timestamp Tracking Daemon"),
+    ServiceConfig("dusky_clock.service", False, "Dusky Clock on-demand background alarm & timer daemon"),
 ]
 
 # AUR User Services (User Session Scope - Executed as User)

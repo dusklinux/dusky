@@ -1,10 +1,16 @@
-//! Concurrent monotonic countdown timers, quick presets, active-first sorting, and completion notices.
+//! Concurrent monotonic countdown timers, quick presets, active-first sorting,
+//! completion notices, and wall-clock persistence across close, suspend, and reboot.
 
-use crate::storage::SavedTimer;
+use crate::storage::{self, SavedCompletedTimerNotice, SavedTimer, SavedTimerState};
 use chrono::{DateTime, Local, TimeDelta};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 pub const MAX_TIMER_SECS: u64 = 99 * 3600 + 59 * 60 + 59;
+
+/// Timers that expired while the app/system was down within this window still trigger
+/// a one-time notification and chime; older expirations transition silently to `Completed`.
+pub const TIMER_FRESHNESS_WINDOW_MS: i64 = 15 * 60 * 1000;
 
 pub const QUICK_PRESETS: &[(&str, u64)] = &[
     ("1m", 60),
@@ -33,6 +39,7 @@ pub struct CountdownTimer {
     remaining_paused: Duration,
     pub state: TimerState,
     pub sound_enabled: bool,
+    completed_unix_ms: Option<i64>,
 }
 
 impl CountdownTimer {
@@ -45,36 +52,145 @@ impl CountdownTimer {
             remaining_paused: duration,
             state: TimerState::Idle,
             sound_enabled,
+            completed_unix_ms: None,
         }
     }
 
     pub fn from_saved(saved: &SavedTimer) -> Option<Self> {
+        let now_instant = Instant::now();
+        let now_unix_ms = storage::current_unix_ms();
+        Self::from_persisted(saved, now_instant, now_unix_ms).map(|(timer, _, _)| timer)
+    }
+
+    /// Hydrates a persisted timer against current monotonic and UTC wall-clock time.
+    ///
+    /// Returns `(timer, fresh_completion_to_alert, state_mutated)`.
+    pub fn from_persisted(
+        saved: &SavedTimer,
+        now_instant: Instant,
+        now_unix_ms: i64,
+    ) -> Option<(Self, bool, bool)> {
         if saved.duration_secs == 0 || saved.duration_secs > MAX_TIMER_SECS {
             return None;
         }
-        let duration = Duration::from_secs(saved.duration_secs);
-        Some(Self {
-            id: if saved.id.trim().is_empty() {
-                uuid::Uuid::new_v4().to_string()
-            } else {
-                saved.id.clone()
-            },
-            label: saved.label.trim().to_string(),
-            initial_duration: duration,
-            effective_total: duration,
-            remaining_paused: duration,
-            state: TimerState::Idle,
+        let initial_duration = Duration::from_secs(saved.duration_secs);
+        let mut effective_total = Duration::from_secs(
+            saved
+                .effective_total_secs
+                .unwrap_or(saved.duration_secs)
+                .clamp(saved.duration_secs, MAX_TIMER_SECS),
+        );
+        let id = if saved.id.trim().is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            saved.id.clone()
+        };
+        let label = saved.label.trim().to_string();
+        let max_timer_ms = MAX_TIMER_SECS.saturating_mul(1000);
+
+        let mut fresh_completion = false;
+        let mut state_mutated = false;
+
+        let (state, remaining_paused, completed_unix_ms) = match saved.state {
+            SavedTimerState::Idle => {
+                effective_total = initial_duration;
+                (TimerState::Idle, initial_duration, None)
+            }
+            SavedTimerState::Paused { remaining_ms } => {
+                if remaining_ms == 0 {
+                    effective_total = initial_duration;
+                    state_mutated = true;
+                    (TimerState::Idle, initial_duration, None)
+                } else {
+                    let rem = Duration::from_millis(remaining_ms.min(max_timer_ms));
+                    effective_total = effective_total.max(rem);
+                    (TimerState::Paused, rem, None)
+                }
+            }
+            SavedTimerState::Running { target_unix_ms } => {
+                if now_unix_ms >= target_unix_ms {
+                    let overdue_ms = now_unix_ms.saturating_sub(target_unix_ms);
+                    fresh_completion = overdue_ms <= TIMER_FRESHNESS_WINDOW_MS;
+                    state_mutated = true;
+                    (TimerState::Completed, Duration::ZERO, Some(target_unix_ms))
+                } else {
+                    let rem_ms = (target_unix_ms - now_unix_ms) as u64;
+                    let clamped_ms = rem_ms.min(max_timer_ms);
+                    if clamped_ms != rem_ms {
+                        state_mutated = true;
+                    }
+                    let rem = Duration::from_millis(clamped_ms);
+                    effective_total = effective_total.max(rem);
+                    (
+                        TimerState::Running {
+                            deadline: now_instant + rem,
+                        },
+                        rem,
+                        None,
+                    )
+                }
+            }
+            SavedTimerState::Completed { completed_unix_ms } => (
+                TimerState::Completed,
+                Duration::ZERO,
+                Some(completed_unix_ms),
+            ),
+        };
+
+        let timer = Self {
+            id,
+            label,
+            initial_duration,
+            effective_total,
+            remaining_paused,
+            state,
             sound_enabled: saved.sound_enabled,
-        })
+            completed_unix_ms,
+        };
+
+        Some((timer, fresh_completion, state_mutated))
     }
 
-    pub fn to_saved(&self) -> SavedTimer {
+    pub fn to_saved_at(&self, now_instant: Instant, now_unix_ms: i64) -> SavedTimer {
+        let duration_secs = self.initial_duration.as_secs().max(1);
+        let effective_secs = self.effective_total.as_secs().max(duration_secs);
+        let effective_total_secs = if effective_secs > duration_secs {
+            Some(effective_secs.min(MAX_TIMER_SECS))
+        } else {
+            None
+        };
+
+        let state = match self.state {
+            TimerState::Idle => SavedTimerState::Idle,
+            TimerState::Paused => SavedTimerState::Paused {
+                remaining_ms: self.remaining_paused.as_millis().min(u64::MAX as u128) as u64,
+            },
+            TimerState::Running { deadline } => {
+                let rem_ms = deadline
+                    .saturating_duration_since(now_instant)
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                SavedTimerState::Running {
+                    target_unix_ms: now_unix_ms.saturating_add(rem_ms),
+                }
+            }
+            TimerState::Completed => SavedTimerState::Completed {
+                completed_unix_ms: self.completed_unix_ms.unwrap_or(now_unix_ms),
+            },
+        };
+
         SavedTimer {
             id: self.id.clone(),
             label: self.label.clone(),
-            duration_secs: self.initial_duration.as_secs().max(1),
+            duration_secs,
+            effective_total_secs,
             sound_enabled: self.sound_enabled,
+            state,
         }
+    }
+
+    pub fn to_saved(&self) -> SavedTimer {
+        self.to_saved_at(Instant::now(), storage::current_unix_ms())
     }
 
     pub fn display_label(&self) -> String {
@@ -142,6 +258,7 @@ impl CountdownTimer {
                 } else {
                     self.remaining_paused
                 };
+                self.completed_unix_ms = None;
                 self.state = TimerState::Running {
                     deadline: now + dur,
                 };
@@ -158,9 +275,11 @@ impl CountdownTimer {
             let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 self.remaining_paused = Duration::ZERO;
+                self.completed_unix_ms = Some(storage::current_unix_ms());
                 self.state = TimerState::Completed;
             } else {
                 self.remaining_paused = left;
+                self.completed_unix_ms = None;
                 self.state = TimerState::Paused;
             }
         }
@@ -201,23 +320,26 @@ impl CountdownTimer {
     pub fn reset(&mut self) {
         self.effective_total = self.initial_duration;
         self.remaining_paused = self.initial_duration;
+        self.completed_unix_ms = None;
         self.state = TimerState::Idle;
     }
 
     pub fn restart_at(&mut self, now: Instant) {
         self.effective_total = self.initial_duration;
         self.remaining_paused = self.initial_duration;
+        self.completed_unix_ms = None;
         self.state = TimerState::Running {
             deadline: now + self.initial_duration,
         };
     }
 
     /// Advances running state and returns `true` on the exact `Running -> Completed` edge.
-    pub fn tick_at(&mut self, now: Instant) -> bool {
+    pub fn tick_at(&mut self, now: Instant, now_unix_ms: i64) -> bool {
         if let TimerState::Running { deadline } = self.state
             && now >= deadline
         {
             self.remaining_paused = Duration::ZERO;
+            self.completed_unix_ms = Some(now_unix_ms);
             self.state = TimerState::Completed;
             return true;
         }
@@ -233,6 +355,26 @@ pub struct CompletedTimerNotice {
     pub sound_enabled: bool,
 }
 
+impl CompletedTimerNotice {
+    fn from_saved(saved: &SavedCompletedTimerNotice) -> Self {
+        Self {
+            timer_id: saved.timer_id.clone(),
+            label: saved.label.clone(),
+            initial_secs: saved.initial_secs,
+            sound_enabled: saved.sound_enabled,
+        }
+    }
+
+    fn to_saved(&self) -> SavedCompletedTimerNotice {
+        SavedCompletedTimerNotice {
+            timer_id: self.timer_id.clone(),
+            label: self.label.clone(),
+            initial_secs: self.initial_secs,
+            sound_enabled: self.sound_enabled,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct TimerStore {
     pub timers: Vec<CountdownTimer>,
@@ -241,14 +383,100 @@ pub struct TimerStore {
 
 impl TimerStore {
     pub fn from_saved(saved: &[SavedTimer]) -> Self {
-        Self {
-            timers: saved.iter().filter_map(CountdownTimer::from_saved).collect(),
-            completed_notices: Vec::new(),
+        let now_instant = Instant::now();
+        let now_unix_ms = storage::current_unix_ms();
+        let (store, _, _) = Self::from_persisted(saved, &[], now_instant, now_unix_ms);
+        store
+    }
+
+    /// Hydrates timers and completion notices from persisted wall-clock state.
+    ///
+    /// Returns `(store, freshly_expired_notices_to_alert, state_mutated)`.
+    pub fn from_persisted(
+        saved_timers: &[SavedTimer],
+        saved_notices: &[SavedCompletedTimerNotice],
+        now_instant: Instant,
+        now_unix_ms: i64,
+    ) -> (Self, Vec<CompletedTimerNotice>, bool) {
+        let mut timers = Vec::with_capacity(saved_timers.len());
+        let mut timer_ids = HashSet::with_capacity(saved_timers.len());
+        let mut fresh_alerts = Vec::new();
+        let mut state_mutated = false;
+
+        for saved in saved_timers {
+            if let Some((timer, fresh_completion, mutated)) =
+                CountdownTimer::from_persisted(saved, now_instant, now_unix_ms)
+            {
+                state_mutated |= mutated;
+                if fresh_completion {
+                    fresh_alerts.push(CompletedTimerNotice {
+                        timer_id: timer.id.clone(),
+                        label: timer.display_label(),
+                        initial_secs: timer.initial_duration.as_secs(),
+                        sound_enabled: timer.sound_enabled,
+                    });
+                }
+                timer_ids.insert(timer.id.clone());
+                timers.push(timer);
+            }
         }
+
+        let mut completed_notices = Vec::new();
+        let mut seen_notices = HashSet::new();
+        for saved_notice in saved_notices {
+            if timer_ids.contains(&saved_notice.timer_id)
+                && saved_notice.initial_secs > 0
+                && seen_notices.insert(saved_notice.timer_id.clone())
+            {
+                completed_notices.push(CompletedTimerNotice::from_saved(saved_notice));
+            }
+        }
+
+        for fresh in &fresh_alerts {
+            completed_notices.retain(|n| n.timer_id != fresh.timer_id);
+            completed_notices.push(fresh.clone());
+        }
+
+        let store = Self {
+            timers,
+            completed_notices,
+        };
+        (store, fresh_alerts, state_mutated)
+    }
+
+    pub fn to_saved_at(&self, now_instant: Instant, now_unix_ms: i64) -> Vec<SavedTimer> {
+        self.timers
+            .iter()
+            .map(|t| t.to_saved_at(now_instant, now_unix_ms))
+            .collect()
     }
 
     pub fn to_saved(&self) -> Vec<SavedTimer> {
-        self.timers.iter().map(CountdownTimer::to_saved).collect()
+        self.to_saved_at(Instant::now(), storage::current_unix_ms())
+    }
+
+    pub fn notices_to_saved(&self) -> Vec<SavedCompletedTimerNotice> {
+        self.completed_notices
+            .iter()
+            .map(CompletedTimerNotice::to_saved)
+            .collect()
+    }
+
+    /// Returns the soonest UTC epoch-millisecond deadline across all running timers.
+    pub fn next_deadline_unix_ms(&self, now_instant: Instant, now_unix_ms: i64) -> Option<i64> {
+        self.timers
+            .iter()
+            .filter_map(|t| match t.state {
+                TimerState::Running { deadline } => {
+                    let rem_ms = deadline
+                        .saturating_duration_since(now_instant)
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    Some(now_unix_ms.saturating_add(rem_ms))
+                }
+                _ => None,
+            })
+            .min()
     }
 
     pub fn add_and_start_at(
@@ -337,10 +565,10 @@ impl TimerStore {
         }
     }
 
-    pub fn tick_at(&mut self, now: Instant) -> Vec<CompletedTimerNotice> {
+    pub fn tick_at(&mut self, now: Instant, now_unix_ms: i64) -> Vec<CompletedTimerNotice> {
         let mut newly_completed = Vec::new();
         for timer in &mut self.timers {
-            if timer.tick_at(now) {
+            if timer.tick_at(now, now_unix_ms) {
                 let notice = CompletedTimerNotice {
                     timer_id: timer.id.clone(),
                     label: timer.display_label(),
@@ -478,6 +706,7 @@ mod tests {
     fn concurrent_timers_pause_resume_progress_and_complete() {
         let mut store = TimerStore::default();
         let t0 = Instant::now();
+        let unix0 = 1_764_260_000_000;
         let id_short = store
             .add_and_start_at("Tea".into(), Duration::from_secs(10), true, t0)
             .unwrap();
@@ -495,7 +724,7 @@ mod tests {
 
         // Complete the short timer.
         let t2 = t0 + Duration::from_secs(10);
-        let completed = store.tick_at(t2);
+        let completed = store.tick_at(t2, unix0 + 10_000);
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].timer_id, id_short);
         assert_eq!(store.completed_notices.len(), 1);
@@ -556,25 +785,135 @@ mod tests {
             .unwrap();
         assert!(store.add_time_at(&max_id, Duration::from_secs(60), t2));
         let max_timer = store.timers.iter().find(|t| t.id == max_id).unwrap();
-        assert_eq!(max_timer.remaining_at(t2), Duration::from_secs(MAX_TIMER_SECS));
+        assert_eq!(
+            max_timer.remaining_at(t2),
+            Duration::from_secs(MAX_TIMER_SECS)
+        );
         assert!(!store.add_time_at(&max_id, Duration::from_secs(60), t2));
+    }
+
+    #[test]
+    fn reboot_hydration_respects_running_paused_and_15m_freshness_window() {
+        let base_unix_ms = 1_764_260_000_000;
+        let saved_timers = vec![
+            // Still running: 5 minutes left after reboot.
+            SavedTimer {
+                id: "still-running".into(),
+                label: "Roast".into(),
+                duration_secs: 600,
+                effective_total_secs: Some(660),
+                sound_enabled: true,
+                state: SavedTimerState::Running {
+                    target_unix_ms: base_unix_ms + 300_000,
+                },
+            },
+            // Paused: 90s remaining.
+            SavedTimer {
+                id: "paused".into(),
+                label: "Steep".into(),
+                duration_secs: 180,
+                effective_total_secs: None,
+                sound_enabled: true,
+                state: SavedTimerState::Paused {
+                    remaining_ms: 90_000,
+                },
+            },
+            // Expired 10 minutes ago (<= 15m): transitions to Completed AND alerts once.
+            SavedTimer {
+                id: "fresh-expired".into(),
+                label: "Tea".into(),
+                duration_secs: 240,
+                effective_total_secs: None,
+                sound_enabled: true,
+                state: SavedTimerState::Running {
+                    target_unix_ms: base_unix_ms - 10 * 60 * 1000,
+                },
+            },
+            // Expired 20 minutes ago (> 15m): transitions silently to Completed without alerting.
+            SavedTimer {
+                id: "stale-expired".into(),
+                label: "Laundry".into(),
+                duration_secs: 1800,
+                effective_total_secs: None,
+                sound_enabled: true,
+                state: SavedTimerState::Running {
+                    target_unix_ms: base_unix_ms - 20 * 60 * 1000,
+                },
+            },
+        ];
+
+        let boot_instant = Instant::now();
+        let (store, alerts, mutated) =
+            TimerStore::from_persisted(&saved_timers, &[], boot_instant, base_unix_ms);
+
+        assert!(mutated);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].timer_id, "fresh-expired");
+        assert_eq!(store.completed_notices.len(), 1);
+        assert_eq!(store.completed_notices[0].timer_id, "fresh-expired");
+
+        let running = store
+            .timers
+            .iter()
+            .find(|t| t.id == "still-running")
+            .unwrap();
+        assert!(running.is_running());
+        assert_eq!(running.remaining_at(boot_instant), Duration::from_secs(300));
+        assert_eq!(
+            store.next_deadline_unix_ms(boot_instant, base_unix_ms),
+            Some(base_unix_ms + 300_000)
+        );
+
+        let paused = store.timers.iter().find(|t| t.id == "paused").unwrap();
+        assert!(paused.is_paused());
+        assert_eq!(paused.remaining_at(boot_instant), Duration::from_secs(90));
+
+        let fresh = store
+            .timers
+            .iter()
+            .find(|t| t.id == "fresh-expired")
+            .unwrap();
+        assert!(fresh.is_completed());
+
+        let stale = store
+            .timers
+            .iter()
+            .find(|t| t.id == "stale-expired")
+            .unwrap();
+        assert!(stale.is_completed());
+
+        // Round-trip save preserves effective_total_secs and running deadline.
+        let resaved = store.to_saved_at(boot_instant, base_unix_ms);
+        let saved_running = resaved.iter().find(|t| t.id == "still-running").unwrap();
+        assert_eq!(saved_running.effective_total_secs, Some(660));
+        assert_eq!(
+            saved_running.state,
+            SavedTimerState::Running {
+                target_unix_ms: base_unix_ms + 300_000
+            }
+        );
     }
 
     #[test]
     fn sorted_indices_orders_completed_then_running_then_paused_then_idle() {
         let t0 = Instant::now();
+        let unix0 = 1_764_260_000_000;
         let mut store = TimerStore::from_saved(&[
             SavedTimer {
                 id: "idle-a".into(),
                 label: "Idle A".into(),
                 duration_secs: 600,
+                effective_total_secs: None,
                 sound_enabled: true,
+                state: SavedTimerState::Idle,
             },
             SavedTimer {
                 id: "idle-b".into(),
                 label: "Idle B".into(),
                 duration_secs: 120,
+                effective_total_secs: None,
                 sound_enabled: true,
+                state: SavedTimerState::Idle,
             },
         ]);
 
@@ -593,7 +932,7 @@ mod tests {
 
         let t1 = t0 + Duration::from_secs(5);
         store.toggle_at(&paused_short, t1);
-        store.tick_at(t1);
+        store.tick_at(t1, unix0 + 5_000);
 
         let ordered_ids: Vec<&str> = store
             .sorted_indices(t1)

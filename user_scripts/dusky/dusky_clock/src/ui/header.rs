@@ -54,15 +54,13 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
 
         if !narrow {
             // Do not hardcode `.color(...)` here so `segment_button` controls hover/active contrast.
-            content = content.push(
-                text(tab.label())
-                    .size(if compact { 12 } else { 13 })
-                    .font(if selected {
-                        style::bold_font()
-                    } else {
-                        style::regular_font()
-                    }),
-            );
+            content = content.push(text(tab.label()).size(if compact { 12 } else { 13 }).font(
+                if selected {
+                    style::bold_font()
+                } else {
+                    style::regular_font()
+                },
+            ));
         }
 
         if let Some(indicator) = tab_indicator(app, tab, selected) {

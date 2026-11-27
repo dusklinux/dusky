@@ -1,0 +1,14 @@
+[Unit]
+Description=Dusky Clock Background Alarm & Timer Daemon
+After=graphical-session.target pipewire.service pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/dusky_clock --daemon
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=graphical-session.target

@@ -132,17 +132,19 @@ pub fn ringing_alarm_overlay(app: &ClockApp) -> Element<'_, Message> {
     let total_ringing = app.alarms.ringing.len();
     let time_str = format_clock_time(current.hour, current.minute, None, app.use_24h);
 
-    let mut header_badges = Row::new().spacing(8).align_y(Alignment::Center).push(
-        style::badge_pill(
-            if current.is_snooze_followup {
-                "Snoozed Alarm"
-            } else {
-                "Alarm Ringing"
-            },
-            mix(theme.card_bg, theme.tertiary, 0.24),
-            theme.tertiary,
-        ),
-    );
+    let mut header_badges =
+        Row::new()
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .push(style::badge_pill(
+                if current.is_snooze_followup {
+                    "Snoozed Alarm"
+                } else {
+                    "Alarm Ringing"
+                },
+                mix(theme.card_bg, theme.tertiary, 0.24),
+                theme.tertiary,
+            ));
 
     if total_ringing > 1 {
         header_badges = header_badges.push(style::badge_pill(

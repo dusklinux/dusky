@@ -2,7 +2,8 @@
 //!
 //! Uses Iced 0.14 (Wayland xdg-toplevel + wgpu Vulkan/EGL), offline IANA
 //! world clocks (`chrono-tz`), recurring/one-shot alarms, monotonic stopwatch,
-//! concurrent countdown timers, atomic JSON persistence, and dynamic Matugen theming.
+//! concurrent countdown timers, atomic JSON persistence, on-demand systemd
+//! background daemon, and dynamic Matugen theming.
 
 #[path = "../../../rust_shared/ui_fonts.rs"]
 mod fonts;
@@ -11,6 +12,7 @@ pub mod gpu;
 pub mod icons;
 pub mod model;
 pub mod renderer;
+pub mod service;
 pub mod storage;
 pub mod theme;
 pub mod ui;
@@ -72,6 +74,7 @@ pub enum IpcCommand {
 enum CliAction {
     Help,
     Version,
+    Daemon { data_dir: Option<PathBuf> },
     Run(LaunchOptions),
 }
 
@@ -118,12 +121,16 @@ where
     I: IntoIterator<Item = String>,
 {
     let mut options = LaunchOptions::default();
+    let mut daemon_mode = false;
     let mut args_iter = args.into_iter();
 
     while let Some(arg) = args_iter.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(CliAction::Help),
             "--version" | "-v" | "-V" => return Ok(CliAction::Version),
+            "--daemon" => {
+                daemon_mode = true;
+            }
             "--toggle" => {
                 options.toggle = true;
             }
@@ -172,10 +179,10 @@ where
                     .or_else(|| other.strip_prefix("--view="))
                 {
                     options.initial_tab = Some(ClockTab::parse(raw).ok_or_else(|| {
-                        format!(
-                            "Invalid tab value '{raw}'; expected world, alarms, stopwatch, or timers"
-                        )
-                    })?);
+                    format!(
+                        "Invalid tab value '{raw}'; expected world, alarms, stopwatch, or timers"
+                    )
+                })?);
                 } else if let Some(raw) = other.strip_prefix("--data-dir=") {
                     if raw.trim().is_empty() {
                         return Err("Option --data-dir requires a directory path".to_string());
@@ -188,23 +195,36 @@ where
         }
     }
 
-    Ok(CliAction::Run(options))
+    if daemon_mode {
+        Ok(CliAction::Daemon {
+            data_dir: options.data_dir,
+        })
+    } else {
+        Ok(CliAction::Run(options))
+    }
 }
 
 fn print_help() {
     println!("Dusky Clock (Rust)");
     println!("Usage: dusky_clock [OPTIONS]\n");
     println!("Options:");
-    println!("  --version, -v           Show version and exit");
-    println!("  --tab, --view <TAB>     Open to tab: world, alarms, stopwatch, or timers");
-    println!("  --data-dir <PATH>       Override the local persistent storage directory");
-    println!("  --width, -w <PX>        Set initial window width (min 420)");
-    println!("  --height <PX>           Set initial window height (min 500)");
-    println!("  --toggle                Close an existing instance if running, otherwise launch");
-    println!("  --help, -h              Show this help\n");
+    println!(" --version, -v Show version and exit");
+    println!(" --daemon Run headless background alarm & timer daemon");
+    println!(" --tab, --view Open to tab: world, alarms, stopwatch, or timers");
+    println!(" --data-dir Override the local persistent storage directory");
+    println!(" --width, -w Set initial window width (min 420)");
+    println!(" --height Set initial window height (min 500)");
+    println!(" --toggle Close an existing instance if running, otherwise launch");
+    println!(" --help, -h Show this help\n");
     println!("Behavior:");
-    println!("  Native Wayland/Hyprland clocks app with world clocks, alarms, stopwatch, and timers.");
-    println!("  Re-launching focuses the running instance and optionally switches tabs.");
+    println!(
+        " Native Wayland/Hyprland clocks app with world clocks, alarms,
+stopwatch, and timers."
+    );
+    println!(
+        " Re-launching focuses the running instance and optionally switches
+tabs."
+    );
 }
 
 pub fn runtime_dir() -> PathBuf {
@@ -225,7 +245,7 @@ pub fn runtime_dir() -> PathBuf {
     fallback
 }
 
-fn instance_lock_path() -> PathBuf {
+pub fn instance_lock_path() -> PathBuf {
     runtime_dir().join("dusky_clock.lock")
 }
 
@@ -241,6 +261,7 @@ impl SingleInstanceGuard {
     fn acquire() -> Result<Option<Self>, String> {
         let path = instance_lock_path();
         let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
             .truncate(false)
@@ -362,7 +383,6 @@ pub fn take_ipc_receiver() -> Option<UnboundedReceiver<IpcCommand>> {
 }
 
 fn main() -> iced::Result {
-    renderer::trace_startup();
     let cwd = env::current_dir().unwrap_or_default();
     let options = match parse_args(env::args().skip(1), &cwd) {
         Ok(CliAction::Help) => {
@@ -373,6 +393,14 @@ fn main() -> iced::Result {
             println!("dusky_clock {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Ok(CliAction::Daemon { data_dir }) => {
+            // Headless daemon bypasses GPU, fonts, Wayland, and GUI instance locks completely.
+            if let Err(error) = service::run_daemon(data_dir.as_deref()) {
+                eprintln!("Dusky Clock daemon error: {error}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
         Ok(CliAction::Run(options)) => options,
         Err(error) => {
             eprintln!("{error}");
@@ -380,22 +408,32 @@ fn main() -> iced::Result {
         }
     };
 
+    renderer::trace_startup();
+
     let sock_path = instance_socket_path();
     if send_to_existing_instance(&sock_path, &options) {
         return Ok(());
     }
 
-    let _guard = match SingleInstanceGuard::acquire() {
+    let instance_guard = match SingleInstanceGuard::acquire() {
         Ok(Some(guard)) => guard,
         Ok(None) => {
-            // Another instance just acquired the lock; wait briefly for its socket to bind.
-            for _ in 0..5 {
+            // Another GUI instance may be starting up, or the daemon briefly probed `dusky_clock.lock`.
+            let mut acquired = None;
+            for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(25));
                 if send_to_existing_instance(&sock_path, &options) {
                     return Ok(());
                 }
+                if let Ok(Some(guard)) = SingleInstanceGuard::acquire() {
+                    acquired = Some(guard);
+                    break;
+                }
             }
-            return Ok(());
+            match acquired {
+                Some(guard) => guard,
+                None => return Ok(()),
+            }
         }
         Err(error) => {
             eprintln!("Could not start Dusky Clock: {error}");
@@ -408,7 +446,7 @@ fn main() -> iced::Result {
     renderer::trace_phase("gpu-ready");
 
     let _ = fs::remove_file(&sock_path);
-    let _socket_guard = match UnixListener::bind(&sock_path) {
+    let socket_guard = match UnixListener::bind(&sock_path) {
         Ok(listener) => {
             let (tx, rx) = mpsc::unbounded();
             if let Ok(mut slot) = IPC_RECEIVER.lock() {
@@ -422,6 +460,10 @@ fn main() -> iced::Result {
             None
         }
     };
+
+    // Park any active background daemon (stopping its audio & finishing in-flight writes)
+    // before reading state.json so the GUI takes clean foreground ownership.
+    service::notify_daemon(options.data_dir.as_deref(), service::DaemonCommand::GuiOpen);
 
     fonts::initialize();
     renderer::trace_phase("fonts-ready");
@@ -443,7 +485,7 @@ fn main() -> iced::Result {
     };
 
     let launch = options.clone();
-    iced::application(
+    let run_result = iced::application(
         move || ClockApp::boot(launch.clone()),
         ClockApp::update,
         ClockApp::view,
@@ -455,7 +497,18 @@ fn main() -> iced::Result {
     .subscription(ClockApp::subscription)
     .theme(app_theme)
     .style(app_style)
-    .run()
+    .run();
+
+    // Release GUI socket and single-instance lock strictly BEFORE notifying the daemon,
+    // ensuring the daemon immediately observes `dusky_clock.lock` unlocked upon waking.
+    drop(socket_guard);
+    drop(instance_guard);
+    service::notify_daemon(
+        options.data_dir.as_deref(),
+        service::DaemonCommand::GuiClosed,
+    );
+
+    run_result
 }
 
 fn app_style(app: &ClockApp, _theme: &iced_core::Theme) -> iced_core::theme::Style {
@@ -523,6 +576,25 @@ mod tests {
                 data_dir: None,
                 toggle: true,
             })
+        );
+    }
+
+    #[test]
+    fn cli_parses_daemon_mode_and_data_dir() {
+        let cwd = Path::new("/tmp/work");
+        assert_eq!(
+            parse_args(["--daemon".into()], cwd).unwrap(),
+            CliAction::Daemon { data_dir: None }
+        );
+        assert_eq!(
+            parse_args(
+                ["--daemon".into(), "--data-dir".into(), "state".into()],
+                cwd
+            )
+            .unwrap(),
+            CliAction::Daemon {
+                data_dir: Some(PathBuf::from("/tmp/work/state")),
+            }
         );
     }
 

@@ -1,5 +1,6 @@
 //! Central Iced 0.14 application state, adaptive tick subscriptions,
-//! keyboard shortcut routing, and clean shutdown orchestration.
+//! keyboard shortcut routing, full runtime persistence, on-demand systemd
+//! service reconciliation, and clean shutdown orchestration.
 
 use crate::model::alarm::AlarmStore;
 use crate::model::alerts::AlertManager;
@@ -7,6 +8,7 @@ use crate::model::stopwatch::Stopwatch;
 use crate::model::timer::{TimerStore, format_duration_compact, parse_hms_fields};
 use crate::model::world::WorldClockStore;
 use crate::model::{ClockTab, format_clock_time};
+use crate::service::ServiceReconciler;
 use crate::storage::{self, PersistedState, SCHEMA_VERSION};
 use crate::theme::{AppTheme, ThemeStamp};
 use crate::ui::{
@@ -31,6 +33,8 @@ pub struct ClockApp {
     pub theme: AppTheme,
     theme_stamp: Option<ThemeStamp>,
     data_dir: PathBuf,
+    state_revision: u64,
+    service_reconciler: ServiceReconciler,
     pub active_tab: ClockTab,
     pub use_24h: bool,
     pub sound_enabled: bool,
@@ -53,18 +57,65 @@ pub struct ClockApp {
 
 impl ClockApp {
     pub fn boot(options: LaunchOptions) -> (Self, Task<Message>) {
+        let manage_service = options.data_dir.is_none();
         let data_dir = storage::resolve_data_dir(options.data_dir.as_deref());
         let persisted = storage::load_state(&data_dir);
         let (theme, theme_stamp) = AppTheme::load_with_stamp();
         let (init_w, init_h) = options.resolved_window_size(persisted.window_size);
 
         let now_local = Local::now();
+        let now_unix_ms = now_local.timestamp_millis();
         let now_instant = Instant::now();
 
-        let app = Self {
+        let stopwatch = Stopwatch::from_saved(&persisted.stopwatch, now_instant, now_unix_ms);
+        let (timers, fresh_timer_alerts, timers_mutated) = TimerStore::from_persisted(
+            &persisted.timers,
+            &persisted.completed_notices,
+            now_instant,
+            now_unix_ms,
+        );
+        let mut alarms = AlarmStore::from_persisted(&persisted.alarms, &persisted.ringing_alarms);
+        let alarm_boot_res = alarms.reconcile_and_tick(now_local, persisted.last_evaluated_unix_ms);
+
+        let mut alerts = AlertManager::new();
+        for notice in fresh_timer_alerts {
+            let body = format!(
+                "{} ({}) has finished",
+                notice.label,
+                format_duration_compact(notice.initial_secs)
+            );
+            alerts.notify_timer_complete(
+                "Timer Complete",
+                &body,
+                persisted.sound_enabled && notice.sound_enabled,
+            );
+        }
+
+        for fired in alarm_boot_res.newly_fired {
+            let time_str = format_clock_time(fired.hour, fired.minute, None, persisted.use_24h);
+            let body = if fired.is_snooze_followup {
+                format!("{time_str} · Snoozed alarm")
+            } else {
+                time_str
+            };
+            alerts.notify_alarm(
+                &fired.label,
+                &body,
+                persisted.sound_enabled && fired.sound_enabled,
+            );
+        }
+
+        // Resume alarm audio seamlessly if an active ringing alarm was handed off from the daemon.
+        if persisted.sound_enabled && alarms.any_ringing_with_sound() {
+            alerts.ensure_alarm_sound_loop();
+        }
+
+        let mut app = Self {
             theme,
             theme_stamp,
             data_dir,
+            state_revision: persisted.revision,
+            service_reconciler: ServiceReconciler::new(manage_service),
             active_tab: options.initial_tab.unwrap_or(persisted.active_tab),
             use_24h: persisted.use_24h,
             sound_enabled: persisted.sound_enabled,
@@ -72,18 +123,46 @@ impl ClockApp {
             size_dirty_at: None,
             now_local,
             now_instant,
-            last_alarm_check_epoch_sec: None,
+            last_alarm_check_epoch_sec: Some(now_local.timestamp()),
             world: WorldClockStore::from_saved(&persisted.world_zones),
             world_search_open: false,
             world_search_query: String::new(),
-            alarms: AlarmStore::from_saved(&persisted.alarms),
+            alarms,
             alarm_editor: None,
-            stopwatch: Stopwatch::new(),
-            timers: TimerStore::from_saved(&persisted.timers),
+            stopwatch,
+            timers,
             timer_draft: TimerCreatorDraft::default(),
-            alerts: AlertManager::new(),
+            alerts,
             toast: None,
         };
+
+        if !alarm_boot_res.timed_out.is_empty() {
+            if alarm_boot_res.timed_out.len() == 1 {
+                app.show_toast(
+                    ToastKind::Warning,
+                    format!(
+                        "Alarm '{}' timed out (missed)",
+                        alarm_boot_res.timed_out[0].label
+                    ),
+                );
+            } else {
+                app.show_toast(
+                    ToastKind::Warning,
+                    format!(
+                        "{} alarms timed out (missed)",
+                        alarm_boot_res.timed_out.len()
+                    ),
+                );
+            }
+        }
+
+        if timers_mutated || alarm_boot_res.state_changed {
+            app.persist_now();
+        } else {
+            let state = app.snapshot_persisted_state(now_instant, now_unix_ms);
+            app.service_reconciler
+                .request(storage::needs_background_service(&state));
+        }
 
         (app, Task::none())
     }
@@ -93,6 +172,7 @@ impl ClockApp {
             Message::Tick => {
                 self.now_instant = Instant::now();
                 self.now_local = Local::now();
+                let now_unix_ms = self.now_local.timestamp_millis();
                 self.alerts.reap_notifications();
 
                 if let Some(toast) = &self.toast
@@ -101,26 +181,31 @@ impl ClockApp {
                     self.toast = None;
                 }
 
+                let mut needs_persist = false;
+
                 if let Some(dirty_at) = self.size_dirty_at
                     && self.now_instant.saturating_duration_since(dirty_at) >= RESIZE_SAVE_DEBOUNCE
                 {
                     self.size_dirty_at = None;
-                    self.persist_now();
+                    needs_persist = true;
                 }
 
                 // Evaluate countdown timers at full tick resolution.
-                let newly_completed = self.timers.tick_at(self.now_instant);
-                for notice in newly_completed {
-                    let body = format!(
-                        "{} ({}) has finished",
-                        notice.label,
-                        format_duration_compact(notice.initial_secs)
-                    );
-                    self.alerts.notify_timer_complete(
-                        "Timer Complete",
-                        &body,
-                        self.sound_enabled && notice.sound_enabled,
-                    );
+                let newly_completed = self.timers.tick_at(self.now_instant, now_unix_ms);
+                if !newly_completed.is_empty() {
+                    needs_persist = true;
+                    for notice in newly_completed {
+                        let body = format!(
+                            "{} ({}) has finished",
+                            notice.label,
+                            format_duration_compact(notice.initial_secs)
+                        );
+                        self.alerts.notify_timer_complete(
+                            "Timer Complete",
+                            &body,
+                            self.sound_enabled && notice.sound_enabled,
+                        );
+                    }
                 }
 
                 // Evaluate wall-clock alarms at most once per local second.
@@ -136,7 +221,10 @@ impl ClockApp {
                         if alarm_res.timed_out.len() == 1 {
                             self.show_toast(
                                 ToastKind::Warning,
-                                format!("Alarm '{}' timed out (missed)", alarm_res.timed_out[0].label),
+                                format!(
+                                    "Alarm '{}' timed out (missed)",
+                                    alarm_res.timed_out[0].label
+                                ),
                             );
                         } else {
                             self.show_toast(
@@ -161,8 +249,12 @@ impl ClockApp {
                         );
                     }
                     if alarm_res.state_changed {
-                        self.persist_now();
+                        needs_persist = true;
                     }
+                }
+
+                if needs_persist {
+                    self.persist_now();
                 }
                 Task::none()
             }
@@ -232,6 +324,8 @@ impl ClockApp {
                 self.sound_enabled = !self.sound_enabled;
                 if !self.sound_enabled {
                     self.alerts.stop_all_sound();
+                } else if self.alarms.any_ringing_with_sound() {
+                    self.alerts.ensure_alarm_sound_loop();
                 }
                 self.persist_now();
                 self.show_toast(
@@ -446,7 +540,7 @@ impl ClockApp {
                     Ok((hour, minute)) => {
                         self.now_local = Local::now();
                         let saved_id = if let Some(existing_id) = editor.editing_id {
-                            self.alarms.update(
+                            self.alarms.update_at(
                                 &existing_id,
                                 editor.label,
                                 hour,
@@ -454,6 +548,7 @@ impl ClockApp {
                                 editor.days,
                                 editor.sound_enabled,
                                 editor.snooze_minutes,
+                                self.now_local,
                             );
                             let msg = self
                                 .alarms
@@ -463,13 +558,14 @@ impl ClockApp {
                             self.show_toast(ToastKind::Success, msg);
                             existing_id
                         } else {
-                            let new_id = self.alarms.add(
+                            let new_id = self.alarms.add_at(
                                 editor.label,
                                 hour,
                                 minute,
                                 editor.days,
                                 editor.sound_enabled,
                                 editor.snooze_minutes,
+                                self.now_local,
                             );
                             let msg = self
                                 .alarms
@@ -503,9 +599,9 @@ impl ClockApp {
                     .find(|a| a.id == id)
                     .map(|a| !a.enabled);
                 if let Some(enabled) = target_enabled {
-                    self.alarms.set_enabled(&id, enabled);
+                    self.now_local = Local::now();
+                    self.alarms.set_enabled_at(&id, enabled, self.now_local);
                     if enabled {
-                        self.now_local = Local::now();
                         if let Some(eta) = self.alarms.alarm_eta_summary(&id, self.now_local) {
                             self.show_toast(ToastKind::Info, format!("Alarm set · {eta}"));
                         }
@@ -522,6 +618,7 @@ impl ClockApp {
                     if !self.alarms.any_ringing_with_sound() {
                         self.alerts.stop_alarm_sound();
                     }
+                    self.persist_now();
                     self.show_toast(ToastKind::Info, "Snooze cancelled");
                 }
                 Task::none()
@@ -546,9 +643,11 @@ impl ClockApp {
             }
 
             Message::DismissCurrentAlarm => {
-                if self.alarms.dismiss_current().is_some() && !self.alarms.any_ringing_with_sound()
-                {
-                    self.alerts.stop_alarm_sound();
+                if self.alarms.dismiss_current().is_some() {
+                    if !self.alarms.any_ringing_with_sound() {
+                        self.alerts.stop_alarm_sound();
+                    }
+                    self.persist_now();
                 }
                 Task::none()
             }
@@ -559,12 +658,10 @@ impl ClockApp {
                     if !self.alarms.any_ringing_with_sound() {
                         self.alerts.stop_alarm_sound();
                     }
+                    self.persist_now();
                     self.show_toast(
                         ToastKind::Info,
-                        format!(
-                            "Snoozed '{}' for {} min",
-                            alarm.label, alarm.snooze_minutes
-                        ),
+                        format!("Snoozed '{}' for {} min", alarm.label, alarm.snooze_minutes),
                     );
                 }
                 Task::none()
@@ -573,6 +670,7 @@ impl ClockApp {
             Message::DismissAllAlarms => {
                 if self.alarms.dismiss_all() {
                     self.alerts.stop_alarm_sound();
+                    self.persist_now();
                 }
                 Task::none()
             }
@@ -581,18 +679,24 @@ impl ClockApp {
             Message::StopwatchToggle => {
                 self.now_instant = Instant::now();
                 self.stopwatch.toggle_at(self.now_instant);
+                self.persist_now();
                 Task::none()
             }
 
             Message::StopwatchLap => {
                 self.now_instant = Instant::now();
-                let _ = self.stopwatch.lap_at(self.now_instant);
+                if self.stopwatch.lap_at(self.now_instant).is_some() {
+                    self.persist_now();
+                }
                 Task::none()
             }
 
             Message::StopwatchReset => {
                 self.now_instant = Instant::now();
-                self.stopwatch.reset();
+                if !self.stopwatch.is_idle() {
+                    self.stopwatch.reset();
+                    self.persist_now();
+                }
                 Task::none()
             }
 
@@ -649,12 +753,7 @@ impl ClockApp {
                         let label = self.timer_draft.label.trim().to_string();
                         if self
                             .timers
-                            .add_and_start_at(
-                                label,
-                                duration,
-                                self.sound_enabled,
-                                self.now_instant,
-                            )
+                            .add_and_start_at(label, duration, self.sound_enabled, self.now_instant)
                             .is_some()
                         {
                             self.timer_draft.label.clear();
@@ -671,26 +770,36 @@ impl ClockApp {
 
             Message::TimerToggle(id) => {
                 self.now_instant = Instant::now();
-                self.timers.toggle_at(&id, self.now_instant);
+                if self.timers.toggle_at(&id, self.now_instant) {
+                    self.persist_now();
+                }
                 Task::none()
             }
 
             Message::TimerAddMinute(id) => {
                 self.now_instant = Instant::now();
-                self.timers
-                    .add_time_at(&id, Duration::from_secs(60), self.now_instant);
+                if self
+                    .timers
+                    .add_time_at(&id, Duration::from_secs(60), self.now_instant)
+                {
+                    self.persist_now();
+                }
                 Task::none()
             }
 
             Message::TimerReset(id) => {
                 self.now_instant = Instant::now();
-                self.timers.reset(&id);
+                if self.timers.reset(&id) {
+                    self.persist_now();
+                }
                 Task::none()
             }
 
             Message::TimerRestart(id) => {
                 self.now_instant = Instant::now();
-                self.timers.restart_at(&id, self.now_instant);
+                if self.timers.restart_at(&id, self.now_instant) {
+                    self.persist_now();
+                }
                 Task::none()
             }
 
@@ -709,18 +818,23 @@ impl ClockApp {
             }
 
             Message::DismissTimerNotice(id) => {
-                self.timers.dismiss_notice(&id);
-                if self.timers.completed_notices.is_empty() && !self.alarms.any_ringing_with_sound()
-                {
-                    self.alerts.stop_all_sound();
+                if self.timers.dismiss_notice(&id) {
+                    if self.timers.completed_notices.is_empty()
+                        && !self.alarms.any_ringing_with_sound()
+                    {
+                        self.alerts.stop_all_sound();
+                    }
+                    self.persist_now();
                 }
                 Task::none()
             }
 
             Message::DismissAllTimerNotices => {
-                self.timers.dismiss_all_notices();
-                if !self.alarms.any_ringing_with_sound() {
-                    self.alerts.stop_all_sound();
+                if self.timers.dismiss_all_notices() {
+                    if !self.alarms.any_ringing_with_sound() {
+                        self.alerts.stop_all_sound();
+                    }
+                    self.persist_now();
                 }
                 Task::none()
             }
@@ -741,11 +855,7 @@ impl ClockApp {
             ClockTab::Stopwatch => stopwatch::view(self),
             ClockTab::Timers => timers::view(self),
         };
-        shell_col = shell_col.push(
-            container(body)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        );
+        shell_col = shell_col.push(container(body).width(Length::Fill).height(Length::Fill));
 
         let base = container(shell_col)
             .width(Length::Fill)
@@ -819,10 +929,11 @@ impl ClockApp {
             }
             Shortcut::Escape => {
                 if self.alarms.any_ringing() {
-                    if self.alarms.dismiss_current().is_some()
-                        && !self.alarms.any_ringing_with_sound()
-                    {
-                        self.alerts.stop_alarm_sound();
+                    if self.alarms.dismiss_current().is_some() {
+                        if !self.alarms.any_ringing_with_sound() {
+                            self.alerts.stop_alarm_sound();
+                        }
+                        self.persist_now();
                     }
                 } else if self.alarm_editor.is_some() {
                     self.alarm_editor = None;
@@ -837,6 +948,7 @@ impl ClockApp {
                     if !self.alarms.any_ringing_with_sound() {
                         self.alerts.stop_all_sound();
                     }
+                    self.persist_now();
                 } else if self.toast.is_some() {
                     self.toast = None;
                 }
@@ -849,6 +961,7 @@ impl ClockApp {
                 {
                     self.now_instant = Instant::now();
                     self.stopwatch.toggle_at(self.now_instant);
+                    self.persist_now();
                 }
                 Task::none()
             }
@@ -858,7 +971,9 @@ impl ClockApp {
                     && !self.alarms.any_ringing()
                 {
                     self.now_instant = Instant::now();
-                    let _ = self.stopwatch.lap_at(self.now_instant);
+                    if self.stopwatch.lap_at(self.now_instant).is_some() {
+                        self.persist_now();
+                    }
                 }
                 Task::none()
             }
@@ -870,6 +985,7 @@ impl ClockApp {
                 {
                     self.now_instant = Instant::now();
                     self.stopwatch.reset();
+                    self.persist_now();
                 }
                 Task::none()
             }
@@ -884,31 +1000,52 @@ impl ClockApp {
         });
     }
 
-    fn snapshot_persisted_state(&self) -> PersistedState {
+    fn snapshot_persisted_state(&self, now_instant: Instant, now_unix_ms: i64) -> PersistedState {
         PersistedState {
             schema_version: SCHEMA_VERSION,
+            revision: self.state_revision,
+            last_evaluated_unix_ms: Some(now_unix_ms),
             use_24h: self.use_24h,
             sound_enabled: self.sound_enabled,
             active_tab: self.active_tab,
             window_size: Some((self.window_size.width, self.window_size.height)),
             world_zones: self.world.to_saved(),
             alarms: self.alarms.to_saved(),
-            timers: self.timers.to_saved(),
+            ringing_alarms: self.alarms.ringing_to_saved(),
+            stopwatch: self.stopwatch.to_saved_at(now_instant, now_unix_ms),
+            timers: self.timers.to_saved_at(now_instant, now_unix_ms),
+            completed_notices: self.timers.notices_to_saved(),
         }
     }
 
-    fn persist_now(&self) {
-        let state = self.snapshot_persisted_state();
+    fn persist_now(&mut self) {
+        let now_instant = Instant::now();
+        let now_unix_ms = storage::current_unix_ms();
+        self.state_revision = self.state_revision.saturating_add(1);
+        let state = self.snapshot_persisted_state(now_instant, now_unix_ms);
         if let Err(err) = storage::save_state(&self.data_dir, &state) {
             eprintln!("Warning: {err}");
         }
+        self.service_reconciler
+            .request(storage::needs_background_service(&state));
     }
 
     fn shutdown_and_exit(&mut self) -> Task<Message> {
         self.alerts.stop_all_sound();
         self.alerts.shutdown();
         self.size_dirty_at = None;
-        self.persist_now();
+
+        let now_instant = Instant::now();
+        let now_unix_ms = storage::current_unix_ms();
+        self.state_revision = self.state_revision.saturating_add(1);
+        let state = self.snapshot_persisted_state(now_instant, now_unix_ms);
+        if let Err(err) = storage::save_state(&self.data_dir, &state) {
+            eprintln!("Warning: {err}");
+        }
+
+        let needed = storage::needs_background_service(&state);
+        self.service_reconciler.flush_and_shutdown(needed);
+
         window::latest().then(|id| match id {
             Some(id) => window::close(id).chain(iced::exit()),
             None => iced::exit(),
@@ -939,17 +1076,20 @@ fn clock_tick_stream(
     high_freq: &bool,
 ) -> Pin<Box<dyn iced_futures::futures::Stream<Item = Message> + Send>> {
     let fast = *high_freq;
-    Box::pin(iced_futures::futures::stream::unfold(fast, |fast| async move {
-        let delay = if fast {
-            HIGH_FREQ_TICK
-        } else {
-            let subsec_ms = (Local::now().timestamp_subsec_millis() % 1000) as u64;
-            let wait_ms = 1000u64.saturating_sub(subsec_ms).clamp(20, 1000);
-            Duration::from_millis(wait_ms)
-        };
-        futures_timer::Delay::new(delay).await;
-        Some((Message::Tick, fast))
-    }))
+    Box::pin(iced_futures::futures::stream::unfold(
+        fast,
+        |fast| async move {
+            let delay = if fast {
+                HIGH_FREQ_TICK
+            } else {
+                let subsec_ms = (Local::now().timestamp_subsec_millis() % 1000) as u64;
+                let wait_ms = 1000u64.saturating_sub(subsec_ms).clamp(20, 1000);
+                Duration::from_millis(wait_ms)
+            };
+            futures_timer::Delay::new(delay).await;
+            Some((Message::Tick, fast))
+        },
+    ))
 }
 
 fn handle_runtime_event(

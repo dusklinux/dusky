@@ -70,6 +70,8 @@ USER_SERVICES: list[ServiceConfig] = [
 
     # Dusky Wayland Clipboard Manager (History & Persistence) (Default: Enable)
     ServiceConfig("$HOME/user_scripts/clipboard/service/dusky_clipboard.service", "enable"),
+    # Dusky Clock On-Demand Background Alarm & Timer Daemon (Default: Disable; auto-managed by dusky_clock)
+    ServiceConfig("$HOME/user_scripts/dusky/dusky_clock/dusky_clock.service", "disable"),
 ]
 
 # ------------------------------------------------------------------------------

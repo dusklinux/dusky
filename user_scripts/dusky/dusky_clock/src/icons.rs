@@ -23,49 +23,41 @@ fn icon_spec(name: &str) -> IconSpec {
         "globe" | "world" => IconSpec::Stroke(
             "M12 22a10 10 0 100-20 10 10 0 000 20zM2 12h20M12 2a15.3 15.3 0 014 10 15.3 15.3 0 01-4 10 15.3 15.3 0 01-4-10 15.3 15.3 0 014-10z",
         ),
-        "bell" | "alarm" => IconSpec::Stroke(
-            "M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9m-4.27 13a2 2 0 01-3.46 0",
-        ),
+        "bell" | "alarm" => {
+            IconSpec::Stroke("M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9m-4.27 13a2 2 0 01-3.46 0")
+        }
         "bell_off" => IconSpec::Stroke(
             "M13.73 21a2 2 0 01-3.46 0M18.63 13A17.89 17.89 0 0118 8M6.26 6.26A5.86 5.86 0 006 8c0 7-3 9-3 9h14M18 8a6 6 0 00-9.33-5M1 1l22 22",
         ),
-        "stopwatch" => IconSpec::Stroke(
-            "M10 2h4M12 14l3-3M12 22a8 8 0 100-16 8 8 0 000 16zM19 7l1.5-1.5",
-        ),
+        "stopwatch" => {
+            IconSpec::Stroke("M10 2h4M12 14l3-3M12 22a8 8 0 100-16 8 8 0 000 16zM19 7l1.5-1.5")
+        }
         "timer" => IconSpec::Stroke(
             "M5 3h14M5 21h14M7 3v4a5 5 0 005 5 5 5 0 005-5V3M7 21v-4a5 5 0 015-5 5 5 0 015 5v4",
         ),
 
         // Playback, Lap & Snooze Controls
-        "play" => IconSpec::Filled("M7 5.2v13.6a1 1 0 001.52.85l10.8-6.8a1 1 0 000-1.7L8.52 4.35A1 1 0 007 5.2z"),
+        "play" => IconSpec::Filled(
+            "M7 5.2v13.6a1 1 0 001.52.85l10.8-6.8a1 1 0 000-1.7L8.52 4.35A1 1 0 007 5.2z",
+        ),
         "pause" => IconSpec::Filled(
             "M6 5h4a1 1 0 011 1v12a1 1 0 01-1 1H6a1 1 0 01-1-1V6a1 1 0 011-1zm8 0h4a1 1 0 011 1v12a1 1 0 01-1 1h-4a1 1 0 01-1-1V6a1 1 0 011-1z",
         ),
-        "reset" => IconSpec::Stroke(
-            "M3 12a9 9 0 103-6.7L3 8m0-5v5h5",
-        ),
-        "lap" => IconSpec::Stroke(
-            "M5 4v17M5 5h11l-2.5 4L16 13H5",
-        ),
-        "snooze" => IconSpec::Stroke(
-            "M4 7h6l-6 6h6M14 4h6l-6 6h6M14 14h6l-6 6h6",
-        ),
+        "reset" => IconSpec::Stroke("M3 12a9 9 0 103-6.7L3 8m0-5v5h5"),
+        "lap" => IconSpec::Stroke("M5 4v17M5 5h11l-2.5 4L16 13H5"),
+        "snooze" => IconSpec::Stroke("M4 7h6l-6 6h6M14 4h6l-6 6h6M14 14h6l-6 6h6"),
 
         // Audio
         "volume_on" => IconSpec::Stroke(
             "M11 5L6 9H2v6h4l5 4V5zm4.54 3.46a5 5 0 010 7.08m3.53-10.61a10 10 0 010 14.14",
         ),
-        "volume_off" => IconSpec::Stroke(
-            "M11 5L6 9H2v6h4l5 4V5zm11 4l-6 6m0-6l6 6",
-        ),
+        "volume_off" => IconSpec::Stroke("M11 5L6 9H2v6h4l5 4V5zm11 4l-6 6m0-6l6 6"),
 
         // Day / Night Cues
         "sun" => IconSpec::Stroke(
             "M12 16a4 4 0 100-8 4 4 0 000 8zm0-14v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41",
         ),
-        "moon" => IconSpec::Stroke(
-            "M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z",
-        ),
+        "moon" => IconSpec::Stroke("M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"),
 
         // General UI Chrome & Actions
         "search" => IconSpec::Stroke("M11 19a8 8 0 100-16 8 8 0 000 16zm10 2l-4.35-4.35"),

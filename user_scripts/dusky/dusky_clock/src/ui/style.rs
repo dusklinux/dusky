@@ -191,23 +191,18 @@ pub fn badge_pill<'a, Message: 'a>(
     bg: Color,
     fg: Color,
 ) -> Element<'a, Message> {
-    container(
-        text(label.into())
-            .size(11)
-            .font(bold_font())
-            .color(fg),
-    )
-    .padding(Padding::from([2, 7]))
-    .style(move |_| container::Style {
-        background: Some(Background::Color(bg)),
-        text_color: Some(fg),
-        border: Border {
-            radius: 999.0.into(),
+    container(text(label.into()).size(11).font(bold_font()).color(fg))
+        .padding(Padding::from([2, 7]))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(bg)),
+            text_color: Some(fg),
+            border: Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    })
-    .into()
+        })
+        .into()
 }
 
 pub fn root_shell(theme: AppTheme) -> impl Fn(&iced_core::Theme) -> container::Style {
@@ -284,7 +279,10 @@ pub fn tooltip<'a, Message: 'a>(
     )
 }
 
-pub fn card_surface(theme: AppTheme, radius: f32) -> impl Fn(&iced_core::Theme) -> container::Style {
+pub fn card_surface(
+    theme: AppTheme,
+    radius: f32,
+) -> impl Fn(&iced_core::Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(theme.card_bg)),
         text_color: Some(theme.fg),
@@ -366,7 +364,10 @@ pub fn completed_card(
     }
 }
 
-pub fn ringing_card(theme: AppTheme, radius: f32) -> impl Fn(&iced_core::Theme) -> container::Style {
+pub fn ringing_card(
+    theme: AppTheme,
+    radius: f32,
+) -> impl Fn(&iced_core::Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(theme.ringing_bg())),
         text_color: Some(theme.fg),
@@ -615,16 +616,8 @@ pub fn danger_button(
                 contrasting_fg(theme.danger_bg),
                 theme.danger,
             ),
-            button::Status::Pressed => (
-                theme.danger,
-                contrasting_fg(theme.danger),
-                theme.danger,
-            ),
-            button::Status::Disabled => (
-                theme.card_bg,
-                theme.muted_fg(),
-                theme.grid_line_subtle(),
-            ),
+            button::Status::Pressed => (theme.danger, contrasting_fg(theme.danger), theme.danger),
+            button::Status::Disabled => (theme.card_bg, theme.muted_fg(), theme.grid_line_subtle()),
         };
         button::Style {
             background: Some(Background::Color(bg)),
@@ -774,11 +767,9 @@ pub fn toggle_chip(
                     theme.fg,
                     theme.accent,
                 ),
-                button::Status::Disabled => (
-                    theme.input_bg(),
-                    theme.muted_fg(),
-                    theme.grid_line_subtle(),
-                ),
+                button::Status::Disabled => {
+                    (theme.input_bg(), theme.muted_fg(), theme.grid_line_subtle())
+                }
                 button::Status::Active => (theme.input_bg(), theme.fg, theme.surface_border()),
             };
             button::Style {
@@ -815,11 +806,9 @@ pub fn switch_pill(
                     theme.fg,
                     theme.accent,
                 ),
-                button::Status::Disabled => (
-                    theme.input_bg(),
-                    theme.muted_fg(),
-                    theme.grid_line_subtle(),
-                ),
+                button::Status::Disabled => {
+                    (theme.input_bg(), theme.muted_fg(), theme.grid_line_subtle())
+                }
                 button::Status::Active => {
                     (theme.input_bg(), theme.fg_muted, theme.surface_border())
                 }

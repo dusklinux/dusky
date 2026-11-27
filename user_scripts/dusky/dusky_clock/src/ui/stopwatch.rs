@@ -137,7 +137,12 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
     .on_press_maybe(running.then_some(Message::StopwatchLap));
 
     let lap_btn: Element<'_, Message> = if running {
-        style::tooltip(theme, lap_btn_raw, "Record lap split (L)", tooltip::Position::Bottom)
+        style::tooltip(
+            theme,
+            lap_btn_raw,
+            "Record lap split (L)",
+            tooltip::Position::Bottom,
+        )
     } else {
         lap_btn_raw.into()
     };
@@ -303,18 +308,10 @@ fn laps_table(app: &ClockApp) -> Element<'_, Message> {
 
         if is_fastest {
             let c = theme.fastest_lap_color();
-            lap_col = lap_col.push(style::badge_pill(
-                "Fastest",
-                mix(theme.card_bg, c, 0.20),
-                c,
-            ));
+            lap_col = lap_col.push(style::badge_pill("Fastest", mix(theme.card_bg, c, 0.20), c));
         } else if is_slowest {
             let c = theme.slowest_lap_color();
-            lap_col = lap_col.push(style::badge_pill(
-                "Slowest",
-                mix(theme.card_bg, c, 0.20),
-                c,
-            ));
+            lap_col = lap_col.push(style::badge_pill("Slowest", mix(theme.card_bg, c, 0.20), c));
         }
 
         let row_bg = if is_fastest {

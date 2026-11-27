@@ -1,5 +1,7 @@
-//! Monotonic high-precision stopwatch with O(1) lap delta and fastest/slowest tracking.
+//! Monotonic high-precision stopwatch with O(1) lap delta, fastest/slowest tracking,
+//! and wall-clock persistence across window close, suspend, and system reboot.
 
+use crate::storage::{SavedLap, SavedStopwatch};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,92 @@ impl Stopwatch {
             last_lap_total: Duration::ZERO,
             fastest_index: None,
             slowest_index: None,
+        }
+    }
+
+    /// Reconstructs stopwatch state across close, suspend, or reboot using UTC wall-clock deltas.
+    pub fn from_saved(saved: &SavedStopwatch, now_instant: Instant, now_unix_ms: i64) -> Self {
+        let mut sw = Self::new();
+
+        let mut prev_total_ms = 0u64;
+        for lap in &saved.laps {
+            if lap.total_duration_ms < prev_total_ms {
+                continue;
+            }
+            let lap_ms = lap.total_duration_ms.saturating_sub(prev_total_ms);
+            prev_total_ms = lap.total_duration_ms;
+
+            let idx = sw.laps.len();
+            let lap_duration = Duration::from_millis(lap_ms);
+            let total_duration = Duration::from_millis(lap.total_duration_ms);
+            sw.laps.push(LapEntry {
+                number: idx + 1,
+                lap_duration,
+                total_duration,
+            });
+            sw.last_lap_total = total_duration;
+
+            match sw.fastest_index {
+                None => sw.fastest_index = Some(idx),
+                Some(best) if lap_duration < sw.laps[best].lap_duration => {
+                    sw.fastest_index = Some(idx);
+                }
+                _ => {}
+            }
+
+            match sw.slowest_index {
+                None => sw.slowest_index = Some(idx),
+                Some(worst) if lap_duration > sw.laps[worst].lap_duration => {
+                    sw.slowest_index = Some(idx);
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(started_unix_ms) = saved.started_unix_ms {
+            let delta_ms = now_unix_ms.saturating_sub(started_unix_ms).max(0) as u64;
+            let total_accumulated =
+                Duration::from_millis(saved.accumulated_ms.saturating_add(delta_ms))
+                    .max(sw.last_lap_total);
+            sw.state = StopwatchState::Running {
+                started_at: now_instant,
+                accumulated: total_accumulated,
+            };
+        } else if saved.accumulated_ms > 0 || !sw.laps.is_empty() {
+            let accumulated = Duration::from_millis(saved.accumulated_ms).max(sw.last_lap_total);
+            sw.state = StopwatchState::Paused { accumulated };
+        }
+
+        sw
+    }
+
+    /// Snapshots the stopwatch into a reboot-safe wall-clock representation.
+    pub fn to_saved_at(&self, now_instant: Instant, now_unix_ms: i64) -> SavedStopwatch {
+        let laps: Vec<SavedLap> = self
+            .laps
+            .iter()
+            .map(|lap| SavedLap {
+                number: lap.number,
+                lap_duration_ms: lap.lap_duration.as_millis().min(u64::MAX as u128) as u64,
+                total_duration_ms: lap.total_duration.as_millis().min(u64::MAX as u128) as u64,
+            })
+            .collect();
+
+        match self.state {
+            StopwatchState::Idle => SavedStopwatch::default(),
+            StopwatchState::Paused { accumulated } => SavedStopwatch {
+                accumulated_ms: accumulated.as_millis().min(u64::MAX as u128) as u64,
+                started_unix_ms: None,
+                laps,
+            },
+            StopwatchState::Running { .. } => {
+                let elapsed = self.elapsed_at(now_instant);
+                SavedStopwatch {
+                    accumulated_ms: elapsed.as_millis().min(u64::MAX as u128) as u64,
+                    started_unix_ms: Some(now_unix_ms),
+                    laps,
+                }
+            }
         }
     }
 
@@ -253,9 +341,64 @@ mod tests {
     }
 
     #[test]
+    fn persistence_survives_reboot_suspend_and_backward_clock_steps() {
+        let mut sw = Stopwatch::new();
+        let t0 = Instant::now();
+        sw.start_at(t0);
+        sw.lap_at(t0 + Duration::from_millis(2_000)).unwrap(); // lap 1: 2.0s
+        sw.lap_at(t0 + Duration::from_millis(3_200)).unwrap(); // lap 2: 1.2s (fastest)
+        sw.lap_at(t0 + Duration::from_millis(6_700)).unwrap(); // lap 3: 3.5s (slowest)
+
+        // Save while running at 8.0s elapsed.
+        let save_unix_ms = 1_764_260_000_000;
+        let saved_running = sw.to_saved_at(t0 + Duration::from_millis(8_000), save_unix_ms);
+        assert_eq!(saved_running.accumulated_ms, 8_000);
+        assert_eq!(saved_running.started_unix_ms, Some(save_unix_ms));
+        assert_eq!(saved_running.laps.len(), 3);
+
+        // Simulate reboot 45 seconds later with a brand-new monotonic Instant.
+        let after_reboot = Instant::now();
+        let restored = Stopwatch::from_saved(&saved_running, after_reboot, save_unix_ms + 45_000);
+        assert!(restored.is_running());
+        assert_eq!(
+            restored.elapsed_at(after_reboot),
+            Duration::from_millis(53_000)
+        );
+        assert_eq!(
+            restored.current_lap_elapsed_at(after_reboot),
+            Duration::from_millis(46_300)
+        );
+        assert_eq!(restored.fastest_and_slowest(), (Some(1), Some(2)));
+
+        // Backward NTP clock step must clamp delta to zero without panicking or losing progress.
+        let backward = Stopwatch::from_saved(&saved_running, after_reboot, save_unix_ms - 10_000);
+        assert!(backward.is_running());
+        assert_eq!(
+            backward.elapsed_at(after_reboot),
+            Duration::from_millis(8_000)
+        );
+
+        // Paused stopwatch does not advance across reboot.
+        sw.pause_at(t0 + Duration::from_millis(8_000));
+        let saved_paused = sw.to_saved_at(t0 + Duration::from_millis(8_000), save_unix_ms);
+        assert_eq!(saved_paused.started_unix_ms, None);
+        let restored_paused =
+            Stopwatch::from_saved(&saved_paused, after_reboot, save_unix_ms + 300_000);
+        assert!(restored_paused.is_paused());
+        assert_eq!(
+            restored_paused.elapsed_at(after_reboot),
+            Duration::from_millis(8_000)
+        );
+        assert_eq!(restored_paused.fastest_and_slowest(), (Some(1), Some(2)));
+    }
+
+    #[test]
     fn duration_formatting_handles_subhour_and_multihour() {
         assert_eq!(format_lap_duration(Duration::ZERO), "00:00.00");
-        assert_eq!(format_lap_duration(Duration::from_millis(65_430)), "01:05.43");
+        assert_eq!(
+            format_lap_duration(Duration::from_millis(65_430)),
+            "01:05.43"
+        );
         assert_eq!(
             format_lap_duration(Duration::from_millis(3_661_090)),
             "1:01:01.09"

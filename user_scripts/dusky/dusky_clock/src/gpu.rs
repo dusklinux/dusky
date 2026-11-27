@@ -139,7 +139,8 @@ fn configure_environment() -> Vec<&'static str> {
             keys.push("DRI_PRIME");
         }
         let mesa_egl = "/usr/share/glvnd/egl_vendor.d/50_mesa.json";
-        if env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none() && Path::new(mesa_egl).is_file() {
+        if env::var_os("__EGL_VENDOR_LIBRARY_FILENAMES").is_none() && Path::new(mesa_egl).is_file()
+        {
             unsafe { env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", mesa_egl) };
             keys.push("__EGL_VENDOR_LIBRARY_FILENAMES");
         }

@@ -3,13 +3,15 @@
 //!
 //! Spawns a single lazy `clock-audio` worker thread on first sound playback
 //! that exclusively owns and reaps every audio child process, so clicking
-//! Dismiss/Snooze never blocks the UI thread and never leaks zombies.
+//! Dismiss/Snooze never blocks the UI thread and never leaks zombies, while
+//! daemon self-teardown can gracefully drain in-flight one-shot chimes.
 
 use std::env;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{OnceLock, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -45,29 +47,58 @@ enum AudioCmd {
     StopAlarmLoop,
     PlayOneShot(PathBuf),
     StopAll,
+    DrainAndShutdown(Instant),
     Shutdown,
 }
 
 struct AudioWorker {
     tx: mpsc::Sender<AudioCmd>,
     handle: Option<JoinHandle<()>>,
+    pending_cmds: Arc<AtomicUsize>,
+    audio_active: Arc<AtomicBool>,
 }
 
 impl AudioWorker {
     fn spawn(player: AudioPlayer) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
+        let pending_cmds = Arc::new(AtomicUsize::new(0));
+        let audio_active = Arc::new(AtomicBool::new(false));
+        let worker_pending = Arc::clone(&pending_cmds);
+        let worker_active = Arc::clone(&audio_active);
+
         let handle = thread::Builder::new()
             .name("clock-audio".into())
-            .spawn(move || run_audio_worker(player, rx))
+            .spawn(move || run_audio_worker(player, rx, worker_pending, worker_active))
             .ok()?;
+
         Some(Self {
             tx,
             handle: Some(handle),
+            pending_cmds,
+            audio_active,
         })
     }
 
     fn send(&self, cmd: AudioCmd) {
-        let _ = self.tx.send(cmd);
+        let counts_as_pending =
+            matches!(cmd, AudioCmd::StartAlarmLoop(_) | AudioCmd::PlayOneShot(_));
+        if counts_as_pending {
+            self.pending_cmds.fetch_add(1, Ordering::AcqRel);
+        }
+        if self.tx.send(cmd).is_err() && counts_as_pending {
+            self.pending_cmds.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending_cmds.load(Ordering::Acquire) > 0 || self.audio_active.load(Ordering::Acquire)
+    }
+
+    fn drain_and_shutdown(&mut self, deadline: Instant) {
+        let _ = self.tx.send(AudioCmd::DrainAndShutdown(deadline));
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 
     fn shutdown(&mut self) {
@@ -101,8 +132,14 @@ impl AlertManager {
 
     pub fn notify_alarm(&mut self, title: &str, body: &str, play_sound: bool) {
         self.spawn_notification("critical", title, body);
-        if play_sound
-            && let Some(sound) = resolve_first_existing_sound(ALARM_SOUND_CANDIDATES)
+        if play_sound {
+            self.ensure_alarm_sound_loop();
+        }
+    }
+
+    /// Idempotently ensures the alarm audio loop is playing (used for ringing handoff).
+    pub fn ensure_alarm_sound_loop(&mut self) {
+        if let Some(sound) = resolve_first_existing_sound(ALARM_SOUND_CANDIDATES)
             && let Some(worker) = self.ensure_audio_worker()
         {
             worker.send(AudioCmd::StartAlarmLoop(sound));
@@ -151,6 +188,33 @@ impl AlertManager {
     pub fn reap_notifications(&mut self) {
         self.notify_children
             .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    }
+
+    /// Returns `true` if any `notify-send` child or audio playback is still in flight.
+    pub fn has_pending_alerts(&mut self) -> bool {
+        self.reap_notifications();
+        !self.notify_children.is_empty() || self.worker.as_ref().is_some_and(AudioWorker::is_busy)
+    }
+
+    /// Gracefully drains any in-flight one-shot audio chimes and notification children
+    /// up to `timeout` before shutting down the worker (prevents cutting off timer chimes
+    /// during daemon self-teardown).
+    pub fn drain_and_shutdown(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+
+        if let Some(mut worker) = self.worker.take() {
+            worker.drain_and_shutdown(deadline);
+        }
+
+        loop {
+            self.reap_notifications();
+            if self.notify_children.is_empty() || Instant::now() >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(AUDIO_POLL_INTERVAL));
+        }
+        self.reap_notifications();
     }
 
     pub fn shutdown(&mut self) {
@@ -225,12 +289,22 @@ fn build_audio_command(player: &AudioPlayer, sound_path: &Path) -> Command {
     cmd
 }
 
-fn run_audio_worker(player: AudioPlayer, rx: mpsc::Receiver<AudioCmd>) {
+fn run_audio_worker(
+    player: AudioPlayer,
+    rx: mpsc::Receiver<AudioCmd>,
+    pending_cmds: Arc<AtomicUsize>,
+    audio_active: Arc<AtomicBool>,
+) {
     let mut looping_sound: Option<PathBuf> = None;
     let mut active_child: Option<Child> = None;
     let mut next_loop_at: Option<Instant> = None;
 
     loop {
+        audio_active.store(
+            active_child.is_some() || looping_sound.is_some(),
+            Ordering::Release,
+        );
+
         let cmd_result = if active_child.is_none() && looping_sound.is_none() {
             rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
         } else {
@@ -249,6 +323,11 @@ fn run_audio_worker(player: AudioPlayer, rx: mpsc::Receiver<AudioCmd>) {
                         Err(_) => looping_sound = None,
                     }
                 }
+                audio_active.store(
+                    active_child.is_some() || looping_sound.is_some(),
+                    Ordering::Release,
+                );
+                pending_cmds.fetch_sub(1, Ordering::AcqRel);
             }
             Ok(AudioCmd::StopAlarmLoop) => {
                 looping_sound = None;
@@ -263,14 +342,42 @@ fn run_audio_worker(player: AudioPlayer, rx: mpsc::Receiver<AudioCmd>) {
                         active_child = Some(child);
                     }
                 }
+                audio_active.store(
+                    active_child.is_some() || looping_sound.is_some(),
+                    Ordering::Release,
+                );
+                pending_cmds.fetch_sub(1, Ordering::AcqRel);
             }
             Ok(AudioCmd::StopAll) => {
                 looping_sound = None;
                 next_loop_at = None;
                 kill_and_reap(&mut active_child);
             }
+            Ok(AudioCmd::DrainAndShutdown(deadline)) => {
+                looping_sound = None;
+                next_loop_at = None;
+                while let Some(child) = active_child.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            active_child = None;
+                            break;
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                kill_and_reap(&mut active_child);
+                                break;
+                            }
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            thread::sleep(remaining.min(AUDIO_POLL_INTERVAL));
+                        }
+                    }
+                }
+                audio_active.store(false, Ordering::Release);
+                break;
+            }
             Ok(AudioCmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                 kill_and_reap(&mut active_child);
+                audio_active.store(false, Ordering::Release);
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -395,7 +502,10 @@ mod tests {
             },
             sound,
         );
-        let pw_args: Vec<_> = pw.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let pw_args: Vec<_> = pw
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         assert_eq!(pw_args, vec![sound.to_string_lossy()]);
 
         let canberra = build_audio_command(
@@ -416,6 +526,7 @@ mod tests {
     fn alert_manager_starts_lazily_and_shuts_down_cleanly() {
         let mut alerts = AlertManager::new();
         assert!(alerts.worker.is_none());
+        assert!(!alerts.has_pending_alerts());
         alerts.stop_alarm_sound();
         alerts.stop_all_sound();
         alerts.reap_notifications();
@@ -461,13 +572,48 @@ mod tests {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(
-            fs::read_to_string(&marker).unwrap_or_default(),
-            sound_str
-        );
+        assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), sound_str);
 
         alerts.shutdown();
         assert!(alerts.worker.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn drain_and_shutdown_waits_for_in_flight_one_shot_audio_instead_of_killing_it() {
+        let root = env::temp_dir().join(format!("dusky-clock-drain-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+
+        let marker = root.join("finished.txt");
+        let sound_file = root.join("complete.oga");
+        fs::write(&sound_file, b"mock-chime").unwrap();
+
+        let mock_player = root.join("slow-play");
+        fs::write(
+            &mock_player,
+            format!(
+                "#!/bin/sh\nsleep 0.12\nprintf 'done' > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&mock_player, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut alerts = AlertManager::new();
+        alerts.worker = AudioWorker::spawn(AudioPlayer {
+            kind: AudioBackendKind::PwPlay,
+            binary: mock_player,
+        });
+
+        let sound_str = sound_file.to_string_lossy().into_owned();
+        assert!(alerts.preview_sound_from_candidates(&[sound_str.as_str()]));
+        assert!(alerts.has_pending_alerts());
+
+        // Drain gracefully allows the 120ms one-shot player to complete naturally.
+        alerts.drain_and_shutdown(Duration::from_secs(2));
+        assert!(alerts.worker.is_none());
+        assert_eq!(fs::read_to_string(&marker).unwrap_or_default(), "done");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

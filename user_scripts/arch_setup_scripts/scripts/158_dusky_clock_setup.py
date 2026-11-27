@@ -420,6 +420,38 @@ def install_desktop_entry(launcher: Path) -> bool:
         temporary_desktop.unlink(missing_ok=True)
 
 
+def restart_active_user_service() -> None:
+    """Restart dusky_clock.service only if it is already active so updated binaries take effect."""
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return
+    try:
+        active = subprocess.run(
+            [systemctl, "--user", "is-active", "--quiet", "dusky_clock.service"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        if active.returncode != 0:
+            return
+        restarted = subprocess.run(
+            [systemctl, "--user", "try-restart", "dusky_clock.service"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if restarted.returncode == 0:
+            log("OK", "Restarted active dusky_clock.service with updated binary")
+        else:
+            stderr = restarted.stderr.strip()
+            log("WARN", f"Could not restart dusky_clock.service: {stderr or restarted.returncode}")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def setup(project: Path, install_dir: Path, force: bool) -> int:
     binary = install_dir / "dusky_clock"
     manifest_path = install_dir / "binary_manifest.json"
@@ -485,6 +517,7 @@ def setup(project: Path, install_dir: Path, force: bool) -> int:
         return 1
 
     install_desktop_entry(launcher)
+    restart_active_user_service()
 
     (project / "bin/dusky_clock").unlink(missing_ok=True)
     try:

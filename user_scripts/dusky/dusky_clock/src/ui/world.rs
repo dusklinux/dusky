@@ -116,7 +116,11 @@ fn local_hero_card(app: &ClockApp, compact: bool) -> Element<'_, Message> {
     } else {
         "Add City"
     };
-    let add_icon = if app.world_search_open { "close" } else { "plus" };
+    let add_icon = if app.world_search_open {
+        "close"
+    } else {
+        "plus"
+    };
     let add_fg = if app.world_search_open {
         theme.fg
     } else {
@@ -266,7 +270,9 @@ fn search_panel(app: &ClockApp) -> Element<'_, Message> {
             .width(Length::Fill)
             .padding(Padding::from([7, 10]))
             .style(style::subtle_row_button(theme, already_added))
-            .on_press_maybe((!already_added).then(|| Message::AddWorldZone(entry.iana.to_string())));
+            .on_press_maybe(
+                (!already_added).then(|| Message::AddWorldZone(entry.iana.to_string())),
+            );
 
             results_col = results_col.push(row_btn);
         }
@@ -522,9 +528,11 @@ fn empty_state(app: &ClockApp) -> Element<'_, Message> {
                     .color(theme.fg),
             )
             .push(
-                text("Compare cities and UTC offsets offline using the full IANA timezone database.")
-                    .size(13)
-                    .color(theme.fg_muted),
+                text(
+                    "Compare cities and UTC offsets offline using the full IANA timezone database.",
+                )
+                .size(13)
+                .color(theme.fg_muted),
             )
             .push(style::v_spacer(Length::Fixed(4.0)))
             .push(quick_row),

@@ -27,15 +27,12 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
     };
 
     let next_summary = app.alarms.next_active_summary(app.now_local);
-    let mut status_row = Row::new()
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .push(
-            text(count_label)
-                .size(14)
-                .font(style::bold_font())
-                .color(theme.fg),
-        );
+    let mut status_row = Row::new().spacing(8).align_y(Alignment::Center).push(
+        text(count_label)
+            .size(14)
+            .font(style::bold_font())
+            .color(theme.fg),
+    );
 
     if let Some(next_text) = next_summary {
         status_row = status_row.push(style::badge_pill(
@@ -79,10 +76,7 @@ pub fn view(app: &ClockApp) -> Element<'_, Message> {
         .push(style::h_spacer(Length::Fill))
         .push(new_btn);
 
-    let mut body = Column::new()
-        .spacing(12)
-        .width(Length::Fill)
-        .push(toolbar);
+    let mut body = Column::new().spacing(12).width(Length::Fill).push(toolbar);
 
     if app.alarms.alarms.is_empty() {
         body = body.push(empty_state(app));
@@ -144,11 +138,7 @@ fn alarm_card<'a>(app: &'a ClockApp, alarm: &'a Alarm, compact: bool) -> Element
         text(alarm.display_label().to_string())
             .size(13)
             .font(style::bold_font())
-            .color(if is_active {
-                theme.fg
-            } else {
-                theme.fg_muted
-            }),
+            .color(if is_active { theme.fg } else { theme.fg_muted }),
     );
 
     if alarm.missed {
@@ -398,7 +388,12 @@ pub fn editor_modal(app: &ClockApp) -> Element<'_, Message> {
         .spacing(8)
         .align_y(Alignment::Center)
         .push(render_icon("bell", 16.0, theme.accent))
-        .push(text(title).size(15).font(style::bold_font()).color(theme.fg))
+        .push(
+            text(title)
+                .size(15)
+                .font(style::bold_font())
+                .color(theme.fg),
+        )
         .push(style::h_spacer(Length::Fill))
         .push(
             button(render_icon("close", 14.0, theme.fg_muted))

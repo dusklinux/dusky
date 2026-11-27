@@ -331,10 +331,7 @@ pub fn format_day_relation(zone_date: NaiveDate, ref_date: NaiveDate) -> String 
 }
 
 pub fn format_city_name(iana: &str) -> String {
-    iana.rsplit('/')
-        .next()
-        .unwrap_or(iana)
-        .replace('_', " ")
+    iana.rsplit('/').next().unwrap_or(iana).replace('_', " ")
 }
 
 pub fn format_region_name(iana: &str) -> String {

@@ -58,11 +58,7 @@ fn creator_card(app: &ClockApp, compact: bool) -> Element<'_, Message> {
         .padding(Padding::from([5, 10]))
         .style(style::secondary_button(theme))
         .on_press(Message::TimerPresetStart(secs));
-        if fill {
-            btn.width(Length::Fill)
-        } else {
-            btn
-        }
+        if fill { btn.width(Length::Fill) } else { btn }
     };
 
     let presets_section: Element<'_, Message> = if compact {
@@ -274,11 +270,7 @@ fn timer_card<'a>(
             theme.tertiary,
         )
     } else {
-        (
-            "Ready",
-            mix(theme.card_bg, theme.fg, 0.08),
-            theme.fg_muted,
-        )
+        ("Ready", mix(theme.card_bg, theme.fg, 0.08), theme.fg_muted)
     };
 
     let mut title_row = Row::new()
@@ -301,7 +293,12 @@ fn timer_card<'a>(
     if let Some(end_dt) = timer.projected_end_time(app.now_instant, app.now_local) {
         let end_label = format!(
             "Ends {}",
-            format_clock_time(end_dt.hour() as u8, end_dt.minute() as u8, None, app.use_24h)
+            format_clock_time(
+                end_dt.hour() as u8,
+                end_dt.minute() as u8,
+                None,
+                app.use_24h
+            )
         );
         title_row = title_row.push(
             text(format!("· {end_label}"))

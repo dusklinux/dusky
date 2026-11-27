@@ -348,10 +348,7 @@ mod tests {
         for scale in [1.0_f32, 1.5, 2.0] {
             scene(&mut native);
             scene(&mut wrapper);
-            let size = Size::new(
-                (160.0 * scale).ceil() as u32,
-                (90.0 * scale).ceil() as u32,
-            );
+            let size = Size::new((160.0 * scale).ceil() as u32, (90.0 * scale).ceil() as u32);
             assert_eq!(
                 renderer::Headless::screenshot(&mut native, size, scale, Color::BLACK),
                 wrapper.screenshot(size, scale, Color::BLACK),

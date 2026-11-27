@@ -304,23 +304,43 @@ impl AppTheme {
     }
 
     pub fn grid_line(&self) -> Color {
-        mix(self.bg, self.border, if self.is_light() { 0.36 } else { 0.30 })
+        mix(
+            self.bg,
+            self.border,
+            if self.is_light() { 0.36 } else { 0.30 },
+        )
     }
 
     pub fn grid_line_subtle(&self) -> Color {
-        mix(self.bg, self.border, if self.is_light() { 0.18 } else { 0.14 })
+        mix(
+            self.bg,
+            self.border,
+            if self.is_light() { 0.18 } else { 0.14 },
+        )
     }
 
     pub fn surface_border(&self) -> Color {
-        mix(self.bg, self.border, if self.is_light() { 0.55 } else { 0.48 })
+        mix(
+            self.bg,
+            self.border,
+            if self.is_light() { 0.55 } else { 0.48 },
+        )
     }
 
     pub fn selected_tint(&self) -> Color {
-        mix(self.bg, self.accent, if self.is_light() { 0.18 } else { 0.14 })
+        mix(
+            self.bg,
+            self.accent,
+            if self.is_light() { 0.18 } else { 0.14 },
+        )
     }
 
     pub fn hover_tint(&self) -> Color {
-        mix(self.bg, self.fg, if self.is_light() { 0.075 } else { 0.065 })
+        mix(
+            self.bg,
+            self.fg,
+            if self.is_light() { 0.075 } else { 0.065 },
+        )
     }
 
     pub fn muted_fg(&self) -> Color {
@@ -454,10 +474,8 @@ mod tests {
 
     #[test]
     fn theme_stamp_skips_unchanged_detects_atomic_replace_and_retries_malformed() {
-        let root = std::env::temp_dir().join(format!(
-            "dusky-clock-theme-stamp-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("dusky-clock-theme-stamp-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let palette = root.join("dusky.json");
