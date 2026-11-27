@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Dusky Clock
+GenericName=Clocks
+Comment=Native Wayland clocks app with world clocks, alarms, stopwatch, timers, and Matugen theming
+Exec=dusky_clock
+Icon=org.gnome.clocks
+Terminal=false
+Categories=Utility;Clock;
+Keywords=Clock;World;Alarm;Stopwatch;Timer;Timezone;dusky;
+StartupNotify=true
+StartupWMClass=dusky_clock

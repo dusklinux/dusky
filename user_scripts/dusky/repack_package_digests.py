@@ -32,6 +32,7 @@ PACKAGE_MODULES: dict[str, tuple[str, Path]] = {
     "dusky_calendar": ("155_dusky_calendar_setup", DUSKY_DIR / "dusky_calendar"),
     "dusky_bluetooth": ("156_dusky_bluetooth_setup", DUSKY_DIR / "dusky_bluetooth"),
     "dusky_calculator": ("157_dusky_calculator_setup", DUSKY_DIR / "dusky_calculator"),
+    "dusky_clock": ("158_dusky_clock_setup", DUSKY_DIR / "dusky_clock"),
 }
 
 

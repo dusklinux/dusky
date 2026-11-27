@@ -343,6 +343,15 @@ hl.window_rule({
     center = true
 })
 
+--- Dusky Clock (pure Rust) ---
+hl.window_rule({
+    name = "dusky_clock_window",
+    match = { class = "^(dusky_clock)$" },
+    float = true,
+    size = {760, 560},
+    center = true
+})
+
 --- Gparted ---
 hl.window_rule({
     name = "gparted",
