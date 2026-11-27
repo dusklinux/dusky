@@ -152,8 +152,6 @@ audio = [
     "bluez-hid2hci",
     "bluez-libs",
     "bluez-obex",
-    "blueman",
-    "bluetui",
     "pavucontrol",
     "gst-plugins-base",
     "gst-libav",
@@ -370,8 +368,6 @@ gnome = [
     "cameractrls",
     "loupe",
     "mousepad",
-    "gnome-calculator",
-    "gnome-clocks",
 ]
 
 productivity = [

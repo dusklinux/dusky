@@ -58,6 +58,8 @@ Productivity| libreoffice-still     | Microsoft Office alternative (Stable)
 # Productivity| libreoffice-fresh     | Microsoft Office alternative (latest)
 Productivity| calcurse              | Text-based calendar and scheduling application
 Productivity| gnome-calendar        | Simple and beautiful calendar (GNOME)
+Productivity| gnome-calculator      | Calculator (GNOME)
+Productivity| gnome-clocks          | Clocks, alarms and timers (GNOME)
 Productivity| blanket               | Ambient noise player for focus and productivity
 Productivity| errands               | Simple to-do list application
 Productivity| obsidian              | Markdown-based knowledge base and note taking
@@ -110,6 +112,8 @@ Drivers     | usbmuxd               | Socket daemon to multiplex connections to 
 Drivers     | cuda                  | NVIDIA's parallel computing architecture toolkit
 Drivers     | cudnn                 | NVIDIA CUDA Deep Neural Network library
 Hardware    | asusctl               | ASUS ROG/TUF control
+Hardware    | blueman               | Bluetooth manager GUI (GNOME)
+Hardware    | bluetui               | Bluetooth manager (TUI)
 Hardware    | fcitx5                | For Non-English Keyboard characters
 Hardware    | fcitx5-gtk            | GTK-frontend For Non-English Keyboard characters
 Hardware    | fcitx5-qt             | QT-frontend For Non-English Keyboard characters

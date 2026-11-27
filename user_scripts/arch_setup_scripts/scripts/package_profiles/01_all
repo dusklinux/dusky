@@ -99,8 +99,6 @@ bluez-utils
 bluez-hid2hci
 bluez-libs
 bluez-obex
-blueman
-bluetui
 pavucontrol
 gst-plugins-base
 gst-libav
@@ -342,8 +340,6 @@ snapshot
 cameractrls
 loupe
 mousepad
-gnome-calculator
-gnome-clocks
 # Group 13: Productivity
 zathura
 zathura-pdf-mupdf
