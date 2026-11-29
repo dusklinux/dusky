@@ -54,7 +54,7 @@ class SystemdEngine(BaseEngine):
         if units is not None and not units:
             return {}
         cmd = cls._prefix(scope) + [
-            "list-unit-files", "--type=service,timer", "--no-pager", "--no-legend", "--full"
+            "list-unit-files", "--type=service,timer,socket", "--no-pager", "--no-legend", "--full"
         ]
         if units is not None:
             cmd.extend(units)
