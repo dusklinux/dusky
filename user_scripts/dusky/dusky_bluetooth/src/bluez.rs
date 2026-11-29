@@ -50,6 +50,7 @@ const TRAFFIC_ACTIVE_INTERVAL: Duration = Duration::from_secs(1);
 const TRAFFIC_IDLE_INTERVAL: Duration = Duration::from_secs(2);
 const RFKILL_IDLE_INTERVAL: Duration = Duration::from_secs(3);
 const RFKILL_UNBLOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const RFKILL_PKEXEC_TIMEOUT: Duration = Duration::from_secs(60);
 const HYDRATE_RETRY_DELAYS: [Duration; 4] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
@@ -1498,7 +1499,9 @@ fn handle_command(
                 .spawn(
                     async move {
                         if powered {
-                            unblock_bluetooth_rfkill().await;
+                            let active_hci =
+                                adapter_path.rsplit('/').next().map(str::to_owned);
+                            unblock_bluetooth_rfkill(active_hci).await;
                         }
                         if let Err(err) = set_dbus_property(
                             &conn,
@@ -2036,10 +2039,14 @@ fn run_bounded_status(program: &str, args: &[&str], timeout: Duration) -> bool {
     }
 }
 
-/// Clear any software RF-kill block on Bluetooth before powering the adapter on,
-/// matching `dusky_tray` (`sudo -n /usr/bin/rfkill unblock bluetooth`) on a
-/// dedicated OS thread so `zbus`'s async executor never blocks.
-async fn unblock_bluetooth_rfkill() {
+/// Clear any software RF-kill block on Bluetooth before powering the adapter on:
+/// try `sudo -n /usr/bin/rfkill` (matching `dusky_tray`), then unprivileged
+/// `/usr/bin/rfkill`, then `pkexec` as a Polkit fallback. Runs on a dedicated OS
+/// thread so `zbus`'s async executor never blocks.
+async fn unblock_bluetooth_rfkill(active_hci: Option<String>) {
+    if !read_bluetooth_rfkill(Path::new("/sys/class/rfkill"), active_hci.as_deref()).soft_blocked {
+        return;
+    }
     let (tx, rx) = oneshot::channel();
     let spawned = std::thread::Builder::new()
         .name("bluetooth-rfkill".into())
@@ -2052,6 +2059,10 @@ async fn unblock_bluetooth_rfkill() {
                 "/usr/bin/rfkill",
                 &["unblock", "bluetooth"],
                 RFKILL_UNBLOCK_TIMEOUT,
+            ) || run_bounded_status(
+                "/usr/bin/pkexec",
+                &["/usr/bin/rfkill", "unblock", "bluetooth"],
+                RFKILL_PKEXEC_TIMEOUT,
             );
             let _ = tx.send(unblocked);
         });

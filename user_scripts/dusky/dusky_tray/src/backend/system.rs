@@ -1110,21 +1110,45 @@ pub fn get_bt() -> Option<bool> {
     read_busctl_bool(&out)
 }
 
+fn bt_rfkill_soft_blocked() -> bool {
+    let Ok(entries) = std::fs::read_dir(Path::new("/sys/class/rfkill")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let dir = entry.path();
+        let is_bt = std::fs::read_to_string(dir.join("type"))
+            .is_ok_and(|t| t.trim().eq_ignore_ascii_case("bluetooth"));
+        is_bt
+            && std::fs::read_to_string(dir.join("soft"))
+                .is_ok_and(|s| s.trim() == "1")
+    })
+}
+
+fn unblock_bt_rfkill() {
+    if !bt_rfkill_soft_blocked() {
+        return;
+    }
+    let try_cmd = |argv: &[&str], timeout: Duration| -> bool {
+        let owned: Vec<String> = argv.iter().map(|&s| s.to_owned()).collect();
+        run_command(&owned, timeout, false).is_some_and(|out| out.status)
+    };
+    let _ = try_cmd(
+        &["/usr/bin/sudo", "-n", "/usr/bin/rfkill", "unblock", "bluetooth"],
+        Duration::from_secs(2),
+    ) || try_cmd(
+        &["/usr/bin/rfkill", "unblock", "bluetooth"],
+        Duration::from_secs(2),
+    ) || try_cmd(
+        &["/usr/bin/pkexec", "/usr/bin/rfkill", "unblock", "bluetooth"],
+        Duration::from_secs(60),
+    );
+}
+
 pub fn set_bt(on: bool) -> Option<bool> {
     let adapter = bt_adapter()?;
     let bus = which("busctl")?;
     if on {
-        let _ = run_command(
-            &[
-                "/usr/bin/sudo".into(),
-                "-n".into(),
-                "/usr/bin/rfkill".into(),
-                "unblock".into(),
-                "bluetooth".into(),
-            ],
-            Duration::from_secs(2),
-            false,
-        );
+        unblock_bt_rfkill();
     }
     let val = if on { "true" } else { "false" };
     let _ = run_command(
