@@ -192,6 +192,7 @@ tasks = [
     # "U | once | system_update.sh --pacman",
     "S | once | fix_wayland_session.py",
     "S | once | cleanup_stale_boot_mem_reclaim.py",
+    "U | once | cleanup_stale_dbus_services.py",
     "S | once,ignore-fail | rename_already_deployed_servcies.py",
     "S | once | uninstall_tailscale.sh --uninstall",
     "U | tui_starship.py --apply-state",
