@@ -4441,20 +4441,20 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky TTS (Kokoro)"
+title = "Dusky TTS (Phonon)"
 button_text = "Install"
-description = "Supports Nvidia, AMD, CPU"
+description = "Gradium Phonon (CPU q8, optional Nvidia CUDA)"
 icon = "audio-speakers-symbolic"
 
 style = "suggested"
 [pages.layout.items.on_press]
 type = "exec"
-command = "kitty --class kokoro_installer.sh --hold sh -c \"$HOME/user_scripts/tts_stt/dusky_kokoro/kokoro_installer.sh\""
+command = "kitty --class phonon_installer.sh --hold sh -c \"$HOME/user_scripts/tts_stt/dusky_phonon/phonon_installer.sh\""
 
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Kokoro TTS Engine"
+title = "Phonon TTS Engine"
 description = "Configure voice models, speech rates, and daemon options"
 icon = "audio-speakers-symbolic"
 
@@ -4463,7 +4463,7 @@ icon = "audio-speakers-symbolic"
 style = "suggested"
 [pages.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "kitty --class dusky_kokoro_tui --title \"Kokoro TTS Engine TUI\" --hold $HOME/user_scripts/tts_stt/dusky_kokoro/tui/kokoro_tui.sh"
+command = "kitty --class dusky_tui --title \"Phonon TTS Engine TUI\" --hold python3 $HOME/user_scripts/tts_stt/dusky_phonon/tui_phonon.py"
 
 
 [[pages.layout]]
