@@ -237,7 +237,7 @@ class PlaybackConfig:
     audio_buffer_s: float = 0.15           # mpv --audio-buffer (seconds)
     volume: int = 100
     cache_max_mb: int = 512
-    use_user_mpv_config: bool = False
+    use_user_mpv_config: bool = True
     extra_args: tuple[str, ...] = ()
     prefetch_chunks: int = 32              # 32 x 80 ms ~= 2.56 s buffered ahead
     write_stall_timeout_s: float = 0.0
@@ -355,7 +355,7 @@ audio_device = ""          # mpv --audio-device (list with: mpv --audio-device=h
 audio_buffer_s = 0.15      # mpv audio output buffer in seconds (0.02 .. 2.0)
 volume = 100
 cache_max_mb = 512         # mpv demuxer cache: synthesis may run this far ahead of playback
-use_user_mpv_config = false   # false (--no-config) avoids video scripts/keep-open conflicts
+use_user_mpv_config = true    # true loads ~/.config/mpv/ (set false for --no-config)
 extra_args = []
 prefetch_chunks = 32       # 80 ms PCM chunks buffered ahead of mpv (32 ~= 2.56 s)
 write_stall_timeout_s = 0.0   # abort if mpv stops consuming audio for this long (0 = never)
