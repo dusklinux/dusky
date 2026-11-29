@@ -36,7 +36,7 @@ from python.frontend.core_types import ConfigItem
 # =============================================================================
 # 1. CORE APPLICATION ROUTING & METADATA
 # =============================================================================
-ENGINE_TYPE = "toml"
+ENGINE_TYPE = "phonon"
 TARGET_FILE = os.environ.get("DUSKY_PHONON_CONFIG") or str(
     Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
     / "dusky_phonon"
