@@ -3797,7 +3797,7 @@ def run_synth_worker(args: argparse.Namespace) -> int:
             for name, data in initial["config"].items()
         })
         _validate(cfg)
-        setup_logging(cfg.logging, os.environ.get("DUSKY_PHONON_LOG_LEVEL"))
+        setup_logging(cfg.logging)
         _apply_engine_env(cfg)
         config_file = _expand_path(args.config) if args.config else default_config_path()
         paths = dataclasses.replace(

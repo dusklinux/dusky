@@ -952,8 +952,9 @@ PYOFFV
         return 0
     fi
 
-    local upstream_jsonl filtered_tmp
-    upstream_jsonl=$(mktemp "${TMPDIR:-/tmp}/dusky_phonon_voices.XXXXXX.jsonl")
+    local tmp_dir upstream_jsonl filtered_tmp
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/dusky_phonon_voices.XXXXXX")
+    upstream_jsonl="$tmp_dir/voices.jsonl"
     filtered_tmp="$filtered_jsonl.tmp"
     download_artifact "$HF_BASE/$VOICES_REPO/resolve/main/voices.jsonl" "$upstream_jsonl" jsonl 0
     local -a voice_files=()
@@ -1001,7 +1002,7 @@ for fn in selected_files:
 PYFILTER
 )
 
-    rm -f -- "$upstream_jsonl"
+    rm -rf -- "$tmp_dir"
 
     info "caching ${#voice_files[@]} English voice embeddings into $VOICE_CATALOG_DIR"
     local rel
@@ -1136,7 +1137,6 @@ PYPATCH
 
 write_units() {
     (( NO_SYSTEMD )) && { info "skipping systemd units (--no-systemd)"; return 0; }
-    have systemctl || { warn "systemctl not found - skipping units"; return 0; }
     mkdir -p "$UNIT_DIR"
 
     local socket_path sock_state

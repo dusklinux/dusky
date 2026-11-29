@@ -226,10 +226,10 @@ read_selection() {  # clipboard | primary -> stdout (empty when there is no text
         line="${line%$'\r'}"
         lower="${line,,}"
         case "$lower" in
-            'text/plain;charset=utf-8') [[ -z "$mime_utf8" ]]   && mime_utf8="$line" ;;
-            'text/plain')               [[ -z "$mime_plain" ]]  && mime_plain="$line" ;;
-            utf8_string|string|text)    [[ -z "$mime_legacy" ]] && mime_legacy="$line" ;;
-            text/*)                     [[ -z "$mime_any" ]]    && mime_any="$line" ;;
+            'text/plain;charset=utf-8') mime_utf8="${mime_utf8:-$line}" ;;
+            'text/plain')               mime_plain="${mime_plain:-$line}" ;;
+            utf8_string|string|text)    mime_legacy="${mime_legacy:-$line}" ;;
+            text/*)                     mime_any="${mime_any:-$line}" ;;
         esac
     done <<< "$types"
 
@@ -416,7 +416,19 @@ case "$ACTION" in
             _cleanup_debug() {
                 systemctl --user unset-environment DUSKY_PHONON_LOG_LEVEL >/dev/null 2>&1 || true
                 if daemon_running; then
-                    ctl reload --timeout 5 >/dev/null 2>&1 || true
+                    local revert_level="INFO" line in_logging=0
+                    if [[ -r "$CONFIG_FILE" ]]; then
+                        while IFS= read -r line; do
+                            line="${line%%#*}"
+                            if [[ "$line" =~ ^[[:space:]]*\[([^\]]+)\] ]]; then
+                                [[ "${BASH_REMATCH[1]}" =~ ^[[:space:]]*logging[[:space:]]*$ ]] && in_logging=1 || in_logging=0
+                            elif (( in_logging )) && [[ "$line" =~ ^[[:space:]]*level[[:space:]]*=[[:space:]]*([\"\'])([^\"\']+)([\"\']) ]]; then
+                                revert_level="${BASH_REMATCH[2]^^}"
+                                break
+                            fi
+                        done < "$CONFIG_FILE"
+                    fi
+                    ctl loglevel "$revert_level" --timeout 5 >/dev/null 2>&1 || true
                 fi
             }
             trap _cleanup_debug EXIT
