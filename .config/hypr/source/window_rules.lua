@@ -1006,10 +1006,10 @@ hl.window_rule({
     center = true
 })
 
---- Kokoro_GPU script ---
+--- Dusky Phonon TTS ---
 hl.window_rule({
-    name = "kokoro",
-    match = { class = "^(kokoro)$" },
+    name = "dusky_phonon",
+    match = { class = "^(dusky_phonon)$" },
     float = true,
     pin = true,
     size = {254, 90},
@@ -1018,10 +1018,10 @@ hl.window_rule({
     opaque = true
 })
 
---- Kokoro Setup ---
+--- Dusky Phonon Setup ---
 hl.window_rule({
-    name = "kokoro_installer.sh",
-    match = { class = "^(kokoro_installer.sh)$" },
+    name = "phonon_installer.sh",
+    match = { class = "^(phonon_installer.sh)$" },
     float = true,
     pin = true,
     size = {876, 601}

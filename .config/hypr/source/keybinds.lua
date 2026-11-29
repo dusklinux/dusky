@@ -614,14 +614,14 @@ hl.bind(
 
 
 
--- Kokoro TTS
+-- Dusky Phonon TTS
 hl.bind(
     "SUPER + O",
-    hl.dsp.exec_cmd("wl-copy \"$(wl-paste -p)\" && " .. dusky_scripts .. "tts_stt/dusky_kokoro/trigger.sh"),
-    { description = "TTS Kokoro GPU" }
+    hl.dsp.exec_cmd("wl-copy \"$(wl-paste -p)\" && " .. dusky_scripts .. "tts_stt/dusky_phonon/trigger.sh"),
+    { description = "TTS Dusky Phonon" }
 )
 
--- Kokoro TTS - VC Routed
+-- Dusky Phonon TTS - VC Routed
 hl.bind(
     "SUPER + SHIFT + O",
     hl.dsp.exec_cmd(dusky_scripts .. "audio/router/TTS_VC.sh"),
