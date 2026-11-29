@@ -23,7 +23,7 @@ shopt -s inherit_errexit
 
 INSTALLER_VERSION="1.0.0"
 PTTS_MIN="0.7.1"
-PTTS_BUILD_TAG="v0.7.1"
+PTTS_BUILD_TAG="v0.8.0"
 XN_PTTS_REPO="https://github.com/gradium-ai/xn-ptts.git"
 HF_BASE="https://huggingface.co"
 VOICES_REPO="gradium/phonon-voices"
@@ -61,6 +61,7 @@ NVIDIA_COMPUTE_CAP=""
 NVIDIA_CUDA_OK=0
 HF_AUTH_TOKEN=""
 ACTIVE_PTTS_WHEEL=""
+REBUILT_PTTS_WHEEL=0
 
 # --- output helpers -----------------------------------------------------------
 if [[ -t 1 ]]; then
@@ -205,8 +206,8 @@ fi
 # --- preflight ----------------------------------------------------------------
 preflight() {
     local lowest_bash
-    lowest_bash=$(printf '%s\n' 5.3.20 "$BASH_VERSION" | sort -V | head -n 1)
-    [[ "$lowest_bash" == 5.3.20 ]] || die "Bash >= 5.3.20 is required (found $BASH_VERSION)"
+    lowest_bash=$(printf '%s\n' 5.1 "$BASH_VERSION" | sort -V | head -n 1)
+    [[ "$lowest_bash" == 5.1 ]] || die "Bash >= 5.1 is required (found $BASH_VERSION)"
     [[ -f /etc/arch-release ]] || warn "not an Arch Linux system - continuing, pacman hints may not apply"
     [[ -f "$SCRIPT_DIR/dusky_main.py" ]] || die "dusky_main.py must sit next to this installer ($SCRIPT_DIR)"
     [[ -f "$SCRIPT_DIR/trigger.sh" ]] || die "missing $SCRIPT_DIR/trigger.sh; update the complete dusky_phonon directory"
@@ -546,6 +547,7 @@ configure_cuda_toolchain() {
 
 build_cuda_wheel() {
     mkdir -p "$WHEELS_DIR"
+    REBUILT_PTTS_WHEEL=0
     if [[ -n "$PTTS_WHEEL" ]]; then
         local base
         base=$(basename -- "$PTTS_WHEEL")
@@ -553,6 +555,7 @@ build_cuda_wheel() {
             cp -f -- "$PTTS_WHEEL" "$WHEELS_DIR/$base"
         fi
         ACTIVE_PTTS_WHEEL="$WHEELS_DIR/$base"
+        REBUILT_PTTS_WHEEL=1
         ok "using supplied ptts wheel: $base"
         return 0
     fi
@@ -568,24 +571,25 @@ build_cuda_wheel() {
     configure_cuda_toolchain
     local build_dir
     build_dir=$(mktemp -d "${TMPDIR:-/tmp}/dusky_phonon_build.XXXXXX")
-    # shellcheck disable=SC2064
-    trap "rm -rf $(printf '%q' "$build_dir")" RETURN
+    (
+        trap 'rm -rf -- "$build_dir"' EXIT
+        info "cloning xn-ptts ($PTTS_BUILD_TAG) for CUDA wheel build"
+        git clone --depth 1 --branch "$PTTS_BUILD_TAG" "$XN_PTTS_REPO" "$build_dir/xn-ptts"
 
-    info "cloning xn-ptts ($PTTS_BUILD_TAG) for CUDA wheel build"
-    git clone --depth 1 --branch "$PTTS_BUILD_TAG" "$XN_PTTS_REPO" "$build_dir/xn-ptts"
-
-    info "building ptts-pyo3 CUDA wheel via uvx maturin (this may take a few minutes)"
-    rm -f "$WHEELS_DIR"/ptts-*.whl
-    PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 \
-    PYO3_PYTHON="$VENV_PY" \
-    uvx --from maturin maturin build --release \
-        --manifest-path "$build_dir/xn-ptts/ptts-pyo3/Cargo.toml" \
-        --features cuda \
-        --interpreter "$VENV_PY" \
-        --out "$WHEELS_DIR"
+        info "building ptts-pyo3 CUDA wheel via uvx maturin (this may take a few minutes)"
+        rm -f "$WHEELS_DIR"/ptts-*.whl
+        PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 \
+        PYO3_PYTHON="$VENV_PY" \
+        uvx --from maturin maturin build --release \
+            --manifest-path "$build_dir/xn-ptts/ptts-pyo3/Cargo.toml" \
+            --features cuda \
+            --interpreter "$VENV_PY" \
+            --out "$WHEELS_DIR"
+    )
 
     ACTIVE_PTTS_WHEEL=$(find "$WHEELS_DIR" -maxdepth 1 -type f -name 'ptts-*.whl' | sort -V | tail -n 1 || true)
     [[ -n "$ACTIVE_PTTS_WHEEL" ]] || die "maturin build completed but no ptts-*.whl was produced in $WHEELS_DIR"
+    REBUILT_PTTS_WHEEL=1
     ok "built CUDA wheel: $(basename -- "$ACTIVE_PTTS_WHEEL")"
 }
 
@@ -653,7 +657,9 @@ setup_env() {
     else
         uv lock
     fi
-    uv sync --locked --python "$python_request"
+    local -a sync_args=(--locked --python "$python_request")
+    (( REBUILT_PTTS_WHEEL )) && sync_args+=(--reinstall-package ptts)
+    uv sync "${sync_args[@]}"
 
     if [[ ! "$SCRIPT_DIR/dusky_main.py" -ef "$MAIN_PY" ]]; then
         install -m 644 "$SCRIPT_DIR/dusky_main.py" "$MAIN_PY"
@@ -769,6 +775,7 @@ download_artifact() {  # url dest kind [use_auth]
             return 0
         fi
         (( OFFLINE )) && die "offline mode: incomplete/invalid partial file: $tmp"
+        rm -f -- "$tmp"
     fi
 
     (( OFFLINE )) && die "offline mode requires valid cached file at $dest"
@@ -918,7 +925,104 @@ write_config() {
     if [[ -f "$CONFIG_FILE" ]]; then
         "$VENV_PY" "$MAIN_PY" config >/dev/null
         "$VENV_PY" "$MAIN_PY" config --write "$CONFIG_FILE.new" --force >/dev/null
-        info "kept existing $CONFIG_FILE (fresh template written to $CONFIG_FILE.new)"
+        local changed
+        changed=$("$VENV_PY" - "$CONFIG_FILE" "$MODEL" "$device" <<'PYPATCH'
+import os, re, sys, tempfile, tomllib
+from pathlib import Path
+
+cfg_path = Path(sys.argv[1])
+target_model, target_device = sys.argv[2], sys.argv[3]
+raw = cfg_path.read_text(encoding="utf-8")
+parsed = tomllib.loads(raw)
+eng = parsed.get("engine", {})
+updates = {}
+if eng.get("model", "31m-en") != target_model:
+    updates["model"] = f'"{target_model}"'
+if eng.get("device", "cpu") != target_device:
+    updates["device"] = f'"{target_device}"'
+if not updates:
+    print("0")
+    raise SystemExit(0)
+
+lines = raw.splitlines(keepends=True)
+out = []
+in_engine = False
+seen_engine = False
+applied = set()
+
+def flush_missing():
+    for k, v in updates.items():
+        if k not in applied:
+            out.append(f"{k} = {v}\n")
+            applied.add(k)
+
+for line in lines:
+    m_sec = re.match(r"^\s*\[([^\]]+)\]", line)
+    if m_sec:
+        if in_engine:
+            flush_missing()
+            in_engine = False
+        if m_sec.group(1).strip() == "engine":
+            in_engine = True
+            seen_engine = True
+        out.append(line)
+        continue
+    if in_engine:
+        m_kv = re.match(r"^(\s*)([A-Za-z0-9_]+)(\s*=\s*)(.*?)(\r?\n?)$", line)
+        if m_kv and m_kv.group(2) in updates and m_kv.group(2) not in applied:
+            key = m_kv.group(2)
+            rest = m_kv.group(4)
+            comment = ""
+            in_q, qch, esc = False, "", False
+            for idx, ch in enumerate(rest):
+                if esc:
+                    esc = False
+                    continue
+                if in_q and qch == '"' and ch == "\\":
+                    esc = True
+                    continue
+                if not in_q and ch in ('"', "'"):
+                    in_q, qch = True, ch
+                    continue
+                if in_q and ch == qch:
+                    in_q, qch = False, ""
+                    continue
+                if not in_q and ch == "#":
+                    comment = "  " + rest[idx:]
+                    break
+            nl = m_kv.group(5) or "\n"
+            out.append(f"{m_kv.group(1)}{key}{m_kv.group(3)}{updates[key]}{comment}{nl}")
+            applied.add(key)
+            continue
+    out.append(line)
+
+if in_engine:
+    flush_missing()
+elif not seen_engine:
+    if out and not out[-1].endswith("\n"):
+        out[-1] += "\n"
+    out.append("\n[engine]\n")
+    flush_missing()
+
+new_text = "".join(out)
+tomllib.loads(new_text)
+fd, tmp = tempfile.mkstemp(prefix=".config.toml.", dir=cfg_path.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(new_text)
+    os.chmod(tmp, cfg_path.stat().st_mode & 0o777)
+    os.replace(tmp, cfg_path)
+except BaseException:
+    Path(tmp).unlink(missing_ok=True)
+    raise
+print("1")
+PYPATCH
+)
+        if [[ "$changed" == "1" ]]; then
+            ok "updated $CONFIG_FILE in-place (model = $MODEL, device = $device; template at $CONFIG_FILE.new)"
+        else
+            info "kept existing $CONFIG_FILE (fresh template written to $CONFIG_FILE.new)"
+        fi
         return 0
     fi
     "$VENV_PY" "$MAIN_PY" config --write "$CONFIG_FILE" >/dev/null
@@ -1019,6 +1123,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment="DUSKY_PHONON_CONFIG=$unit_config_env"
 Restart=on-failure
 RestartSec=1
+RestartPreventExitStatus=3 78
 TimeoutStartSec=120
 TimeoutStopSec=10
 KillMode=mixed
@@ -1053,9 +1158,15 @@ install_trigger() {
         install -Dm644 "$SCRIPT_DIR/voices_guide.md" "$TRIGGER_DIR/voices_guide.md"
     fi
 
+    local src_tui_sh=""
     if [[ -f "$SCRIPT_DIR/tui/phonon_tui.sh" ]]; then
-        if [[ ! "$SCRIPT_DIR/tui/phonon_tui.sh" -ef "$TRIGGER_DIR/tui/phonon_tui.sh" ]]; then
-            install -Dm755 "$SCRIPT_DIR/tui/phonon_tui.sh" "$TRIGGER_DIR/tui/phonon_tui.sh"
+        src_tui_sh="$SCRIPT_DIR/tui/phonon_tui.sh"
+    elif [[ -f "$SCRIPT_DIR/phonon_tui.sh" ]]; then
+        src_tui_sh="$SCRIPT_DIR/phonon_tui.sh"
+    fi
+    if [[ -n "$src_tui_sh" ]]; then
+        if [[ ! "$src_tui_sh" -ef "$TRIGGER_DIR/tui/phonon_tui.sh" ]]; then
+            install -Dm755 "$src_tui_sh" "$TRIGGER_DIR/tui/phonon_tui.sh"
         else
             chmod 755 "$TRIGGER_DIR/tui/phonon_tui.sh"
         fi
@@ -1084,17 +1195,22 @@ install_trigger() {
 
 self_test() {
     (( SKIP_SELFTEST )) && { info "skipping self test (--skip-selftest)"; return 0; }
-    local ld_path="${LD_LIBRARY_PATH:-}"
+    local ld_path="${LD_LIBRARY_PATH:-}" device="cpu"
+    [[ "$HW" == "nvidia" ]] && device="cuda"
     if [[ -d /opt/cuda/lib64 && ":$ld_path:" != *":/opt/cuda/lib64:"* ]]; then
         ld_path="${ld_path:+$ld_path:}/opt/cuda/lib64"
     fi
     if (( SKIP_MODELS )); then
         info "self test: running doctor diagnostics (synthesis skipped due to --skip-models)"
-        LD_LIBRARY_PATH="$ld_path" DUSKY_PHONON_HOME="$DUSKY_HOME" "$VENV_PY" "$MAIN_PY" doctor
+        LD_LIBRARY_PATH="$ld_path" DUSKY_PHONON_HOME="$DUSKY_HOME" \
+            DUSKY_PHONON_MODEL="$MODEL" DUSKY_PHONON_DEVICE="$device" \
+            "$VENV_PY" "$MAIN_PY" doctor
         return 0
     fi
-    info "self test: doctor + offline synthesis benchmark"
-    if LD_LIBRARY_PATH="$ld_path" DUSKY_PHONON_HOME="$DUSKY_HOME" "$VENV_PY" "$MAIN_PY" doctor --synth; then
+    info "self test: doctor + offline synthesis benchmark (model=$MODEL, device=$device)"
+    if LD_LIBRARY_PATH="$ld_path" DUSKY_PHONON_HOME="$DUSKY_HOME" \
+        DUSKY_PHONON_MODEL="$MODEL" DUSKY_PHONON_DEVICE="$device" \
+        "$VENV_PY" "$MAIN_PY" doctor --synth; then
         ok "self test passed"
     else
         die "self test failed; inspect the diagnostic above"

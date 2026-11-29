@@ -27,7 +27,14 @@ if [[ -z "$CONTAINED_DIR" && -r "$CONFIG_DIR/install-path" ]]; then
 fi
 declare -r CONTAINED_DIR="${CONTAINED_DIR:-$HOME/contained_apps/uv/dusky_phonon}"
 
-TRIGGER_SCRIPT="$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")/.." && pwd)/trigger.sh"
+_TUI_DIR="$(cd -- "$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")" && pwd)"
+if [[ -x "$_TUI_DIR/../trigger.sh" ]]; then
+    TRIGGER_SCRIPT="$(cd -- "$_TUI_DIR/.." && pwd)/trigger.sh"
+else
+    TRIGGER_SCRIPT="$_TUI_DIR/trigger.sh"
+fi
+unset _TUI_DIR
+declare -r TRIGGER_SCRIPT
 declare -r TRIGGER_SCRIPT
 declare DAEMON_PID_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dusky_phonon/daemon.pid"
 
@@ -49,7 +56,7 @@ declare -ra TABS=("Voices" "Speed & Timing" "Playback" "Engine & Power" "Text")
 # Item Registration
 # Format: 'key|type|section|min_or_opts|max|step'
 register_items() {
-    local en_voices='"Zoey","Juniper","Everly","Harper","Hadley","Delia","Easton","Micah","Trevor","Russell","Preston","Miles","default","Bryony","Elodie-Rose","Freya","Imogen","Lottie","Maeve","Pippa","Alfie","Edwin","Hugh","Spencer","Teddy","Toby"'
+    local en_voices='"Zoey","Juniper","Everly","Harper","Hadley","Delia","Easton","Micah","Trevor","Russell","Preston","Miles","default","Bryony","Elodie-Rose","Freya","Imogen","Lottie","Maeve","Pippa","Alfie","Edwin","Hugh","Spencer","Teddy","Toby","Azgorath","Captain Silas Blackwater","Fairy Godmother","Fennick the Young Elf","Grub the Ogre","Master Aldric","Morwenna of the Deep","Old Mortlake","Sir Bramwell","The Snow Queen","The Thing Under the Stairs","Vyrmathrax the Ancient"'
 
     # Tab 0: Voices
     register 0 "Voice Name"              'name|cycle|voice|'"${en_voices}"'||' '"Zoey"'
@@ -64,22 +71,22 @@ register_items() {
     register 1 "Trim Leading Silence"    'trim_silence|bool|text|||' "true"
 
     # Tab 2: Playback & Archiving
-    register 2 "Audio Volume"            'volume|int|playback|0|150|5' "100"
+    register 2 "Audio Volume"            'volume|int|playback|0|200|5' "100"
     register 2 "Show MPV Window"         'window|bool|playback|||' "true"
     register 2 "User MPV Config"         'use_user_mpv_config|bool|playback|||' "false"
     register 2 "Window Geometry"         'window_geometry|cycle|playback|"420x96","360x80","500x120","300x60"||' '"420x96"'
-    register 2 "MPV Audio Buffer (s)"    'audio_buffer_s|float|playback|0.05|1.00|0.05' "0.15"
+    register 2 "MPV Audio Buffer (s)"    'audio_buffer_s|float|playback|0.02|2.00|0.05' "0.15"
     register 2 "Prefetch Chunks"         'prefetch_chunks|int|playback|4|128|4' "32"
     register 2 "Archive to WAV"          'enabled|bool|archive|||' "true"
     register 2 "Archive Bit Depth"       'bit_depth|cycle|archive|16,24||' "16"
-    register 2 "Max Archive Files"       'max_files|int|archive|1|256|8' "32"
+    register 2 "Max Archive Files"       'max_files|int|archive|0|256|8' "32"
 
     # Tab 3: Engine & Power
     register 3 "Phonon Model"            'model|cycle|engine|"31m-en","40m-en"||' '"31m-en"'
     register 3 "Quantization"            'quant|cycle|engine|"q8","f32","auto"||' '"q8"'
     register 3 "Compute Device"          'device|cycle|engine|"cpu","cuda","auto"||' '"cpu"'
     register 3 "CPU Threads (Rayon)"     'threads|int|engine|0|32|1' "0"
-    register 3 "Sampling Temperature"    'temperature|float|engine|0.00|1.50|0.05' "0.30"
+    register 3 "Sampling Temperature"    'temperature|float|engine|0.00|2.00|0.05' "0.30"
     register 3 "Strict Offline Mode"     'offline|bool|engine|||' "false"
     register 3 "Require Accelerator"     'require_accelerator|bool|engine|||' "false"
     register 3 "Warmup on Load"          'warmup|bool|engine|||' "false"
@@ -94,8 +101,8 @@ register_items() {
     register 4 "Read Code Blocks"        'read_code_blocks|bool|text|||' "false"
     register 4 "URL Mode"                'url_mode|cycle|text|"domain","placeholder","omit"||' '"domain"'
     register 4 "Emoji Mode"              'emoji_mode|cycle|text|"strip","name"||' '"strip"'
-    register 4 "Target Segment Chars"    'target_segment_chars|int|text|100|1000|50' "350"
-    register 4 "Max Segment Chars"       'max_segment_chars|int|text|200|1600|50' "600"
+    register 4 "Target Segment Chars"    'target_segment_chars|int|text|100|600|50' "350"
+    register 4 "Max Segment Chars"       'max_segment_chars|int|text|600|1600|50' "600"
 }
 
 # Post-Write Hook (Hot-reload running daemon)
@@ -145,11 +152,7 @@ declare -ri TAB_COUNT=${#TABS[@]}
 declare -a TAB_ZONES=()
 declare -i TAB_SCROLL_START=0
 declare ORIGINAL_STTY=""
-
-declare -i CURRENT_VIEW=0
-declare CURRENT_MENU_ID=""
-declare -i PARENT_ROW=0
-declare -i PARENT_SCROLL=0
+declare -i UI_INITIALIZED=0
 
 declare _TMPFILE=""
 declare _TMPMODE=""
@@ -212,11 +215,20 @@ PY
 
 check_daemon_status() {
     local pid_file="$DAEMON_PID_FILE"
-    local pid=""
+    local pid="" svc_state="" _st=""
+    local -i active=0
     if [[ -r "$pid_file" ]]; then
         IFS= read -r pid < "$pid_file" || true
     fi
     if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
+        active=1
+    elif command -v systemctl >/dev/null 2>&1 && [[ -z "${DUSKY_PHONON_SOCKET:-}" ]]; then
+        svc_state=$(systemctl --user is-active dusky_phonon.service dusky_phonon_adhoc.service 2>/dev/null || true)
+        while IFS= read -r _st; do
+            [[ "$_st" == "active" || "$_st" == "activating" ]] && { active=1; break; }
+        done <<< "$svc_state"
+    fi
+    if (( active )); then
         DAEMON_STATUS_UI="${C_GREEN}● RUNNING${C_RESET}"
         DAEMON_IS_RUNNING="1"
     else
@@ -269,14 +281,16 @@ enable_raw_mode() {
 }
 
 cleanup() {
-    printf '%s%s%s' "$MOUSE_OFF" "$CURSOR_SHOW" "$C_RESET" 2>/dev/null || :
-    restore_terminal_mode
+    if (( UI_INITIALIZED )); then
+        printf '%s%s%s' "$MOUSE_OFF" "$CURSOR_SHOW" "$C_RESET" 2>/dev/null || :
+        restore_terminal_mode
+        printf '\n' 2>/dev/null || :
+    fi
     if [[ -n "${_TMPFILE:-}" && -f "$_TMPFILE" ]]; then
         rm -f "$_TMPFILE" 2>/dev/null || :
     fi
     _TMPFILE=""
     _TMPMODE=""
-    printf '\n' 2>/dev/null || :
 }
 
 trap cleanup EXIT
@@ -508,8 +522,8 @@ write_value_to_file() {
     /^[[:space:]]*\[/ {
         if (section == ENVIRON["TARGET_SECTION"]) section_end = NR - 1
         section = $0
-        sub(/^[[:space:]]*\[/, "", section)
-        sub(/\].*$/, "", section)
+        sub(/^[[:space:]]*\[[[:space:]]*/, "", section)
+        sub(/[[:space:]]*\].*$/, "", section)
         if (section == ENVIRON["TARGET_SECTION"]) section_found = 1
     }
     {
@@ -683,6 +697,8 @@ modify_value() {
                 unquoted="${unquoted:1:${#unquoted}-2}"
                 unquoted="${unquoted//\\\"/\"}"
                 unquoted="${unquoted//\\\\/\\}"
+            elif [[ "$unquoted" == \'*\' && ${#unquoted} -ge 2 ]]; then
+                unquoted="${unquoted:1:${#unquoted}-2}"
             fi
             local read_status=0
             printf '%s%s' "$CURSOR_SHOW" "$MOUSE_OFF"
@@ -743,9 +759,13 @@ modify_value() {
             local -a opts
             IFS=',' read -r -a opts <<< "$min"
             local -i count=${#opts[@]} idx=0 i
+            local cmp_current="$current"
+            if [[ "$cmp_current" == \'*\' && ${#cmp_current} -ge 2 ]]; then
+                cmp_current="\"${cmp_current:1:${#cmp_current}-2}\""
+            fi
             (( count == 0 )) && return 0
             for (( i = 0; i < count; i++ )); do
-                if [[ "${opts[i]}" == "$current" ]]; then idx=$i; break; fi
+                if [[ "${opts[i]}" == "$cmp_current" ]]; then idx=$i; break; fi
             done
             idx=$(( (idx + direction + count) % count ))
             new_val="${opts[idx]}"
@@ -829,12 +849,14 @@ render_item_list() {
         config="${ITEM_MAP["${_ril_ctx}::${item}"]}"
         IFS='|' read -r _ type _ _ _ _ <<< "$config"
 
-        local clean_val="${val//\"/}"
+        local clean_val="$val"
+        if [[ "$clean_val" == \"*\" && ${#clean_val} -ge 2 ]]; then
+            clean_val="${clean_val:1:${#clean_val}-2}"
+        elif [[ "$clean_val" == \'*\' && ${#clean_val} -ge 2 ]]; then
+            clean_val="${clean_val:1:${#clean_val}-2}"
+        fi
 
         case "$type" in
-            menu)
-                display="${C_YELLOW}[+] Open Menu ...${C_RESET}"
-                ;;
             string)
                 if [[ -z "$clean_val" ]]; then
                     display="${C_GREY}(none)${C_RESET}"
@@ -1222,8 +1244,8 @@ handle_input_router() {
 
 main() {
     local lowest_bash
-    lowest_bash=$(printf '%s\n' 5.3.20 "$BASH_VERSION" | sort -V | head -n 1)
-    if [[ "$lowest_bash" != 5.3.20 ]]; then log_err "Bash 5.3.20+ required (found $BASH_VERSION)"; exit 1; fi
+    lowest_bash=$(printf '%s\n' 5.1 "$BASH_VERSION" | sort -V | head -n 1)
+    if [[ "$lowest_bash" != 5.1 ]]; then log_err "Bash 5.1+ required (found $BASH_VERSION)"; exit 1; fi
     if [[ ! -t 0 ]]; then log_err "TTY required"; exit 1; fi
     local _dep
     for _dep in awk realpath python3; do
@@ -1241,6 +1263,7 @@ main() {
     DAEMON_PID_FILE=$(resolve_daemon_pid_file)
 
     ORIGINAL_STTY=$(stty -g 2>/dev/null) || ORIGINAL_STTY=""
+    UI_INITIALIZED=1
     enable_raw_mode
 
     printf '%s%s%s%s' "$MOUSE_ON" "$CURSOR_HIDE" "$CLR_SCREEN" "$CURSOR_HOME"

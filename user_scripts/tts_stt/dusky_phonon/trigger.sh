@@ -108,28 +108,11 @@ require_install() {
 # Zero-wake liveness check: proves whether a daemon is running without touching
 # the listening systemd socket (connecting to control.sock would cold-boot it).
 daemon_running() {
-    local lock_dir lock_file pid_file pid state line
+    local lock_dir pid_file pid state line
     if [[ -n "$SOCKET_PATH" ]]; then
         lock_dir="${SOCKET_PATH%/*}"
     else
         lock_dir="$RUNTIME_DIR/dusky_phonon"
-    fi
-    lock_file="$lock_dir/daemon.lock"
-
-    if [[ -e "$lock_file" ]]; then
-        if have flock; then
-            if ! flock -n "$lock_file" true 2>/dev/null; then
-                return 0
-            fi
-        else
-            pid_file="$lock_dir/daemon.pid"
-            if [[ -r "$pid_file" ]]; then
-                IFS= read -r pid < "$pid_file" || true
-                if [[ "$pid" =~ ^[0-9]+$ && -d "/proc/$pid" ]]; then
-                    return 0
-                fi
-            fi
-        fi
     fi
 
     if [[ -z "$SOCKET_PATH" ]] && systemd_user_ok; then
@@ -139,6 +122,16 @@ daemon_running() {
                 active|activating) return 0 ;;
             esac
         done <<< "$state"
+    fi
+
+    pid_file="$lock_dir/daemon.pid"
+    if [[ -r "$pid_file" ]]; then
+        IFS= read -r pid < "$pid_file" || true
+        if [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]]; then
+            if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq "dusky_main.py"; then
+                return 0
+            fi
+        fi
     fi
 
     # If a custom socket_path is configured in config.toml and DUSKY_PHONON_SOCKET
@@ -193,24 +186,23 @@ ensure_daemon() {
 
 read_selection() {  # clipboard | primary -> stdout (empty when there is no text)
     local sel="$1" types mime=""
-    local -a flags=()
+    local -a flags=() wl_cmd=(wl-paste)
     if [[ -z "${WAYLAND_DISPLAY:-}" ]] || ! have wl-paste; then
         die "Wayland clipboard unavailable (wl-paste and WAYLAND_DISPLAY are required)"
     fi
+    have timeout && wl_cmd=(timeout 2s wl-paste)
     [[ "$sel" == primary ]] && flags+=(--primary)
-    types=$(wl-paste "${flags[@]}" --list-types 2>/dev/null || true)
+    types=$("${wl_cmd[@]}" "${flags[@]}" --list-types 2>/dev/null || true)
     [[ -n "$types" ]] || return 0
 
-    if grep -qiFx 'text/plain;charset=utf-8' <<< "$types"; then
-        mime="text/plain;charset=utf-8"
-    elif grep -qiFx 'text/plain' <<< "$types"; then
-        mime="text/plain"
-    elif grep -qiE '^(text/|utf8_string$|string$|text$)' <<< "$types"; then
-        mime="text"
+    if mime=$(grep -iFxm 1 'text/plain;charset=utf-8' <<< "$types"); then :
+    elif mime=$(grep -iFxm 1 'text/plain' <<< "$types"); then :
+    elif mime=$(grep -iEm 1 '^(utf8_string|string|text)$' <<< "$types"); then :
+    elif mime=$(grep -iEm 1 '^text/' <<< "$types"); then :
     else
         return 0
     fi
-    wl-paste "${flags[@]}" --no-newline --type "$mime" 2>/dev/null || true
+    "${wl_cmd[@]}" "${flags[@]}" --no-newline --type "$mime" 2>/dev/null || true
 }
 
 show_help() {
@@ -387,7 +379,11 @@ case "$ACTION" in
             fi
             systemctl --user stop "$SERVICE_UNIT" >/dev/null 2>&1 || true
             ensure_daemon
-            echo "DEBUG logging active for new daemon starts; revert with: systemctl --user unset-environment DUSKY_PHONON_LOG_LEVEL"
+            printf 'trigger.sh: DEBUG logging enabled in systemd user environment.\n' >&2
+            printf 'trigger.sh: Revert with: systemctl --user unset-environment DUSKY_PHONON_LOG_LEVEL\n' >&2
+            trap 'printf "\nRevert DEBUG logging with:\n  systemctl --user unset-environment DUSKY_PHONON_LOG_LEVEL\n" >&2' INT TERM EXIT
+            journalctl --user -f -n 200 -u "$SERVICE_UNIT" -u "$ADHOC_UNIT"
+            exit 0
         else
             ensure_daemon
             ctl loglevel DEBUG --timeout 5 >/dev/null
@@ -421,16 +417,24 @@ if [[ "$SOURCE" == "file" ]]; then
         if ! daemon_running && ! { systemd_user_ok && socket_unit_present; }; then
             ensure_daemon
         fi
-        ctl "${speak_args[@]}" --wait
-        exit $?
+        rc=0
+        ctl "${speak_args[@]}" --wait || rc=$?
+        if (( rc == 2 || rc == 3 )); then
+            ensure_daemon
+            rc=0
+            ctl "${speak_args[@]}" --wait || rc=$?
+        fi
+        exit "$rc"
     fi
 
+    err_file=$(mktemp)
+    trap 'rm -f -- "$err_file"' EXIT
     rc=0
-    out=$(ctl "${speak_args[@]}") || rc=$?
+    out=$(ctl "${speak_args[@]}" 2>"$err_file") || rc=$?
     if (( rc == 2 || rc == 3 )); then
         ensure_daemon
         rc=0
-        out=$(ctl "${speak_args[@]}") || rc=$?
+        out=$(ctl "${speak_args[@]}" 2>"$err_file") || rc=$?
     fi
 
     parse_kv "$out"
@@ -448,7 +452,12 @@ if [[ "$SOURCE" == "file" ]]; then
         deduplicated)
             ;;
         *)
-            err="${KV[error]:-unknown error (exit code $rc)}"
+            err="${KV[error]:-}"
+            if [[ -z "$err" && -s "$err_file" ]]; then
+                err=$(tr '\n' ' ' < "$err_file")
+                err="${err% }"
+            fi
+            err="${err:-unknown error (exit code $rc)}"
             notify "Dusky Phonon error" "$err" critical
             printf 'trigger.sh: %s\n' "$err" >&2
             exit 1 ;;
@@ -456,35 +465,65 @@ if [[ "$SOURCE" == "file" ]]; then
     exit 0
 fi
 
+stdin_tmp=""
 text=""
 case "$SOURCE" in
-    clipboard|primary) text=$(read_selection "$SOURCE") ;;
-    text)              text="$SOURCE_TEXT" ;;
-    stdin)             text=$(cat) ;;
+    clipboard|primary)
+        text=$(read_selection "$SOURCE")
+        if ! grep -q '[^[:space:]]' <<< "$text"; then
+            notify "Dusky Phonon" "Nothing to read: the $SOURCE contains no text" low
+            exit 0
+        fi
+        ;;
+    text)
+        text="$SOURCE_TEXT"
+        if ! grep -q '[^[:space:]]' <<< "$text"; then
+            notify "Dusky Phonon" "Nothing to read: the $SOURCE contains no text" low
+            exit 0
+        fi
+        ;;
+    stdin)
+        stdin_tmp=$(mktemp)
+        trap 'rm -f -- "$stdin_tmp"' EXIT
+        cat > "$stdin_tmp"
+        if ! grep -q '[^[:space:]]' "$stdin_tmp"; then
+            notify "Dusky Phonon" "Nothing to read: the $SOURCE contains no text" low
+            exit 0
+        fi
+        ;;
 esac
 
-if [[ "$text" != *[![:space:]]* ]]; then
-    notify "Dusky Phonon" "Nothing to read: the $SOURCE contains no text" low
-    exit 0
-fi
-
 speak_args+=(--stdin)
+
+run_ctl_with_input() {
+    if [[ -n "$stdin_tmp" ]]; then
+        ctl "$@" < "$stdin_tmp"
+    else
+        printf '%s' "$text" | ctl "$@"
+    fi
+}
 
 if (( WAIT )); then
     if ! daemon_running && ! { systemd_user_ok && socket_unit_present; }; then
         ensure_daemon
     fi
-    printf '%s' "$text" | ctl "${speak_args[@]}" --wait
-    exit $?
+    rc=0
+    run_ctl_with_input "${speak_args[@]}" --wait || rc=$?
+    if (( rc == 2 || rc == 3 )); then
+        ensure_daemon
+        rc=0
+        run_ctl_with_input "${speak_args[@]}" --wait || rc=$?
+    fi
+    exit "$rc"
 fi
 
 rc=0
-out=$(printf '%s' "$text" | ctl "${speak_args[@]}") || rc=$?
+out=$(run_ctl_with_input "${speak_args[@]}") || rc=$?
 if (( rc == 2 || rc == 3 )); then
     # Socket inactive or idle-exit race: start daemon once and retry.
     ensure_daemon
     rc=0
-    out=$(printf '%s' "$text" | ctl "${speak_args[@]}") || rc=$?
+    out=$(run_ctl_with_input "${speak_args[@]}") || rc=$?
 fi
 
 parse_kv "$out"
