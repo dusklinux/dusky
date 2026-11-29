@@ -62,6 +62,7 @@ NVIDIA_CUDA_OK=0
 HF_AUTH_TOKEN=""
 ACTIVE_PTTS_WHEEL=""
 REBUILT_PTTS_WHEEL=0
+USE_GUM=0
 
 # --- output helpers -----------------------------------------------------------
 if [[ -t 1 ]]; then
@@ -74,6 +75,131 @@ ok()   { printf '%s [ok]%s %s\n' "$C_OK" "$C_END" "$*"; }
 warn() { printf '%s [!!]%s %s\n' "$C_WARN" "$C_END" "$*" >&2; }
 die()  { printf '%s [xx]%s %s\n' "$C_ERR" "$C_END" "$*" >&2; exit 1; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+ensure_model_dirs() {
+    mkdir -p "$DUSKY_HOME" "$MODEL_DIR" "$VOICE_CATALOG_DIR" "$CUSTOM_VOICES_DIR"
+}
+
+ensure_gum() {
+    USE_GUM=0
+    if (( ASSUME_YES || OFFLINE )) || [[ ! -t 0 || ! -t 1 ]]; then
+        return 0
+    fi
+    if have gum; then
+        USE_GUM=1
+        return 0
+    fi
+    if have pacman; then
+        local ans=""
+        if read -r -p "  Install 'gum' via pacman for interactive menus? [Y/n] " ans && [[ -z "$ans" || "$ans" == [yY]* ]]; then
+            info "installing gum via pacman"
+            if sudo pacman -S --needed gum; then
+                if have gum; then
+                    USE_GUM=1
+                fi
+            else
+                warn "could not install gum; falling back to standard terminal prompts"
+            fi
+        fi
+    fi
+}
+
+ui_banner() {
+    local title="$1" subtitle="${2:-}"
+    if (( USE_GUM )); then
+        if [[ -n "$subtitle" ]]; then
+            gum style --border rounded --border-foreground 39 --padding "0 2" --margin "1 0" \
+                "$title" "$subtitle"
+        else
+            gum style --border rounded --border-foreground 39 --padding "0 2" --margin "1 0" \
+                "$title"
+        fi
+    else
+        printf '\n%s%s%s\n' "$C_INFO" "$title" "$C_END"
+        if [[ -n "$subtitle" ]]; then
+            printf '  %s\n' "$subtitle"
+        fi
+    fi
+}
+
+ui_confirm() {  # prompt [default: y|n]
+    local prompt="$1" default="${2:-n}"
+    if (( USE_GUM )); then
+        local -a gargs=()
+        if [[ "$default" == "y" ]]; then
+            gargs+=(--default=true)
+        else
+            gargs+=(--default=false)
+        fi
+        if gum confirm "${gargs[@]}" "$prompt"; then
+            return 0
+        fi
+        return 1
+    fi
+    local hint="[y/N]" answer=""
+    if [[ "$default" == "y" ]]; then
+        hint="[Y/n]"
+    fi
+    read -r -p "  $prompt$hint " answer || return 1
+    if [[ -z "$answer" ]]; then
+        [[ "$default" == "y" ]]
+        return $?
+    fi
+    [[ "$answer" == [yY]* ]]
+}
+
+ui_choose() {  # header option1 option2 ... -> prints chosen option to stdout
+    local header="$1"
+    shift
+    local -a options=("$@")
+    if (( USE_GUM )); then
+        local picked=""
+        picked=$(gum choose --header "  $header" \
+            --header.foreground 39 \
+            --cursor.foreground 39 \
+            --selected.foreground 39 \
+            "${options[@]}") || return 1
+        printf '%s\n' "$picked"
+        return 0
+    fi
+    printf '\n  %s%s%s\n' "$C_INFO" "$header" "$C_END" >&2
+    local i=1 opt
+    for opt in "${options[@]}"; do
+        printf '  %d  %s\n' "$i" "$opt" >&2
+        i=$((i + 1))
+    done
+    printf '\n' >&2
+    local answer=""
+    read -r -e -p "  Choose [1]: " answer || return 1
+    if [[ -z "$answer" ]]; then
+        answer="1"
+    fi
+    if [[ ! "$answer" =~ ^[0-9]+$ ]] || (( answer < 1 || answer > ${#options[@]} )); then
+        warn "invalid choice: $answer"
+        return 2
+    fi
+    printf '%s\n' "${options[answer - 1]}"
+}
+
+ui_input() {  # prompt placeholder [password: 0|1] -> prints value to stdout
+    local prompt="$1" placeholder="${2:-}" password="${3:-0}" val=""
+    if (( USE_GUM )); then
+        local -a gargs=(--prompt "  $prompt: " --placeholder "$placeholder" --width 64)
+        if (( password )); then
+            gargs+=(--password)
+        fi
+        val=$(gum input "${gargs[@]}") || return 1
+        printf '%s\n' "$val"
+        return 0
+    fi
+    if (( password )); then
+        read -r -s -p "  $prompt: " val || return 1
+        printf '\n' >&2
+    else
+        read -r -e -p "  $prompt: " val || return 1
+    fi
+    printf '%s\n' "$val"
+}
 
 installer_error() {
     local status="$1" line="$2"
@@ -187,6 +313,9 @@ model_repo() {
 
 # --- uninstall ----------------------------------------------------------------
 if (( UNINSTALL )); then
+    if ! (( ASSUME_YES || OFFLINE )) && [[ -t 0 && -t 1 ]] && have gum; then
+        USE_GUM=1
+    fi
     info "uninstalling Dusky Phonon"
     if have systemctl; then
         systemctl --user disable --now dusky_phonon.socket >/dev/null 2>&1 || true
@@ -195,7 +324,7 @@ if (( UNINSTALL )); then
         systemctl --user daemon-reload >/dev/null 2>&1 || true
     fi
     rm -f "$HOME/.local/bin/dusky_phonon" "$HOME/.local/bin/dusky_phonon_tui" "$CONFIG_DIR/install-path"
-    if (( ASSUME_YES )) || { [[ -t 0 ]] && read -r -p "remove $DUSKY_HOME (venv + models)? [y/N] " a && [[ "$a" == [yY]* ]]; }; then
+    if (( ASSUME_YES )) || { [[ -t 0 ]] && ui_confirm "Remove $DUSKY_HOME (venv + models)?" "n"; }; then
         rm -rf "$DUSKY_HOME"
         ok "removed $DUSKY_HOME"
     fi
@@ -308,9 +437,35 @@ local_checkpoint_ready() {
     [[ -f "$dir/config.json" && -f "$dir/tokenizer.json" && -f "$dir/model.q8.gguf" && -f "$dir/default-voice.safetensors" ]]
 }
 
+missing_checkpoint_files() {
+    local dir="$1" f
+    local -a missing=()
+    for f in config.json tokenizer.json default-voice.safetensors model.q8.gguf; do
+        if [[ ! -f "$dir/$f" ]]; then
+            missing+=("$f")
+        fi
+    done
+    printf '%s' "${missing[*]}"
+}
+
 print_40m_instructions() {
     local target_dir="$MODEL_DIR/phonon_40m_en"
-    cat >&2 <<EOF
+    ensure_model_dirs
+    mkdir -p "$target_dir"
+
+    if (( USE_GUM )); then
+        gum style --border rounded --border-foreground 214 --padding "0 2" --margin "1 0" >&2 \
+            "Gradium Phonon 40M English (gradium/phonon-40m-en) — Gated CC BY-NC 4.0" \
+            "" \
+            "Option A — Authenticate with Hugging Face:" \
+            "  1. Accept license terms at https://huggingface.co/gradium/phonon-40m-en" \
+            "  2. Enter your hf_... token below, run 'hf auth login', or 'export HF_TOKEN=\"hf_...\"'" \
+            "" \
+            "Option B — Local checkpoint (directory created for you):" \
+            "  Place config.json, tokenizer.json, default-voice.safetensors, and model.q8.gguf in:" \
+            "  $target_dir"
+    else
+        cat >&2 <<EOF
 
   Gradium Phonon 40M English (gradium/phonon-40m-en) is a gated CC BY-NC 4.0 repo.
   To use it, complete ONE of the following:
@@ -320,33 +475,41 @@ print_40m_instructions() {
        (approval is automatic).
     2. Authenticate with either:
          hf auth login
-       or export a read token:
+       or export a read token (note 'export'):
          export HF_TOKEN="hf_..."
-    3. Re-run phonon_installer.sh.
 
-  Option B - Use an already-downloaded local checkpoint:
+  Option B - Use an already-downloaded local checkpoint (directory created):
     Place config.json, tokenizer.json, default-voice.safetensors, and model.q8.gguf in:
       $target_dir
 
 EOF
+    fi
 }
 
 check_40m_access() {
+    local show_instructions="${1:-1}"
     local target_dir="$MODEL_DIR/phonon_40m_en"
+    ensure_model_dirs
+    mkdir -p "$target_dir"
+
     if local_checkpoint_ready "$target_dir"; then
         ok "found local 40M checkpoint at $target_dir"
         return 0
     fi
     if (( OFFLINE )); then
         warn "offline mode: local 40M checkpoint missing at $target_dir"
-        print_40m_instructions
+        if (( show_instructions )); then
+            print_40m_instructions
+        fi
         return 1
     fi
 
     resolve_hf_token
     if [[ -z "$HF_AUTH_TOKEN" ]]; then
-        warn "no Hugging Face token found (HF_TOKEN unset and no cached HF token)"
-        print_40m_instructions
+        warn "no Hugging Face token found (HF_TOKEN not exported and no cached HF token)"
+        if (( show_instructions )); then
+            print_40m_instructions
+        fi
         return 1
     fi
 
@@ -362,44 +525,159 @@ check_40m_access() {
             ;;
         401|403)
             warn "Hugging Face denied access to gradium/phonon-40m-en (HTTP $status)"
-            print_40m_instructions
+            if (( show_instructions )); then
+                print_40m_instructions
+            fi
             return 1
             ;;
         *)
             warn "could not verify access to gradium/phonon-40m-en (HTTP $status)"
-            print_40m_instructions
+            if (( show_instructions )); then
+                print_40m_instructions
+            fi
             return 1
             ;;
     esac
 }
 
+resolve_40m_interactive() {
+    local target_dir="$MODEL_DIR/phonon_40m_en"
+    ensure_model_dirs
+    mkdir -p "$target_dir"
+
+    local opt_tok="Enter Hugging Face token (hf_...)"
+    local opt_imp="Import from a local checkpoint directory"
+    local opt_rec="Re-check $target_dir"
+    local opt_fb="Fall back to Phonon 31M English (Apache 2.0)"
+    local opt_ab="Abort installation"
+
+    local -a opts=()
+    if ! (( OFFLINE )); then
+        opts+=("$opt_tok")
+    fi
+    opts+=("$opt_imp" "$opt_rec" "$opt_fb" "$opt_ab")
+
+    local choice="" rc=0
+    while true; do
+        rc=0
+        choice=$(ui_choose "Phonon 40M English — choose how to proceed" "${opts[@]}") || rc=$?
+        if (( rc == 2 )); then
+            continue
+        elif (( rc != 0 )); then
+            die "installation cancelled"
+        fi
+
+        case "$choice" in
+            "$opt_tok")
+                local token=""
+                token=$(ui_input "Hugging Face token" "hf_..." 1) || continue
+                token="${token#"${token%%[![:space:]]*}"}"
+                token="${token%"${token##*[![:space:]]}"}"
+                if [[ -z "$token" ]]; then
+                    warn "no token entered"
+                    continue
+                fi
+                export HF_TOKEN="$token"
+                if check_40m_access 0; then
+                    local hf_dir token_file existing_tok=""
+                    hf_dir="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}"
+                    token_file="$hf_dir/token"
+                    if [[ -r "$token_file" ]]; then
+                        IFS= read -r existing_tok < "$token_file" || true
+                        existing_tok="${existing_tok#"${existing_tok%%[![:space:]]*}"}"
+                        existing_tok="${existing_tok%"${existing_tok##*[![:space:]]}"}"
+                    fi
+                    if [[ "$existing_tok" != "$token" ]]; then
+                        if ui_confirm "Save token to $token_file (0600) for future runs?" "n"; then
+                            install -dm700 "$hf_dir"
+                            (umask 077 && printf '%s\n' "$token" > "$token_file")
+                            chmod 600 "$token_file"
+                            ok "saved Hugging Face token to $token_file"
+                        fi
+                    fi
+                    return 0
+                fi
+                ;;
+            "$opt_imp")
+                local src_dir="" missing_list="" f=""
+                src_dir=$(ui_input "Local 40M checkpoint directory" "/path/to/phonon_40m_en" 0) || continue
+                src_dir="${src_dir#"${src_dir%%[![:space:]]*}"}"
+                src_dir="${src_dir%"${src_dir##*[![:space:]]}"}"
+                if (( ${#src_dir} >= 2 )) && { [[ "$src_dir" == \"*\" ]] || [[ "$src_dir" == \'*\' ]]; }; then
+                    src_dir="${src_dir:1:${#src_dir}-2}"
+                fi
+                src_dir="${src_dir/#\~/$HOME}"
+                if [[ -z "$src_dir" || ! -d "$src_dir" ]]; then
+                    warn "directory not found: ${src_dir:-<empty>}"
+                    continue
+                fi
+                if ! local_checkpoint_ready "$src_dir"; then
+                    missing_list=$(missing_checkpoint_files "$src_dir")
+                    warn "incomplete 40M checkpoint in $src_dir (missing: $missing_list)"
+                    continue
+                fi
+                mkdir -p "$target_dir"
+                for f in config.json tokenizer.json default-voice.safetensors model.q8.gguf; do
+                    if [[ ! "$src_dir/$f" -ef "$target_dir/$f" ]]; then
+                        cp -f -- "$src_dir/$f" "$target_dir/$f"
+                    fi
+                done
+                ok "imported 40M checkpoint files into $target_dir"
+                if check_40m_access 0; then
+                    return 0
+                fi
+                ;;
+            "$opt_rec")
+                if check_40m_access 0; then
+                    return 0
+                fi
+                local missing_list
+                missing_list=$(missing_checkpoint_files "$target_dir")
+                if [[ -n "$missing_list" ]]; then
+                    warn "still missing in $target_dir: $missing_list"
+                fi
+                ;;
+            "$opt_fb")
+                MODEL="31m-en"
+                info "switching to Phonon 31M English (31m-en)"
+                return 0
+                ;;
+            "$opt_ab")
+                die "installation aborted by user"
+                ;;
+        esac
+    done
+}
+
 # --- interactive / unattended choices -----------------------------------------
 choose_model() {
+    ensure_model_dirs
     if (( ASSUME_YES )) || [[ ! -t 0 ]]; then
         MODEL="${MODEL:-31m-en}"
     elif [[ -z "$MODEL" ]]; then
-        echo
-        printf '  Model (English, q8 quantized)\n'
-        printf '  1  Phonon 31M English  · 64.5 MB · Apache 2.0 · zero-auth  [default]\n'
-        printf '  2  Phonon 40M English  · 74.6 MB · CC BY-NC 4.0 · gated HF repo\n\n'
-        local answer=""
-        read -r -e -p "  Choose [1]: " answer || answer=""
-        case "$answer" in
-            ""|1) MODEL="31m-en" ;;
-            2)    MODEL="40m-en" ;;
-            *)    die "invalid model choice: $answer" ;;
-        esac
+        local opt_31="Phonon 31M English  · 64.5 MB · Apache 2.0 · zero-auth  [default]"
+        local opt_40="Phonon 40M English  · 74.6 MB · CC BY-NC 4.0 · gated HF repo"
+        local choice="" rc=0
+        while true; do
+            rc=0
+            choice=$(ui_choose "Model (English, q8 quantized)" "$opt_31" "$opt_40") || rc=$?
+            if (( rc == 2 )); then
+                continue
+            elif (( rc != 0 )); then
+                die "installation cancelled"
+            fi
+            case "$choice" in
+                "$opt_31") MODEL="31m-en"; break ;;
+                "$opt_40") MODEL="40m-en"; break ;;
+            esac
+        done
     fi
 
     if [[ "$MODEL" == "40m-en" ]] && ! (( SKIP_MODELS )); then
-        if ! check_40m_access; then
+        mkdir -p "$MODEL_DIR/phonon_40m_en"
+        if ! check_40m_access 1; then
             if ! (( ASSUME_YES )) && [[ -t 0 ]]; then
-                local fb=""
-                read -r -e -p "  Fall back to Phonon 31M English (Apache 2.0) instead? [Y/n]: " fb || fb=""
-                case "$fb" in
-                    ""|[yY]*) MODEL="31m-en"; info "switching to Phonon 31M English (31m-en)" ;;
-                    *)        exit 1 ;;
-                esac
+                resolve_40m_interactive
             else
                 die "cannot access gradium/phonon-40m-en without valid auth or local checkpoint"
             fi
@@ -425,19 +703,33 @@ choose_hw() {
         return 0
     fi
 
-    echo
-    printf '  Compute Backend (NVIDIA GPU detected, compute capability %s)\n' "$NVIDIA_COMPUTE_CAP"
-    printf '  Note: Phonon q8 on CPU already runs ~8-20x real-time (<30 ms TTFA)\n'
-    printf '        with ~120 MiB RAM and keeps laptop dGPUs in 0 W D3cold sleep.\n\n'
-    printf '  1  CPU (q8 prebuilt wheel)            · recommended [default]\n'
-    printf '  2  NVIDIA CUDA (q8 source/wheel build)· requires cargo, rustc, /opt/cuda\n\n'
-    local answer=""
-    read -r -e -p "  Choose [1]: " answer || answer=""
-    case "$answer" in
-        ""|1) HW="cpu" ;;
-        2)    HW="nvidia" ;;
-        *)    die "invalid backend choice: $answer" ;;
-    esac
+    if (( USE_GUM )); then
+        gum style --border rounded --border-foreground 240 --padding "0 2" --margin "1 0 0 0" \
+            "NVIDIA GPU detected (compute capability $NVIDIA_COMPUTE_CAP)" \
+            "Phonon q8 on CPU already runs ~8-20x real-time (<30 ms TTFA)" \
+            "with ~120 MiB RAM and keeps laptop dGPUs in 0 W D3cold sleep."
+    else
+        printf '\n  Compute Backend (NVIDIA GPU detected, compute capability %s)\n' "$NVIDIA_COMPUTE_CAP"
+        printf '  Note: Phonon q8 on CPU already runs ~8-20x real-time (<30 ms TTFA)\n'
+        printf '        with ~120 MiB RAM and keeps laptop dGPUs in 0 W D3cold sleep.\n'
+    fi
+
+    local opt_cpu="CPU (q8 prebuilt wheel)             · recommended [default]"
+    local opt_nv="NVIDIA CUDA (q8 source/wheel build) · requires cargo, rustc, /opt/cuda"
+    local choice="" rc=0
+    while true; do
+        rc=0
+        choice=$(ui_choose "Compute Backend" "$opt_cpu" "$opt_nv") || rc=$?
+        if (( rc == 2 )); then
+            continue
+        elif (( rc != 0 )); then
+            die "installation cancelled"
+        fi
+        case "$choice" in
+            "$opt_cpu") HW="cpu"; break ;;
+            "$opt_nv")  HW="nvidia"; break ;;
+        esac
+    done
 }
 
 check_hw_prereqs() {
@@ -1304,13 +1596,18 @@ summary() {
 }
 
 # --- main ---------------------------------------------------------------------
-info "Dusky Phonon installer $INSTALLER_VERSION"
 preflight
+ensure_gum
+if (( USE_GUM )); then
+    ui_banner "Dusky Phonon TTS Installer v$INSTALLER_VERSION" "Gradium Phonon · English · 24 kHz streaming"
+else
+    info "Dusky Phonon installer $INSTALLER_VERSION"
+fi
 scan_gpus
 choose_model
 choose_hw
 check_hw_prereqs
-mkdir -p "$DUSKY_HOME"
+ensure_model_dirs
 INSTALL_LOG="$DUSKY_HOME/install.log"
 : > "$INSTALL_LOG"
 printf '\n'
