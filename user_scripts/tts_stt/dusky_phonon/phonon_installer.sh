@@ -1,0 +1,1140 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  phonon_installer.sh - Dusky Phonon TTS installer
+#  Target: Arch Linux (rolling), Wayland/Hyprland, Bash 5.3.20+,
+#          standard-GIL CPython 3.14+/3.15+ managed by uv, systemd user session
+#
+#  What it does
+#    1. scans GPUs via sysfs + nvidia-smi and validates system/ISA prerequisites
+#    2. builds an isolated, locked uv environment in
+#       $HOME/contained_apps/uv/dusky_phonon (ptts >= 0.7.1, numpy >= 2.3)
+#       - unattended (--auto / -y / --yes / non-TTY): strictly CPU q8, 31M EN,
+#         Zoey + 12 US English voices cached offline, zero prompts
+#       - interactive TTY: model selection (31M Apache 2.0 default vs gated 40M
+#         CC BY-NC 4.0) and optional NVIDIA CUDA ptts-pyo3 wheel build
+#    3. pre-caches checkpoint files and English voices locally with structural
+#       validation (JSON, GGUF magic, safetensors headers, filtered voices.jsonl)
+#    4. writes config.toml, portable systemd socket + service units, installs
+#       trigger.sh / TUI editors, symlinks ~/.local/bin/dusky_phonon{,_tui}
+#    5. runs an end-to-end doctor --synth self-test (load, TTFA, RTF, pacing)
+# =============================================================================
+set -Eeuo pipefail
+shopt -s inherit_errexit
+
+INSTALLER_VERSION="1.0.0"
+PTTS_MIN="0.7.1"
+PTTS_BUILD_TAG="v0.7.1"
+XN_PTTS_REPO="https://github.com/gradium-ai/xn-ptts.git"
+HF_BASE="https://huggingface.co"
+VOICES_REPO="gradium/phonon-voices"
+
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+
+DUSKY_HOME="${DUSKY_PHONON_HOME:-$HOME/contained_apps/uv/dusky_phonon}"
+TRIGGER_DIR="${DUSKY_PHONON_TRIGGER_DIR:-$HOME/user_scripts/tts_stt/dusky_phonon}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+DUSKY_TUI_ROOT="${DUSKY_TUI_ROOT:-$HOME/user_scripts/dusky_tui}"
+
+# Copy link mode avoids cross-device hardlink failures and cache-prune breakage.
+export UV_LINK_MODE="${UV_LINK_MODE:-copy}"
+
+MODEL=""              # 31m-en | 40m-en
+HW=""                 # cpu | nvidia
+PTTS_WHEEL=""         # optional custom prebuilt ptts wheel path
+ALL_EN_VOICES=0       # 0 = 12 US English voices (~3.1 MB); 1 = all 37 English voices (~9.5 MB)
+ASSUME_YES=0
+VERBOSE=0
+INSTALL_LOG=""
+CURRENT_STEP="startup"
+NO_SYSTEMD=0
+SKIP_MODELS=0
+SKIP_SELFTEST=0
+INSTALL_SYSTEM_DEPS=0
+OFFLINE=0
+UPGRADE=0
+UNINSTALL=0
+
+GPU_NVIDIA=0
+GPU_AMD=0
+GPU_INTEL=0
+NVIDIA_COMPUTE_CAP=""
+NVIDIA_CUDA_OK=0
+HF_AUTH_TOKEN=""
+ACTIVE_PTTS_WHEEL=""
+
+# --- output helpers -----------------------------------------------------------
+if [[ -t 1 ]]; then
+    C_INFO=$'\e[1;34m'; C_OK=$'\e[1;32m'; C_WARN=$'\e[1;33m'; C_ERR=$'\e[1;31m'; C_END=$'\e[0m'
+else
+    C_INFO=""; C_OK=""; C_WARN=""; C_ERR=""; C_END=""
+fi
+info() { printf '%s::%s %s\n' "$C_INFO" "$C_END" "$*"; }
+ok()   { printf '%s [ok]%s %s\n' "$C_OK" "$C_END" "$*"; }
+warn() { printf '%s [!!]%s %s\n' "$C_WARN" "$C_END" "$*" >&2; }
+die()  { printf '%s [xx]%s %s\n' "$C_ERR" "$C_END" "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+installer_error() {
+    local status="$1" line="$2"
+    if [[ -n "$INSTALL_LOG" && -f "$INSTALL_LOG" ]]; then
+        (( VERBOSE )) || tail -n 25 "$INSTALL_LOG" >&2
+        printf '\n' >&2
+        die "$CURRENT_STEP failed (exit $status). Log: $INSTALL_LOG"
+    fi
+    die "installer failed at line $line (exit $status)"
+}
+trap 'installer_error "$?" "$LINENO"' ERR
+
+run_step() {
+    CURRENT_STEP="$1"
+    shift
+    info "$CURRENT_STEP"
+    if (( VERBOSE )); then
+        (trap - ERR; "$@") 2>&1 | tee -a "$INSTALL_LOG"
+    else
+        (trap - ERR; "$@") >>"$INSTALL_LOG" 2>&1
+    fi
+}
+
+show_help() {
+    cat <<'HELP'
+Dusky Phonon · speech setup (Gradium Phonon, English)
+
+  Usage  phonon_installer.sh [OPTIONS]
+  Quick  phonon_installer.sh --auto
+
+Setup
+  --auto, -y, --yes     Unattended CPU q8 install (31M English, Zoey, zero prompts)
+  --model NAME          31m-en (Apache 2.0, default) | 40m-en (CC BY-NC 4.0, gated)
+  --hw BACKEND          cpu (recommended default) | nvidia (CUDA q8 wheel build)
+  --all-en-voices       Cache all 37 English voices (US + UK + Character; default: 12 US)
+  --offline             Use cached packages, models, and voices only
+  --upgrade             Refresh dependencies (online)
+  --install-system-deps Install missing Arch packages via sudo pacman
+
+Locations & builds
+  --home DIR            Isolated uv venv & models (default: $HOME/contained_apps/uv/dusky_phonon)
+  --trigger-dir DIR     Desktop hook & TUI dir (default: $HOME/user_scripts/tts_stt/dusky_phonon)
+  --ptts-wheel PATH     Use a prebuilt ptts wheel (skips Rust/CUDA source build)
+
+Other
+  --no-systemd          Skip systemd user socket/service setup
+  --skip-models         Keep existing cached models and voices
+  --skip-selftest       Skip doctor --synth verification
+  --verbose             Stream full installation logs to terminal
+  --uninstall           Remove units, symlinks, and optionally venv/models (keeps config & WAVs)
+  -h, --help            Show this help
+HELP
+}
+
+# --- argument parsing ---------------------------------------------------------
+while (( $# > 0 )); do
+    case "$1" in
+        -h|--help)             show_help; exit 0 ;;
+        --auto|-y|--yes)       ASSUME_YES=1 ;;
+        --model)               (( $# >= 2 )) || die "--model needs an argument"; MODEL="$2"; shift ;;
+        --hw)                  (( $# >= 2 )) || die "--hw needs an argument"; HW="$2"; shift ;;
+        --ptts-wheel)          (( $# >= 2 )) || die "--ptts-wheel needs a path"; PTTS_WHEEL=$(realpath -e -- "$2"); shift ;;
+        --home)                (( $# >= 2 )) || die "--home needs an argument"; DUSKY_HOME="$2"; shift ;;
+        --trigger-dir)         (( $# >= 2 )) || die "--trigger-dir needs an argument"; TRIGGER_DIR="$2"; shift ;;
+        --all-en-voices)       ALL_EN_VOICES=1 ;;
+        --verbose)             VERBOSE=1 ;;
+        --no-systemd)          NO_SYSTEMD=1 ;;
+        --skip-models)         SKIP_MODELS=1 ;;
+        --skip-selftest)       SKIP_SELFTEST=1 ;;
+        --install-system-deps) INSTALL_SYSTEM_DEPS=1 ;;
+        --offline)             OFFLINE=1; export UV_OFFLINE=1 ;;
+        --upgrade)             UPGRADE=1 ;;
+        --uninstall)           UNINSTALL=1 ;;
+        *)                     die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
+
+case "$MODEL" in ""|31m-en|40m-en) ;; *) die "--model must be 31m-en or 40m-en" ;; esac
+case "$HW" in ""|cpu|nvidia) ;; *) die "--hw must be cpu or nvidia" ;; esac
+(( OFFLINE && UPGRADE )) && die "--upgrade cannot be combined with --offline"
+
+CONFIG_DIR="$CONFIG_HOME/dusky_phonon"
+CONFIG_FILE="${DUSKY_PHONON_CONFIG:-$CONFIG_DIR/config.toml}"
+export DUSKY_PHONON_CONFIG="$CONFIG_FILE"
+DUSKY_HOME=$(realpath -m -- "$DUSKY_HOME")
+TRIGGER_DIR=$(realpath -m -- "$TRIGGER_DIR")
+UNIT_DIR="$CONFIG_HOME/systemd/user"
+MODEL_DIR="$DUSKY_HOME/models"
+VOICE_CATALOG_DIR="$MODEL_DIR/voices"
+CUSTOM_VOICES_DIR="$MODEL_DIR/custom_voices"
+WHEELS_DIR="$DUSKY_HOME/wheels"
+VENV_PY="$DUSKY_HOME/.venv/bin/python"
+MAIN_PY="$DUSKY_HOME/dusky_main.py"
+
+model_subdir() {
+    case "$1" in
+        31m-en) printf 'phonon_31m_en' ;;
+        40m-en) printf 'phonon_40m_en' ;;
+        *)      return 1 ;;
+    esac
+}
+
+model_repo() {
+    case "$1" in
+        31m-en) printf 'gradium/phonon-31m-en' ;;
+        40m-en) printf 'gradium/phonon-40m-en' ;;
+        *)      return 1 ;;
+    esac
+}
+
+# --- uninstall ----------------------------------------------------------------
+if (( UNINSTALL )); then
+    info "uninstalling Dusky Phonon"
+    if have systemctl; then
+        systemctl --user disable --now dusky_phonon.socket >/dev/null 2>&1 || true
+        systemctl --user stop dusky_phonon.service dusky_phonon_adhoc.service >/dev/null 2>&1 || true
+        rm -f "$UNIT_DIR/dusky_phonon.socket" "$UNIT_DIR/dusky_phonon.service"
+        systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -f "$HOME/.local/bin/dusky_phonon" "$HOME/.local/bin/dusky_phonon_tui"
+    if (( ASSUME_YES )) || { [[ -t 0 ]] && read -r -p "remove $DUSKY_HOME (venv + models)? [y/N] " a && [[ "$a" == [yY]* ]]; }; then
+        rm -rf "$DUSKY_HOME"
+        ok "removed $DUSKY_HOME"
+    fi
+    info "kept $CONFIG_FILE and ${XDG_CACHE_HOME:-$HOME/.cache}/dusky_phonon (remove manually if desired)"
+    exit 0
+fi
+
+# --- preflight ----------------------------------------------------------------
+preflight() {
+    local lowest_bash
+    lowest_bash=$(printf '%s\n' 5.3.20 "$BASH_VERSION" | sort -V | head -n 1)
+    [[ "$lowest_bash" == 5.3.20 ]] || die "Bash >= 5.3.20 is required (found $BASH_VERSION)"
+    [[ -f /etc/arch-release ]] || warn "not an Arch Linux system - continuing, pacman hints may not apply"
+    [[ -f "$SCRIPT_DIR/dusky_main.py" ]] || die "dusky_main.py must sit next to this installer ($SCRIPT_DIR)"
+    [[ -f "$SCRIPT_DIR/trigger.sh" ]] || die "missing $SCRIPT_DIR/trigger.sh; update the complete dusky_phonon directory"
+
+    local -a missing=()
+    have curl        || missing+=(curl)
+    have mpv         || missing+=(mpv)
+    have notify-send || missing+=(libnotify)
+    have wl-paste    || missing+=(wl-clipboard)
+    have pdftotext   || missing+=(poppler)
+    have uv          || missing+=(uv)
+    if (( ${#missing[@]} > 0 )); then
+        if (( INSTALL_SYSTEM_DEPS )) && have pacman; then
+            (( OFFLINE )) && die "offline mode needs system packages preinstalled on the ISO: ${missing[*]}"
+            info "installing missing system packages via pacman: ${missing[*]}"
+            sudo pacman -S --needed --noconfirm "${missing[@]}"
+        else
+            die "missing system packages: ${missing[*]} (preinstall on ISO, or pass --install-system-deps online)"
+        fi
+    fi
+
+    have python3 || die "Python >= 3.14 is required"
+    python3 -c 'import sys; assert sys.version_info >= (3, 14)' || die "Python >= 3.14 is required"
+
+    if [[ -r /proc/cpuinfo ]]; then
+        local cpu_flags missing_isa=""
+        cpu_flags=$(awk -F: '/^flags[[:space:]]*:/ { print $2; exit }' /proc/cpuinfo || true)
+        local flag
+        for flag in avx2 fma f16c; do
+            grep -qw "$flag" <<< "$cpu_flags" || missing_isa+="$flag "
+        done
+        if [[ -n "$missing_isa" ]]; then
+            warn "CPU lacks x86-64-v3 flag(s): ${missing_isa% } (prebuilt ptts Linux wheels target x86-64-v3)"
+        fi
+    fi
+}
+
+# --- hardware scan ------------------------------------------------------------
+scan_gpus() {
+    local dev vendor class
+    for dev in /sys/class/drm/card[0-9]*/device; do
+        [[ -r "$dev/vendor" && -r "$dev/class" ]] || continue
+        vendor=$(<"$dev/vendor")
+        class=$(<"$dev/class")
+        case "$class" in 0x0300*|0x0302*|0x0380*) ;; *) continue ;; esac
+        case "$vendor" in
+            0x10de) GPU_NVIDIA=1 ;;
+            0x1002) GPU_AMD=1 ;;
+            0x8086) GPU_INTEL=1 ;;
+        esac
+    done
+    local -a detected=()
+    (( GPU_NVIDIA )) && detected+=(NVIDIA)
+    (( GPU_AMD )) && detected+=(AMD)
+    (( GPU_INTEL )) && detected+=(Intel)
+    info "Detected: ${detected[*]:-CPU only}"
+
+    if (( GPU_NVIDIA )) && [[ -r /proc/driver/nvidia/version ]] && have nvidia-smi; then
+        local caps
+        caps=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)
+        if [[ -n "$caps" ]]; then
+            NVIDIA_COMPUTE_CAP="$caps"
+            if awk -v c="$caps" 'BEGIN { exit !((c + 0) >= 7.5) }'; then
+                NVIDIA_CUDA_OK=1
+            else
+                warn "NVIDIA GPU compute capability $caps < 7.5 (CUDA 13 requires Turing or newer; CPU mode required)"
+            fi
+        fi
+    fi
+}
+
+# --- Hugging Face auth & gated 40M probe --------------------------------------
+resolve_hf_token() {
+    HF_AUTH_TOKEN=""
+    if [[ -n "${HF_TOKEN:-}" ]]; then
+        HF_AUTH_TOKEN="$HF_TOKEN"
+        return 0
+    fi
+    local token_file="${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}/token"
+    if [[ -r "$token_file" ]]; then
+        IFS= read -r HF_AUTH_TOKEN < "$token_file" || true
+        HF_AUTH_TOKEN="${HF_AUTH_TOKEN//$'\r'/}"
+        HF_AUTH_TOKEN="${HF_AUTH_TOKEN## }"
+        HF_AUTH_TOKEN="${HF_AUTH_TOKEN%% }"
+    fi
+}
+
+local_checkpoint_ready() {
+    local dir="$1"
+    [[ -f "$dir/config.json" && -f "$dir/tokenizer.json" && -f "$dir/model.q8.gguf" && -f "$dir/default-voice.safetensors" ]]
+}
+
+print_40m_instructions() {
+    local target_dir="$MODEL_DIR/phonon_40m_en"
+    cat >&2 <<EOF
+
+  Gradium Phonon 40M English (gradium/phonon-40m-en) is a gated CC BY-NC 4.0 repo.
+  To use it, complete ONE of the following:
+
+  Option A - Authenticate with Hugging Face:
+    1. Open https://huggingface.co/gradium/phonon-40m-en and accept the license terms
+       (approval is automatic).
+    2. Authenticate with either:
+         hf auth login
+       or export a read token:
+         export HF_TOKEN="hf_..."
+    3. Re-run phonon_installer.sh.
+
+  Option B - Use an already-downloaded local checkpoint:
+    Place config.json, tokenizer.json, default-voice.safetensors, and model.q8.gguf in:
+      $target_dir
+
+EOF
+}
+
+check_40m_access() {
+    local target_dir="$MODEL_DIR/phonon_40m_en"
+    if local_checkpoint_ready "$target_dir"; then
+        ok "found local 40M checkpoint at $target_dir"
+        return 0
+    fi
+    if (( OFFLINE )); then
+        warn "offline mode: local 40M checkpoint missing at $target_dir"
+        print_40m_instructions
+        return 1
+    fi
+
+    resolve_hf_token
+    if [[ -z "$HF_AUTH_TOKEN" ]]; then
+        warn "no Hugging Face token found (HF_TOKEN unset and no cached HF token)"
+        print_40m_instructions
+        return 1
+    fi
+
+    local status
+    status=$(curl -sS -o /dev/null -w '%{http_code}' -I -L \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "$HF_AUTH_TOKEN") \
+        "$HF_BASE/gradium/phonon-40m-en/resolve/main/config.json" 2>/dev/null || printf '000')
+    case "$status" in
+        200|302)
+            ok "Hugging Face access verified for gradium/phonon-40m-en"
+            return 0
+            ;;
+        401|403)
+            warn "Hugging Face denied access to gradium/phonon-40m-en (HTTP $status)"
+            print_40m_instructions
+            return 1
+            ;;
+        *)
+            warn "could not verify access to gradium/phonon-40m-en (HTTP $status)"
+            print_40m_instructions
+            return 1
+            ;;
+    esac
+}
+
+# --- interactive / unattended choices -----------------------------------------
+choose_model() {
+    if (( ASSUME_YES )) || [[ ! -t 0 ]]; then
+        MODEL="${MODEL:-31m-en}"
+    elif [[ -z "$MODEL" ]]; then
+        echo
+        printf '  Model (English, q8 quantized)\n'
+        printf '  1  Phonon 31M English  · 64.5 MB · Apache 2.0 · zero-auth  [default]\n'
+        printf '  2  Phonon 40M English  · 74.6 MB · CC BY-NC 4.0 · gated HF repo\n\n'
+        local answer=""
+        read -r -e -p "  Choose [1]: " answer || answer=""
+        case "$answer" in
+            ""|1) MODEL="31m-en" ;;
+            2)    MODEL="40m-en" ;;
+            *)    die "invalid model choice: $answer" ;;
+        esac
+    fi
+
+    if [[ "$MODEL" == "40m-en" ]] && ! (( SKIP_MODELS )); then
+        if ! check_40m_access; then
+            if ! (( ASSUME_YES )) && [[ -t 0 ]]; then
+                local fb=""
+                read -r -e -p "  Fall back to Phonon 31M English (Apache 2.0) instead? [Y/n]: " fb || fb=""
+                case "$fb" in
+                    ""|[yY]*) MODEL="31m-en"; info "switching to Phonon 31M English (31m-en)" ;;
+                    *)        exit 1 ;;
+                esac
+            else
+                die "cannot access gradium/phonon-40m-en without valid auth or local checkpoint"
+            fi
+        fi
+    fi
+}
+
+choose_hw() {
+    if (( ASSUME_YES )) || [[ ! -t 0 ]]; then
+        HW="${HW:-cpu}"
+        return 0
+    fi
+    if [[ -n "$HW" ]]; then
+        return 0
+    fi
+    if (( ! NVIDIA_CUDA_OK )); then
+        HW="cpu"
+        return 0
+    fi
+
+    echo
+    printf '  Compute Backend (NVIDIA GPU detected, compute capability %s)\n' "$NVIDIA_COMPUTE_CAP"
+    printf '  Note: Phonon q8 on CPU already runs ~8-20x real-time (<30 ms TTFA)\n'
+    printf '        with ~120 MiB RAM and keeps laptop dGPUs in 0 W D3cold sleep.\n\n'
+    printf '  1  CPU (q8 prebuilt wheel)            · recommended [default]\n'
+    printf '  2  NVIDIA CUDA (q8 source/wheel build)· requires cargo, rustc, /opt/cuda\n\n'
+    local answer=""
+    read -r -e -p "  Choose [1]: " answer || answer=""
+    case "$answer" in
+        ""|1) HW="cpu" ;;
+        2)    HW="nvidia" ;;
+        *)    die "invalid backend choice: $answer" ;;
+    esac
+}
+
+check_hw_prereqs() {
+    if [[ "$HW" != "nvidia" ]]; then
+        return 0
+    fi
+    [[ -r /proc/driver/nvidia/version ]] || die "NVIDIA kernel driver not loaded (install nvidia-open nvidia-utils and reboot)"
+    (( NVIDIA_CUDA_OK )) || die "NVIDIA GPU with compute capability >= 7.5 is required for CUDA"
+    if [[ -n "$PTTS_WHEEL" ]]; then
+        return 0
+    fi
+    if compgen -G "$WHEELS_DIR/ptts-*.whl" >/dev/null 2>&1 && ! (( UPGRADE )); then
+        return 0
+    fi
+    (( OFFLINE )) && die "offline CUDA install needs --ptts-wheel PATH or a cached wheel in $WHEELS_DIR"
+    local -a need=()
+    have git   || need+=(git)
+    have cargo || need+=(rust)
+    have rustc || need+=(rust)
+    [[ -x /opt/cuda/bin/nvcc ]] || have nvcc || need+=(cuda)
+    if (( ${#need[@]} > 0 )); then
+        die "CUDA source build requires: ${need[*]} (install via pacman, supply --ptts-wheel, or choose --hw cpu)"
+    fi
+}
+
+# --- standard-GIL Python discovery --------------------------------------------
+find_standard_python() {
+    if python3 -c 'import sys; assert sys.version_info >= (3, 14) and sys._is_gil_enabled()' >/dev/null 2>&1; then
+        command -v python3
+        return 0
+    fi
+    local series found=""
+    for series in 3.15 3.14; do
+        if found=$(uv python find "$series" 2>/dev/null) && \
+           "$found" -c 'import sys; assert sys._is_gil_enabled()' >/dev/null 2>&1; then
+            printf '%s\n' "$found"
+            return 0
+        fi
+    done
+    (( OFFLINE )) && die "offline mode requires a standard-GIL Python >= 3.14 (free-threaded 3.14t/3.15t cannot load abi3 wheels)"
+    info "installing standard-GIL CPython 3.15 via uv" >&2
+    uv python install 3.15 >&2
+    uv python find 3.15
+}
+
+# --- optional NVIDIA CUDA ptts-pyo3 wheel build -------------------------------
+configure_cuda_toolchain() {
+    if [[ -r /etc/profile.d/cuda.sh ]]; then
+        set +u
+        # shellcheck disable=SC1091
+        source /etc/profile.d/cuda.sh
+        set -u
+    fi
+    export CUDA_PATH="${CUDA_PATH:-/opt/cuda}"
+    export CUDA_ROOT="${CUDA_ROOT:-$CUDA_PATH}"
+    export CUDA_TOOLKIT_ROOT_DIR="${CUDA_TOOLKIT_ROOT_DIR:-$CUDA_PATH}"
+    if [[ -d "$CUDA_PATH/bin" ]]; then
+        export PATH="$CUDA_PATH/bin:$PATH"
+    fi
+    have nvcc || die "nvcc not found in PATH or $CUDA_PATH/bin"
+
+    local smoke_dir smoke_cu smoke_out
+    smoke_dir=$(mktemp -d)
+    smoke_cu="$smoke_dir/smoke.cu"
+    smoke_out="$smoke_dir/smoke.o"
+    printf '__global__ void k() {}\nint main() { return 0; }\n' > "$smoke_cu"
+
+    local -a ccbin_candidates=()
+    [[ -n "${NVCC_CCBIN:-}" ]] && ccbin_candidates+=("$NVCC_CCBIN")
+    ccbin_candidates+=("")
+    local cand
+    for cand in /usr/bin/g++-15 /usr/bin/g++-14 /usr/bin/g++-13; do
+        [[ -x "$cand" ]] && ccbin_candidates+=("$cand")
+    done
+
+    local working_ccbin="__none__"
+    for cand in "${ccbin_candidates[@]}"; do
+        if [[ -z "$cand" ]]; then
+            if nvcc -c "$smoke_cu" -o "$smoke_out" >/dev/null 2>&1; then
+                working_ccbin=""
+                break
+            fi
+        else
+            if nvcc -ccbin "$cand" -c "$smoke_cu" -o "$smoke_out" >/dev/null 2>&1; then
+                working_ccbin="$cand"
+                break
+            fi
+        fi
+    done
+    rm -rf "$smoke_dir"
+
+    if [[ "$working_ccbin" == "__none__" ]]; then
+        die "nvcc failed host-compiler smoke test (Arch GCC may be newer than nvcc supports; install a compatible gcc14/gcc13 package or use --hw cpu)"
+    fi
+    if [[ -n "$working_ccbin" ]]; then
+        export NVCC_CCBIN="$working_ccbin"
+        export CUDAHOSTCXX="$working_ccbin"
+        info "nvcc host compiler verified: $working_ccbin"
+    else
+        info "nvcc default host compiler verified"
+    fi
+
+    local raw_cap cap_num supported_caps max_cap chosen_cap
+    raw_cap="${NVIDIA_COMPUTE_CAP:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]')}"
+    cap_num="${raw_cap/./}"
+    supported_caps=$(nvcc --list-gpu-code 2>/dev/null | sed -n 's/^sm_\([0-9][0-9]*\)$/\1/p' | sort -n | uniq || true)
+    if [[ -n "$supported_caps" ]]; then
+        if grep -qx "$cap_num" <<< "$supported_caps"; then
+            chosen_cap="$cap_num"
+        else
+            max_cap=$(tail -n 1 <<< "$supported_caps")
+            warn "nvcc does not list sm_$cap_num; clamping CUDA_COMPUTE_CAP to sm_$max_cap"
+            chosen_cap="$max_cap"
+        fi
+    else
+        chosen_cap="$cap_num"
+    fi
+    export CUDA_COMPUTE_CAP="$chosen_cap"
+    info "CUDA_COMPUTE_CAP=$CUDA_COMPUTE_CAP"
+}
+
+build_cuda_wheel() {
+    mkdir -p "$WHEELS_DIR"
+    if [[ -n "$PTTS_WHEEL" ]]; then
+        local base
+        base=$(basename -- "$PTTS_WHEEL")
+        if [[ ! "$PTTS_WHEEL" -ef "$WHEELS_DIR/$base" ]]; then
+            cp -f -- "$PTTS_WHEEL" "$WHEELS_DIR/$base"
+        fi
+        ACTIVE_PTTS_WHEEL="$WHEELS_DIR/$base"
+        ok "using supplied ptts wheel: $base"
+        return 0
+    fi
+
+    local existing=""
+    existing=$(find "$WHEELS_DIR" -maxdepth 1 -type f -name 'ptts-*.whl' | sort -V | tail -n 1 || true)
+    if [[ -n "$existing" ]] && ! (( UPGRADE )); then
+        ACTIVE_PTTS_WHEEL="$existing"
+        ok "reusing cached CUDA wheel: $(basename -- "$existing")"
+        return 0
+    fi
+
+    configure_cuda_toolchain
+    local build_dir
+    build_dir=$(mktemp -d "${TMPDIR:-/tmp}/dusky_phonon_build.XXXXXX")
+    # shellcheck disable=SC2064
+    trap "rm -rf $(printf '%q' "$build_dir")" RETURN
+
+    info "cloning xn-ptts ($PTTS_BUILD_TAG) for CUDA wheel build"
+    git clone --depth 1 --branch "$PTTS_BUILD_TAG" "$XN_PTTS_REPO" "$build_dir/xn-ptts"
+
+    info "building ptts-pyo3 CUDA wheel via uvx maturin (this may take a few minutes)"
+    rm -f "$WHEELS_DIR"/ptts-*.whl
+    PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 \
+    PYO3_PYTHON="$VENV_PY" \
+    uvx --from maturin maturin build --release \
+        --manifest-path "$build_dir/xn-ptts/ptts-pyo3/Cargo.toml" \
+        --features cuda \
+        --interpreter "$VENV_PY" \
+        --out "$WHEELS_DIR"
+
+    ACTIVE_PTTS_WHEEL=$(find "$WHEELS_DIR" -maxdepth 1 -type f -name 'ptts-*.whl' | sort -V | tail -n 1 || true)
+    [[ -n "$ACTIVE_PTTS_WHEEL" ]] || die "maturin build completed but no ptts-*.whl was produced in $WHEELS_DIR"
+    ok "built CUDA wheel: $(basename -- "$ACTIVE_PTTS_WHEEL")"
+}
+
+# --- Python uv environment ----------------------------------------------------
+write_pyproject() {
+    local source_block=""
+    if [[ -n "$ACTIVE_PTTS_WHEEL" ]]; then
+        local rel_wheel
+        rel_wheel="wheels/$(basename -- "$ACTIVE_PTTS_WHEEL")"
+        source_block=$(python3 - "$rel_wheel" <<'PYSOURCE'
+import json, sys
+print('\n[tool.uv.sources]\nptts = { path = ' + json.dumps(sys.argv[1]) + ' }')
+PYSOURCE
+)
+    fi
+
+    cat > "$DUSKY_HOME/pyproject.toml" <<EOF
+# Generated by phonon_installer.sh $INSTALLER_VERSION - backend: $HW, model: $MODEL
+# Re-run phonon_installer.sh to change backends; "uv sync --locked" reconciles the venv.
+[project]
+name = "dusky_phonon"
+version = "$INSTALLER_VERSION"
+description = "Dusky Phonon TTS daemon environment ($HW)"
+requires-python = ">=3.14"
+dependencies = [
+    "ptts>=$PTTS_MIN",
+    "numpy>=2.3",
+]
+
+[tool.uv]
+package = false
+$source_block
+EOF
+    ok "wrote $DUSKY_HOME/pyproject.toml"
+}
+
+setup_env() {
+    mkdir -p "$DUSKY_HOME" "$MODEL_DIR" "$VOICE_CATALOG_DIR" "$CUSTOM_VOICES_DIR"
+    cd "$DUSKY_HOME" || return 1
+
+    local python_request
+    python_request=$(find_standard_python)
+    info "using standard-GIL Python: $python_request"
+
+    if [[ ! -d .venv ]]; then
+        uv venv --python "$python_request"
+    fi
+    if [[ -f .venv/pyvenv.cfg ]]; then
+        sed -i 's/^include-system-site-packages = true/include-system-site-packages = false/' .venv/pyvenv.cfg
+    fi
+    printf '%s\n' "$python_request" > .python-version
+
+    if [[ "$HW" == "nvidia" || -n "$PTTS_WHEEL" ]]; then
+        build_cuda_wheel
+    else
+        ACTIVE_PTTS_WHEEL=""
+    fi
+
+    write_pyproject
+    info "resolving (uv lock) and syncing environment (UV_LINK_MODE=$UV_LINK_MODE)"
+    if (( UPGRADE )); then
+        uv lock --upgrade
+    elif (( OFFLINE )); then
+        [[ -f uv.lock ]] || uv lock --offline
+    else
+        uv lock
+    fi
+    uv sync --locked --python "$python_request"
+
+    if [[ ! "$SCRIPT_DIR/dusky_main.py" -ef "$MAIN_PY" ]]; then
+        install -m 644 "$SCRIPT_DIR/dusky_main.py" "$MAIN_PY"
+    fi
+    local venv_ver
+    venv_ver=$("$VENV_PY" --version)
+    ok "environment ready: $VENV_PY ($venv_ver)"
+}
+
+verify_runtime() {
+    local ld_path="${LD_LIBRARY_PATH:-}"
+    if [[ -d /opt/cuda/lib64 && ":$ld_path:" != *":/opt/cuda/lib64:"* ]]; then
+        ld_path="${ld_path:+$ld_path:}/opt/cuda/lib64"
+    fi
+
+    local ptts_info
+    ptts_info=$(LD_LIBRARY_PATH="$ld_path" "$VENV_PY" - <<'PYCHECK'
+import importlib.metadata
+import pathlib
+import sys
+import numpy
+import ptts
+
+assert sys._is_gil_enabled(), "free-threaded Python is unsupported for abi3 ptts wheels"
+ver = importlib.metadata.version("ptts")
+pkg_dir = pathlib.Path(ptts.__file__).resolve().parent
+so_list = [str(p) for p in pkg_dir.glob("*.so")]
+print(f"ptts={ver} numpy={numpy.__version__} so={so_list[0] if so_list else 'none'}")
+PYCHECK
+)
+    info "runtime verified: $ptts_info"
+
+    if [[ "$HW" == "nvidia" ]]; then
+        local so_path="${ptts_info##*so=}"
+        if [[ -f "$so_path" ]] && have ldd; then
+            if LD_LIBRARY_PATH="$ld_path" ldd "$so_path" | grep -qE 'libcu|libnv'; then
+                ok "CUDA runtime linkage confirmed in $(basename -- "$so_path")"
+            else
+                die "ptts wheel at $so_path does not link CUDA libraries (rebuild with --hw nvidia or pass a CUDA --ptts-wheel)"
+            fi
+        fi
+    fi
+}
+
+# --- structural artifact validation & atomic downloads -----------------------
+validate_artifact() {  # file kind
+    "$VENV_PY" - "$1" "$2" <<'PYVALID'
+import json
+import struct
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+kind = sys.argv[2]
+
+if not path.is_file() or path.stat().st_size == 0:
+    raise SystemExit(f"empty or missing file: {path}")
+
+if kind == "json":
+    json.loads(path.read_text(encoding="utf-8"))
+elif kind == "jsonl":
+    lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not lines:
+        raise SystemExit(f"empty JSONL: {path}")
+    for ln in lines:
+        obj = json.loads(ln)
+        if not isinstance(obj, dict):
+            raise SystemExit(f"invalid JSONL row in {path}")
+elif kind == "gguf":
+    size = path.stat().st_size
+    if size < 40_000_000:
+        raise SystemExit(f"GGUF file too small ({size} bytes): {path}")
+    with path.open("rb") as fh:
+        magic = fh.read(4)
+    if magic != b"GGUF":
+        raise SystemExit(f"invalid GGUF magic {magic!r}: {path}")
+elif kind == "voice_safetensors":
+    size = path.stat().st_size
+    if size < 1024:
+        raise SystemExit(f"safetensors file too small ({size} bytes): {path}")
+    with path.open("rb") as fh:
+        raw_len = fh.read(8)
+        if len(raw_len) != 8:
+            raise SystemExit(f"truncated safetensors header: {path}")
+        (hdr_len,) = struct.unpack("<Q", raw_len)
+        if hdr_len == 0 or hdr_len > 1_048_576 or hdr_len + 8 > size:
+            raise SystemExit(f"invalid safetensors header length {hdr_len}: {path}")
+        hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
+    if "speaker_wavs" not in hdr:
+        raise SystemExit(f"voice safetensors missing speaker_wavs tensor: {path}")
+else:
+    raise SystemExit(f"unknown validation kind: {kind}")
+PYVALID
+}
+
+download_artifact() {  # url dest kind [use_auth]
+    local url="$1" dest="$2" kind="$3" use_auth="${4:-0}"
+    local tmp="$dest.part"
+    mkdir -p "$(dirname -- "$dest")"
+
+    if [[ -f "$dest" ]]; then
+        if validate_artifact "$dest" "$kind" >/dev/null 2>&1; then
+            return 0
+        fi
+        (( OFFLINE )) && die "offline mode: cached file failed validation: $dest"
+        warn "cached file failed validation, re-downloading: $(basename -- "$dest")"
+    fi
+
+    if [[ -f "$tmp" ]]; then
+        if validate_artifact "$tmp" "$kind" >/dev/null 2>&1; then
+            mv -f -- "$tmp" "$dest"
+            ok "recovered complete download: $(basename -- "$dest")"
+            return 0
+        fi
+        (( OFFLINE )) && die "offline mode: incomplete/invalid partial file: $tmp"
+    fi
+
+    (( OFFLINE )) && die "offline mode requires valid cached file at $dest"
+
+    if [[ "$kind" == json || "$kind" == jsonl ]]; then
+        rm -f -- "$tmp"
+    fi
+
+    local -a curl_cmd=(
+        curl --fail --location --retry 5 --retry-all-errors --retry-delay 2
+        --continue-at - --silent --show-error --output "$tmp"
+    )
+    if (( VERBOSE )) && [[ -t 2 ]]; then
+        curl_cmd=(
+            curl --fail --location --retry 5 --retry-all-errors --retry-delay 2
+            --continue-at - --progress-bar --output "$tmp"
+        )
+    fi
+
+    if (( use_auth )) && [[ -n "$HF_AUTH_TOKEN" ]]; then
+        "${curl_cmd[@]}" -K <(printf 'header = "Authorization: Bearer %s"\n' "$HF_AUTH_TOKEN") "$url"
+    else
+        "${curl_cmd[@]}" "$url"
+    fi
+
+    if ! validate_artifact "$tmp" "$kind"; then
+        rm -f -- "$tmp"
+        die "downloaded file failed validation: $(basename -- "$dest")"
+    fi
+    mv -f -- "$tmp" "$dest"
+}
+
+fetch_checkpoint() {
+    local subdir repo target_dir use_auth=0
+    subdir=$(model_subdir "$MODEL")
+    repo=$(model_repo "$MODEL")
+    target_dir="$MODEL_DIR/$subdir"
+    [[ "$MODEL" == "40m-en" ]] && use_auth=1
+    if (( use_auth )); then
+        resolve_hf_token
+    fi
+
+    info "caching Phonon checkpoint: $repo (q8) -> $target_dir"
+    download_artifact "$HF_BASE/$repo/resolve/main/config.json" "$target_dir/config.json" json "$use_auth"
+    download_artifact "$HF_BASE/$repo/resolve/main/tokenizer.json" "$target_dir/tokenizer.json" json "$use_auth"
+    download_artifact "$HF_BASE/$repo/resolve/main/default-voice.safetensors" "$target_dir/default-voice.safetensors" voice_safetensors "$use_auth"
+    download_artifact "$HF_BASE/$repo/resolve/main/model.q8.gguf" "$target_dir/model.q8.gguf" gguf "$use_auth"
+    ok "checkpoint ready: $target_dir (model.q8.gguf)"
+}
+
+fetch_english_voices() {
+    local upstream_jsonl="$VOICE_CATALOG_DIR/.voices_upstream.jsonl"
+    local filtered_jsonl="$VOICE_CATALOG_DIR/voices.jsonl"
+
+    if (( OFFLINE )) && [[ -f "$filtered_jsonl" ]]; then
+        validate_artifact "$filtered_jsonl" jsonl
+        local rel_file
+        while IFS= read -r rel_file; do
+            [[ -n "$rel_file" ]] || continue
+            validate_artifact "$VOICE_CATALOG_DIR/$rel_file" voice_safetensors
+        done < <("$VENV_PY" - "$filtered_jsonl" <<'PYOFFV'
+import json, sys
+from pathlib import Path
+for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines():
+    line = line.strip()
+    if line:
+        obj = json.loads(line)
+        fn = obj.get("file") or obj.get("filename") or obj.get("path")
+        if fn:
+            print(fn)
+PYOFFV
+)
+        ok "verified offline English voice catalog ($filtered_jsonl)"
+        return 0
+    fi
+
+    download_artifact "$HF_BASE/$VOICES_REPO/resolve/main/voices.jsonl" "$upstream_jsonl" jsonl 0
+
+    local filtered_tmp="$filtered_jsonl.tmp"
+    local -a voice_files=()
+    mapfile -t voice_files < <("$VENV_PY" - "$upstream_jsonl" "$filtered_tmp" "$ALL_EN_VOICES" <<'PYFILTER'
+import json
+import sys
+from pathlib import Path
+
+US_NAMES = {
+    "zoey", "juniper", "everly", "harper", "hadley", "delia",
+    "easton", "micah", "trevor", "russell", "preston", "miles",
+}
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+all_en = sys.argv[3] == "1"
+
+selected_lines = []
+selected_files = []
+for raw in src.read_text(encoding="utf-8").splitlines():
+    raw = raw.strip()
+    if not raw:
+        continue
+    obj = json.loads(raw)
+    name = str(obj.get("name") or "").strip()
+    lang = str(obj.get("language") or "").lower()
+    locale = str(obj.get("locale") or "").lower()
+    filename = str(obj.get("file") or obj.get("filename") or obj.get("path") or "").strip()
+    if not name or not filename:
+        continue
+    if all_en:
+        keep = lang.startswith("en") or locale.startswith("en")
+    else:
+        keep = locale == "en-us" or name.lower() in US_NAMES
+    if keep:
+        selected_lines.append(json.dumps(obj, ensure_ascii=False))
+        selected_files.append(filename)
+
+if not selected_lines:
+    raise SystemExit("no English voices matched in upstream voices.jsonl")
+
+dst.write_text("\n".join(selected_lines) + "\n", encoding="utf-8")
+for fn in selected_files:
+    print(fn)
+PYFILTER
+)
+
+    info "caching ${#voice_files[@]} English voice embeddings into $VOICE_CATALOG_DIR"
+    local rel
+    for rel in "${voice_files[@]}"; do
+        download_artifact "$HF_BASE/$VOICES_REPO/resolve/main/$rel" "$VOICE_CATALOG_DIR/$rel" voice_safetensors 0
+    done
+    validate_artifact "$filtered_tmp" jsonl
+    mv -f -- "$filtered_tmp" "$filtered_jsonl"
+    ok "cached ${#voice_files[@]} English voices offline (default: Zoey)"
+}
+
+fetch_models() {
+    (( SKIP_MODELS )) && { info "skipping model & voice downloads (--skip-models)"; return 0; }
+    fetch_checkpoint
+    fetch_english_voices
+}
+
+# --- configuration, systemd units, commands -----------------------------------
+write_config() {
+    mkdir -p "$CONFIG_DIR"
+    local device="cpu"
+    [[ "$HW" == "nvidia" ]] && device="cuda"
+
+    if [[ -f "$CONFIG_FILE" ]]; then
+        "$VENV_PY" "$MAIN_PY" config >/dev/null
+        "$VENV_PY" "$MAIN_PY" config --write "$CONFIG_FILE.new" --force >/dev/null
+        info "kept existing $CONFIG_FILE (fresh template written to $CONFIG_FILE.new)"
+        return 0
+    fi
+    "$VENV_PY" "$MAIN_PY" config --write "$CONFIG_FILE" >/dev/null
+    sed -i "s/^model = \"31m-en\"/model = \"$MODEL\"/" "$CONFIG_FILE"
+    sed -i "s/^device = \"cpu\"/device = \"$device\"/" "$CONFIG_FILE"
+    ok "wrote $CONFIG_FILE (model = $MODEL, device = $device, quant = q8, voice = Zoey)"
+}
+
+write_units() {
+    (( NO_SYSTEMD )) && { info "skipping systemd units (--no-systemd)"; return 0; }
+    have systemctl || { warn "systemctl not found - skipping units"; return 0; }
+    mkdir -p "$UNIT_DIR"
+
+    local socket_path sock_state
+    socket_path=$("$VENV_PY" - "$MAIN_PY" "$CONFIG_FILE" <<'PYSOCKET'
+import importlib.util
+import sys
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("dusky_phonon", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = m
+spec.loader.exec_module(m)
+p = Path(sys.argv[2])
+print(m.resolve_paths(m.load_config(p), p).socket)
+PYSOCKET
+)
+
+    local -a _unit_paths=()
+    mapfile -t _unit_paths < <(python3 - "$DUSKY_HOME" "$VENV_PY" "$MAIN_PY" "$CONFIG_FILE" "$socket_path" "$socket_path" "$CONFIG_FILE" <<'PYUNIT'
+import os
+import sys
+
+home = os.path.expanduser("~")
+config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+for index, path in enumerate(sys.argv[1:]):
+    if index in (4, 5) and path.startswith(runtime + "/"):
+        path = "%t/" + path[len(runtime) + 1:].replace("%", "%%")
+    elif index in (3, 6) and path.startswith(config_home + "/"):
+        path = "%E/" + path[len(config_home) + 1:].replace("%", "%%")
+    elif path.startswith(home + "/"):
+        path = "%h/" + path[len(home) + 1:].replace("%", "%%")
+    else:
+        path = path.replace("%", "%%")
+    path = path.replace("\\", "\\\\").replace('"', '\\"')
+    if index in (1, 2, 3, 5):
+        path = path.replace("$", "$$")
+    print(path if index in (0, 4, 6) else '"' + path + '"')
+PYUNIT
+)
+    local unit_home="${_unit_paths[0]}"
+    local unit_py="${_unit_paths[1]}"
+    local unit_main="${_unit_paths[2]}"
+    local unit_config="${_unit_paths[3]}"
+    local unit_socket="${_unit_paths[4]}"
+    local unit_socket_arg="${_unit_paths[5]}"
+    local unit_config_env="${_unit_paths[6]}"
+
+    cat > "$UNIT_DIR/dusky_phonon.socket" <<EOF
+# ~/.config/systemd/user/dusky_phonon.socket
+#
+# Socket-activated control plane for Dusky Phonon TTS.
+# Enable this unit, never dusky_phonon.service directly:
+#   systemctl --user enable --now dusky_phonon.socket
+[Unit]
+Description=Dusky Phonon TTS control socket
+
+[Socket]
+ListenStream=$unit_socket
+SocketMode=0600
+DirectoryMode=0700
+Backlog=64
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
+EOF
+
+    cat > "$UNIT_DIR/dusky_phonon.service" <<EOF
+# ~/.config/systemd/user/dusky_phonon.service
+#
+# Socket-activated: enable dusky_phonon.socket, never this unit directly.
+#   systemctl --user enable --now dusky_phonon.socket
+[Unit]
+Description=Dusky Phonon TTS daemon (Gradium Phonon, socket-activated, exits when idle)
+Requires=dusky_phonon.socket
+After=dusky_phonon.socket pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=$unit_py -X utf8 -u $unit_main --config $unit_config --socket $unit_socket_arg daemon
+WorkingDirectory=$unit_home
+Environment=PYTHONUNBUFFERED=1
+Environment="DUSKY_PHONON_CONFIG=$unit_config_env"
+Restart=on-failure
+RestartSec=1
+TimeoutStartSec=120
+TimeoutStopSec=10
+KillMode=mixed
+UMask=0077
+OOMScoreAdjust=100
+
+[Install]
+# Socket-activated on purpose: enable dusky_phonon.socket, not this unit.
+EOF
+
+    systemctl --user daemon-reload
+    systemctl --user stop dusky_phonon.service >/dev/null 2>&1 || true
+    systemctl --user reset-failed dusky_phonon.service >/dev/null 2>&1 || true
+    systemctl --user stop dusky_phonon.socket >/dev/null 2>&1 || true
+    systemctl --user enable --now dusky_phonon.socket
+    sock_state=$(systemctl --user is-active dusky_phonon.socket)
+    ok "systemd: dusky_phonon.socket enabled ($sock_state)"
+}
+
+install_trigger() {
+    mkdir -p "$TRIGGER_DIR" "$HOME/.local/bin" "$CONFIG_DIR"
+
+    if [[ "$SCRIPT_DIR/trigger.sh" -ef "$TRIGGER_DIR/trigger.sh" ]]; then
+        chmod 755 "$TRIGGER_DIR/trigger.sh"
+        ok "trigger.sh already in place ($TRIGGER_DIR/trigger.sh)"
+    else
+        install -Dm755 "$SCRIPT_DIR/trigger.sh" "$TRIGGER_DIR/trigger.sh"
+        ok "installed $TRIGGER_DIR/trigger.sh"
+    fi
+
+    if [[ -f "$SCRIPT_DIR/voices_guide.md" && ! "$SCRIPT_DIR/voices_guide.md" -ef "$TRIGGER_DIR/voices_guide.md" ]]; then
+        install -Dm644 "$SCRIPT_DIR/voices_guide.md" "$TRIGGER_DIR/voices_guide.md"
+    fi
+
+    if [[ -f "$SCRIPT_DIR/tui/phonon_tui.sh" ]]; then
+        if [[ ! "$SCRIPT_DIR/tui/phonon_tui.sh" -ef "$TRIGGER_DIR/tui/phonon_tui.sh" ]]; then
+            install -Dm755 "$SCRIPT_DIR/tui/phonon_tui.sh" "$TRIGGER_DIR/tui/phonon_tui.sh"
+        else
+            chmod 755 "$TRIGGER_DIR/tui/phonon_tui.sh"
+        fi
+    fi
+
+    printf '%s\n' "$DUSKY_HOME" > "$CONFIG_DIR/install-path"
+    ln -sfn "$TRIGGER_DIR/trigger.sh" "$HOME/.local/bin/dusky_phonon"
+    ok "symlinked ~/.local/bin/dusky_phonon"
+
+    if [[ -f "$SCRIPT_DIR/tui_phonon.py" ]]; then
+        if [[ ! "$SCRIPT_DIR/tui_phonon.py" -ef "$TRIGGER_DIR/tui_phonon.py" ]]; then
+            install -Dm755 "$SCRIPT_DIR/tui_phonon.py" "$TRIGGER_DIR/tui_phonon.py"
+        else
+            chmod 755 "$TRIGGER_DIR/tui_phonon.py"
+        fi
+    fi
+
+    if [[ -f "$TRIGGER_DIR/tui_phonon.py" && -f "$DUSKY_TUI_ROOT/python/main/main.py" ]]; then
+        ln -sfn "$TRIGGER_DIR/tui_phonon.py" "$HOME/.local/bin/dusky_phonon_tui"
+        ok "symlinked ~/.local/bin/dusky_phonon_tui -> tui_phonon.py"
+    elif [[ -f "$TRIGGER_DIR/tui/phonon_tui.sh" ]]; then
+        ln -sfn "$TRIGGER_DIR/tui/phonon_tui.sh" "$HOME/.local/bin/dusky_phonon_tui"
+        ok "symlinked ~/.local/bin/dusky_phonon_tui -> tui/phonon_tui.sh"
+    fi
+}
+
+self_test() {
+    (( SKIP_SELFTEST )) && { info "skipping self test (--skip-selftest)"; return 0; }
+    local ld_path="${LD_LIBRARY_PATH:-}"
+    if [[ -d /opt/cuda/lib64 && ":$ld_path:" != *":/opt/cuda/lib64:"* ]]; then
+        ld_path="${ld_path:+$ld_path:}/opt/cuda/lib64"
+    fi
+    if (( SKIP_MODELS )); then
+        info "self test: running doctor diagnostics (synthesis skipped due to --skip-models)"
+        LD_LIBRARY_PATH="$ld_path" DUSKY_PHONON_HOME="$DUSKY_HOME" "$VENV_PY" "$MAIN_PY" doctor
+        return 0
+    fi
+    info "self test: doctor + offline synthesis benchmark"
+    if LD_LIBRARY_PATH="$ld_path" DUSKY_PHONON_HOME="$DUSKY_HOME" "$VENV_PY" "$MAIN_PY" doctor --synth; then
+        ok "self test passed"
+    else
+        die "self test failed; inspect the diagnostic above"
+    fi
+}
+
+backend_label() {
+    if [[ "$HW" == "nvidia" ]]; then
+        printf 'NVIDIA CUDA (q8)'
+    else
+        printf 'CPU (q8)'
+    fi
+}
+
+summary() {
+    local blabel
+    blabel=$(backend_label)
+    printf '\n%sReady%s · %s · %s · Voice: Zoey\n\n' "$C_OK" "$C_END" "$blabel" "$MODEL"
+    printf '  Read     %q --text "Hello from Dusky Phonon."\n' "$HOME/.local/bin/dusky_phonon"
+    [[ ! -e "$HOME/.local/bin/dusky_phonon_tui" ]] || printf '  Settings %q\n' "$HOME/.local/bin/dusky_phonon_tui"
+    printf '  Config   %s\n  Log      %s\n' "$CONFIG_FILE" "$INSTALL_LOG"
+}
+
+# --- main ---------------------------------------------------------------------
+info "Dusky Phonon installer $INSTALLER_VERSION"
+preflight
+scan_gpus
+choose_model
+choose_hw
+check_hw_prereqs
+mkdir -p "$DUSKY_HOME"
+INSTALL_LOG="$DUSKY_HOME/install.log"
+: > "$INSTALL_LOG"
+printf '\n'
+info "Selection: model=$MODEL backend=$(backend_label)"
+run_step "Preparing Python environment" setup_env
+run_step "Verifying runtime" verify_runtime
+run_step "Preparing models & English voices" fetch_models
+run_step "Writing configuration" write_config
+(( NO_SYSTEMD )) || run_step "Enabling on-demand service" write_units
+run_step "Installing commands" install_trigger
+run_step "Testing installation" self_test
+summary

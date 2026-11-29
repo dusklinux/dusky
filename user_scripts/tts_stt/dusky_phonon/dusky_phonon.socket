@@ -1,0 +1,17 @@
+# ~/.config/systemd/user/dusky_phonon.socket
+#
+# Socket-activated control plane for Dusky Phonon TTS.
+# Enable this unit, never dusky_phonon.service directly:
+#   systemctl --user enable --now dusky_phonon.socket
+[Unit]
+Description=Dusky Phonon TTS control socket
+
+[Socket]
+ListenStream=%t/dusky_phonon/control.sock
+SocketMode=0600
+DirectoryMode=0700
+Backlog=64
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
