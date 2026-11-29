@@ -4,7 +4,7 @@
 DUSKY TUI: DUSKY PHONON TTS CONFIGURATION SCHEMA
 ===============================================================================
 Target: ~/.config/dusky_phonon/config.toml
-Engine: toml (TomlEngine in dusky_tui -> Dusky Phonon Neural TTS Engine)
+Engine: phonon (PhononEngine in dusky_tui -> Dusky Phonon Neural TTS Engine)
 ===============================================================================
 Features:
 - English voice catalog from gradium/phonon-voices (default: Zoey) + custom
@@ -37,10 +37,14 @@ from python.frontend.core_types import ConfigItem
 # 1. CORE APPLICATION ROUTING & METADATA
 # =============================================================================
 ENGINE_TYPE = "phonon"
-TARGET_FILE = os.environ.get("DUSKY_PHONON_CONFIG") or str(
-    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
-    / "dusky_phonon"
-    / "config.toml"
+_ENV_CFG = os.environ.get("DUSKY_PHONON_CONFIG")
+_XDG_CFG = os.environ.get("XDG_CONFIG_HOME")
+TARGET_FILE = str(
+    Path(os.path.expandvars(_ENV_CFG)).expanduser()
+    if _ENV_CFG
+    else Path(os.path.expandvars(_XDG_CFG)).expanduser() / "dusky_phonon" / "config.toml"
+    if _XDG_CFG
+    else Path.home() / ".config" / "dusky_phonon" / "config.toml"
 )
 APP_TITLE = "Dusky Phonon TTS"
 
@@ -272,7 +276,7 @@ SCHEMA = {
             max_val=200,
             step=5,
             group="Playback Controls",
-            extended_help="**MPV Output Volume**\n\nAudio playback volume percentage (`0%` to `150%`).",
+            extended_help="**MPV Output Volume**\n\nAudio playback volume percentage (`0%` to `200%`).",
         ),
         ConfigItem(
             label="Show MPV Window",
@@ -288,9 +292,9 @@ SCHEMA = {
             key="use_user_mpv_config",
             scope="playback",
             type_="bool",
-            default=False,
+            default=True,
             group="Playback Controls",
-            extended_help="**Load `~/.config/mpv/`**\n\nDisabled by default (`--no-config`) for fast isolated TTS playback without video shaders, scripts, or socket collisions.",
+            extended_help="**Load `~/.config/mpv/`**\n\nEnabled by default so your `~/.config/mpv/` audio settings apply. Disable (`--no-config`) for fast isolated TTS playback without video shaders, scripts, or socket collisions.",
         ),
         ConfigItem(
             label="Window Geometry",
@@ -384,6 +388,18 @@ SCHEMA = {
             extended_help="**Weight Precision**\n\n- `q8`: `model.q8.gguf` (default on both CPU and CUDA in `ptts >= 0.7.0`)\n- `f32`: unquantized `model.safetensors`\n- `auto`: prefers `q8`, warns explicitly if falling back to `f32`",
         ),
         ConfigItem(
+            label="Sampling Temperature",
+            key="temperature",
+            scope="engine",
+            type_="float",
+            default=0.30,
+            min_val=0.00,
+            max_val=2.00,
+            step=0.05,
+            group="Model & Quantization",
+            extended_help="**Flow-Matching Temperature**\n\nDefault `0.30`. Lower values are steadier; higher values add vocal variation.",
+        ),
+        ConfigItem(
             label="Compute Device",
             key="device",
             scope="engine",
@@ -404,18 +420,6 @@ SCHEMA = {
             step=1,
             group="Hardware Backend",
             extended_help="**Rayon Thread Pool Size**\n\n`0` = automatic `min(4, available CPUs)` to avoid hybrid P/E-core straggler latency. Set explicitly to tune for your CPU.",
-        ),
-        ConfigItem(
-            label="Sampling Temperature",
-            key="temperature",
-            scope="engine",
-            type_="float",
-            default=0.30,
-            min_val=0.00,
-            max_val=2.00,
-            step=0.05,
-            group="Model & Quantization",
-            extended_help="**Flow-Matching Temperature**\n\nDefault `0.30`. Lower values are steadier; higher values add vocal variation.",
         ),
         ConfigItem(
             label="Strict Offline Mode",
@@ -594,11 +598,11 @@ SCHEMA = {
             scope="text",
             type_="int",
             default=600,
-            min_val=600,
+            min_val=200,
             max_val=1600,
             step=50,
             group="Segmentation",
-            extended_help="**Maximum Segment Cap**\n\nHard boundary for splitting unbroken text blocks cleanly at clause or space boundaries.",
+            extended_help="**Maximum Segment Cap**\n\nHard boundary for splitting unbroken text blocks cleanly at clause or space boundaries. Automatically kept `>= target_segment_chars`.",
         ),
     ],
 

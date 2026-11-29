@@ -145,11 +145,11 @@ def exercise(module, loops):
                 engine = m.FstabEngine(str(target))
                 for _ in range(loops):
                     assert engine.load_state()
-            elif module == "kokoro":
-                target.write_text('[engine]\nprovider="cpu"\n[voice]\nspec="af_heart"\n', encoding="utf-8")
-                engine = m.KokoroEngine(str(target))
+            elif module == "phonon":
+                target.write_text('[engine]\ndevice="cpu"\n[voice]\nname="Zoey"\n', encoding="utf-8")
+                engine = m.PhononEngine(str(target))
                 for _ in range(loops):
-                    assert engine.load_state()["engine.provider"] == "cpu"
+                    assert engine.load_state()["engine.device"] == "cpu"
             elif module == "systemd":
                 engine = m.SystemdEngine()
                 for _ in range(loops):
