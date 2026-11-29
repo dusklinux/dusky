@@ -215,10 +215,39 @@ trap 'installer_error "$?" "$LINENO"' ERR
 run_step() {
     CURRENT_STEP="$1"
     shift
-    info "$CURRENT_STEP"
     if (( VERBOSE )); then
+        info "$CURRENT_STEP"
         (trap - ERR; "$@") 2>&1 | tee -a "$INSTALL_LOG"
+        return "${PIPESTATUS[0]}"
+    elif [[ -t 1 ]]; then
+        local pid rc=0 elapsed=0 last_line=""
+        local -a spin=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+        local i=0
+        (trap - ERR; "$@") >>"$INSTALL_LOG" 2>&1 &
+        pid=$!
+        while kill -0 "$pid" 2>/dev/null; do
+            last_line=$(tail -n 1 "$INSTALL_LOG" 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//' | cut -c1-48 || true)
+            if [[ -n "$last_line" ]]; then
+                printf '\r\033[K%s%s%s %s (%ds) — %s' "$C_INFO" "${spin[i]}" "$C_END" "$CURRENT_STEP" "$elapsed" "$last_line"
+            else
+                printf '\r\033[K%s%s%s %s (%ds)' "$C_INFO" "${spin[i]}" "$C_END" "$CURRENT_STEP" "$elapsed"
+            fi
+            sleep 0.2
+            i=$(( (i + 1) % ${#spin[@]} ))
+            if (( i % 5 == 0 )); then
+                elapsed=$((elapsed + 1))
+            fi
+        done
+        wait "$pid" || rc=$?
+        printf '\r\033[K'
+        if (( rc == 0 )); then
+            ok "$CURRENT_STEP (${elapsed}s)"
+        else
+            info "$CURRENT_STEP"
+        fi
+        return "$rc"
     else
+        info "$CURRENT_STEP"
         (trap - ERR; "$@") >>"$INSTALL_LOG" 2>&1
     fi
 }
@@ -380,11 +409,25 @@ preflight() {
 
 # --- hardware scan ------------------------------------------------------------
 scan_gpus() {
-    local dev vendor class
-    for dev in /sys/class/drm/card[0-9]*/device; do
-        [[ -r "$dev/vendor" && -r "$dev/class" ]] || continue
-        vendor=$(<"$dev/vendor")
-        class=$(<"$dev/class")
+    local entry dev cur vendor class
+    local -a candidates=()
+    for entry in /sys/class/drm/card[0-9]*/device /sys/bus/pci/devices/*; do
+        [[ -e "$entry" ]] || continue
+        candidates+=("$entry")
+    done
+    for dev in "${candidates[@]}"; do
+        cur=$(readlink -f "$dev" 2>/dev/null || printf '%s' "$dev")
+        for _ in 0 1 2 3; do
+            [[ -r "$cur/vendor" && -r "$cur/class" ]] && break
+            [[ "$cur" == "/" ]] && break
+            cur="${cur%/*}"
+            [[ -z "$cur" ]] && cur="/"
+        done
+        [[ -r "$cur/vendor" && -r "$cur/class" ]] || continue
+        vendor=$(<"$cur/vendor")
+        class=$(<"$cur/class")
+        vendor="${vendor,,}"
+        class="${class,,}"
         case "$class" in 0x0300*|0x0302*|0x0380*) ;; *) continue ;; esac
         case "$vendor" in
             0x10de) GPU_NVIDIA=1 ;;
@@ -704,22 +747,22 @@ choose_hw() {
     fi
 
     if (( USE_GUM )); then
-        gum style --border rounded --border-foreground 240 --padding "0 2" --margin "1 0 0 0" \
+        gum style --border rounded --border-foreground 39 --padding "0 2" --margin "1 0 0 0" \
             "NVIDIA GPU detected (compute capability $NVIDIA_COMPUTE_CAP)" \
-            "Phonon q8 on CPU already runs ~8-20x real-time (<30 ms TTFA)" \
-            "with ~120 MiB RAM and keeps laptop dGPUs in 0 W D3cold sleep."
+            "CUDA acceleration will be built/cached in wheels/ for fast GPU synthesis." \
+            "(CPU mode remains available for 0 W laptop dGPU D3cold sleep.)"
     else
         printf '\n  Compute Backend (NVIDIA GPU detected, compute capability %s)\n' "$NVIDIA_COMPUTE_CAP"
-        printf '  Note: Phonon q8 on CPU already runs ~8-20x real-time (<30 ms TTFA)\n'
-        printf '        with ~120 MiB RAM and keeps laptop dGPUs in 0 W D3cold sleep.\n'
+        printf '  Note: CUDA acceleration is recommended when an NVIDIA GPU is present.\n'
+        printf '        CPU mode remains available for 0 W laptop dGPU D3cold sleep.\n'
     fi
 
-    local opt_cpu="CPU (q8 prebuilt wheel)             · recommended [default]"
-    local opt_nv="NVIDIA CUDA (q8 source/wheel build) · requires cargo, rustc, /opt/cuda"
+    local opt_nv="NVIDIA CUDA (q8 GPU acceleration)   · recommended [default]"
+    local opt_cpu="CPU (q8 prebuilt wheel)             · lightweight, 0 W dGPU sleep"
     local choice="" rc=0
     while true; do
         rc=0
-        choice=$(ui_choose "Compute Backend" "$opt_cpu" "$opt_nv") || rc=$?
+        choice=$(ui_choose "Compute Backend" "$opt_nv" "$opt_cpu") || rc=$?
         if (( rc == 2 )); then
             continue
         elif (( rc != 0 )); then
