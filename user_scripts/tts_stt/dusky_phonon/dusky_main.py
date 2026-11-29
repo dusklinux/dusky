@@ -754,7 +754,7 @@ def normalize_text(text: str, cfg: TextConfig) -> list[list[str]]:
     text = html.unescape(text)
     text = _RE_URL.sub(lambda m: _url_replacement(m, cfg), text)
     text = _RE_EMAIL.sub(lambda m: _email_replacement(m, cfg), text)
-    text = _RE_STRONG.sub(lambda m: m.group(1) or m.group(2) or "", text)
+    text = _RE_STRONG.sub(r"\2", text)
     text = _RE_EMPH.sub(lambda m: m.group(1) or m.group(2) or "", text)
     text = _RE_STRIKE.sub(r"\1", text)
     if cfg.strip_citations:
@@ -934,6 +934,8 @@ def segment_text(paragraphs: list[list[str]], cfg: TextConfig) -> list[Segment]:
         for i, seg in enumerate(packed):
             pause = cfg.paragraph_pause_ms if i == len(packed) - 1 else cfg.sentence_pause_ms
             segments.append(Segment(seg, pause))
+    if segments:
+        segments[-1] = Segment(segments[-1].text, 0)
     return segments
 
 
@@ -981,27 +983,19 @@ def extract_text_from_file(file_path: Path | str) -> str:
     suffix = path.suffix.lower()
 
     if suffix == ".pdf":
-        if shutil.which("pdftotext"):
-            try:
-                res = subprocess.run(
-                    ["pdftotext", str(path), "-"],
-                    capture_output=True, text=True, check=True, errors="replace",
-                )
-                text = _normalize_pdf_text(res.stdout)
-                if text:
-                    return text
-            except Exception as exc:
-                log.warning("pdftotext failed (%s), attempting fallback", exc)
+        if not shutil.which("pdftotext"):
+            raise ValueError(f"Could not extract text from PDF: {path.name} (pdftotext/poppler is not installed)")
         try:
-            import pypdf  # type: ignore[import-not-found]
-            reader = pypdf.PdfReader(str(path))
-            pages = [page.extract_text() or "" for page in reader.pages]
-            text = _normalize_pdf_text("\n\n".join(p.strip() for p in pages if p.strip()))
+            res = subprocess.run(
+                ["pdftotext", str(path), "-"],
+                capture_output=True, text=True, check=True, errors="replace",
+            )
+            text = _normalize_pdf_text(res.stdout)
             if text:
                 return text
-        except Exception:
-            pass
-        raise ValueError(f"Could not extract text from PDF: {path.name} (ensure poppler/pdftotext is installed)")
+        except Exception as exc:
+            raise ValueError(f"pdftotext failed on {path.name}: {exc}") from exc
+        raise ValueError(f"Could not extract text from PDF: {path.name} (no selectable text)")
 
     if suffix == ".epub":
         import posixpath
@@ -1044,10 +1038,11 @@ def extract_text_from_file(file_path: Path | str) -> str:
                         if cleaned:
                             parts.append(cleaned)
                     except (KeyError, OSError) as exc:
-                        raise ValueError(f"Could not read chapter {name}: {exc}") from exc
+                        log.warning("skipping unreadable EPUB chapter %s: %s", name, exc)
                 text = "\n\n".join(parts).strip()
-                if text:
-                    return text
+                if not text:
+                    raise ValueError("EPUB contains no readable text")
+                return text
         except Exception as exc:
             raise ValueError(f"Could not read EPUB {path.name}: {exc}") from exc
 
@@ -1060,9 +1055,22 @@ def extract_text_from_file(file_path: Path | str) -> str:
 # =============================================================================
 #  Audio DSP (worker-side numpy only) & Phonon asset resolution
 # =============================================================================
+_NP: Any = None
+_FADE_IN_RAMP: Any = None
+_DECAY_TAIL_RAMP: Any = None
+
+
+def _get_np() -> Any:
+    global _NP
+    if _NP is None:
+        import numpy as np
+        _NP = np
+    return _NP
+
+
 def _apply_gain_limiter(samples: Any, gain_db: float) -> Any:
     """Apply optional dB gain with a thresholded soft-knee tanh peak limiter at -1 dBFS."""
-    import numpy as np
+    np = _get_np()
     if gain_db == 0.0:
         return np.clip(samples, -1.0, 1.0)
     scaled = (samples * np.float32(10.0 ** (gain_db / 20.0))).astype(np.float32, copy=False)
@@ -1080,26 +1088,38 @@ def _apply_gain_limiter(samples: Any, gain_db: float) -> Any:
 
 def _cosine_fade_in(samples: Any) -> Any:
     """Apply a 3 ms half-cosine fade-in to prevent leading click transients."""
-    import numpy as np
+    global _FADE_IN_RAMP
+    np = _get_np()
     n = min(FADE_SAMPLES, samples.size)
     if n <= 1:
         return samples
     out = samples.copy()
-    ramp = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, n, dtype=np.float32)))).astype(np.float32)
+    if n == FADE_SAMPLES:
+        if _FADE_IN_RAMP is None:
+            _FADE_IN_RAMP = (
+                0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, FADE_SAMPLES, dtype=np.float32)))
+            ).astype(np.float32)
+        ramp = _FADE_IN_RAMP
+    else:
+        ramp = (0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, n, dtype=np.float32)))).astype(np.float32)
     out[:n] *= ramp
     return out
 
 
 def _cosine_decay_tail(last_sample: float) -> Any:
     """Generate a zero-latency 3 ms half-cosine decay tail from last_sample to 0.0."""
-    import numpy as np
-    ramp = (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, FADE_SAMPLES, dtype=np.float32)))).astype(np.float32)
-    return ramp * np.float32(last_sample)
+    global _DECAY_TAIL_RAMP
+    np = _get_np()
+    if _DECAY_TAIL_RAMP is None:
+        _DECAY_TAIL_RAMP = (
+            0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, FADE_SAMPLES, dtype=np.float32)))
+        ).astype(np.float32)
+    return _DECAY_TAIL_RAMP * np.float32(last_sample)
 
 
 def _quantize_pcm(samples: Any, bit_depth: int) -> bytes:
     """Convert float32 samples in [-1, 1] to packed little-endian s16le or s24le."""
-    import numpy as np
+    np = _get_np()
     if bit_depth == 24:
         ints = np.clip(samples * 8388607.0, -8388608.0, 8388607.0).astype("<i4")
         return ints.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
@@ -1359,7 +1379,11 @@ class MpvPlayer:
             raise
         finally:
             theirs.close()
-        self._ipc_reader, self._ipc_writer = await asyncio.open_unix_connection(sock=ours)
+        try:
+            self._ipc_reader, self._ipc_writer = await asyncio.open_unix_connection(sock=ours)
+        except BaseException:
+            ours.close()
+            raise
         self._tasks = [
             asyncio.create_task(self._ipc_loop(), name="mpv-ipc"),
             asyncio.create_task(self._stderr_loop(), name="mpv-stderr"),
@@ -1563,9 +1587,8 @@ def _effective_threads(cfg: EngineConfig) -> int:
     return cfg.threads if cfg.threads > 0 else min(4, os.process_cpu_count() or 4)
 
 
-def _write_worker_frame(header: JsonDict, pcm: bytes = b"") -> None:
+def _write_worker_frame(out: Any, header: JsonDict, pcm: bytes = b"") -> None:
     raw_header = json.dumps(header, ensure_ascii=False).encode("utf-8")
-    out = sys.stdout.buffer
     out.write(struct.pack("<I", len(raw_header)))
     out.write(raw_header)
     if pcm:
@@ -1585,6 +1608,10 @@ class Engine:
         self._loaded = False
         self._tts: Any = None
         self._registered_voices: dict[str, str] = {}
+        self._active_duration_delta = 0.0
+        self._ctor_accepts_conditions = True
+        self._stream_accepts_conditions = False
+        self._last_segment_synth_s = 0.0
         self._load_lock = asyncio.Lock()
         self._io_lock = asyncio.Lock()
         self._req_id = 0
@@ -1908,7 +1935,10 @@ class Engine:
                             if header.get("error"):
                                 raise EngineError(str(header["error"]))
                             self.stats.segments += 1
-                            self.stats.synth_s += time.perf_counter() - t0
+                            seg_synth_s = header.get("synth_s")
+                            self.stats.synth_s += (
+                                float(seg_synth_s) if seg_synth_s is not None else (time.perf_counter() - t0)
+                            )
                             self.touch()
                             return
                         raise EngineError(f"unexpected worker frame type: {ftype!r}")
@@ -1996,14 +2026,14 @@ class Engine:
         _set_core("quant", quant_arg)
         _set_core("voice_catalog", catalog_source)
         _set_core("device", device)
-        if duration_delta != 0.0:
-            _set_core("conditions", {"duration_delta": duration_delta})
 
         opt_candidates: JsonDict = {
             "threads": _effective_threads(self.cfg.engine),
             "temperature": self.cfg.engine.temperature,
             "seed": self.cfg.engine.seed,
         }
+        if duration_delta != 0.0:
+            opt_candidates["conditions"] = {"duration_delta": duration_delta}
         for key, value in opt_candidates.items():
             if sig_known and not accepts_var_kw:
                 if key in params:
@@ -2041,8 +2071,9 @@ class Engine:
                 entry = json.loads(raw)
             except ValueError:
                 continue
-            if str(entry.get("name") or "").strip().lower() == target:
-                return True
+            for field_name in ("name", "id", "voice_id", "uid"):
+                if str(entry.get(field_name) or "").strip().lower() == target:
+                    return True
         return False
 
     def _register_configured_voices(self) -> None:
@@ -2083,7 +2114,7 @@ class Engine:
         if e.require_accelerator and req_device == "cpu":
             raise EngineError("engine.require_accelerator = true cannot be combined with engine.device = 'cpu'")
 
-        def _instantiate(dev: str) -> tuple[Any, list[warnings.WarningMessage]]:
+        def _instantiate(dev: str) -> tuple[Any, list[warnings.WarningMessage], bool]:
             core_kw, opt_kw = self._build_tts_kwargs(
                 ptts_mod, quant_arg, catalog_source, dev, duration_delta=eff_delta,
             )
@@ -2092,7 +2123,7 @@ class Engine:
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always")
                     try:
-                        return ptts_mod.TTS(model_source, **kw), caught
+                        return ptts_mod.TTS(model_source, **kw), caught, ("conditions" in kw)
                     except TypeError as exc:
                         msg = str(exc)
                         rejected = next(
@@ -2112,9 +2143,10 @@ class Engine:
                         raise
 
         tts_obj: Any = None
+        used_conditions = False
         actual_device = req_device
         try:
-            tts_obj, caught = _instantiate(req_device)
+            tts_obj, caught, used_conditions = _instantiate(req_device)
             for w in caught:
                 wmsg = str(w.message)
                 log.warning("ptts: %s", wmsg)
@@ -2141,12 +2173,16 @@ class Engine:
             self.degraded = True
             actual_device = "cpu"
             try:
-                tts_obj, _ = _instantiate("cpu")
+                tts_obj, _, used_conditions = _instantiate("cpu")
             except Exception as cpu_exc:
                 raise EngineError(f"CPU fallback initialization failed: {cpu_exc}") from cpu_exc
 
         self._tts = tts_obj
-        self._active_duration_delta = eff_delta
+        if eff_delta != 0.0:
+            self._ctor_accepts_conditions = used_conditions
+            self._active_duration_delta = eff_delta if used_conditions else 0.0
+        else:
+            self._active_duration_delta = 0.0
         try:
             stream_params = inspect.signature(tts_obj.stream).parameters
             self._stream_accepts_conditions = "conditions" in stream_params or any(
@@ -2204,6 +2240,7 @@ class Engine:
         self._tts = None
         self._registered_voices.clear()
         self._active_duration_delta = 0.0
+        self._ctor_accepts_conditions = True
         self._stream_accepts_conditions = False
         self.active_device = "none"
         self.active_quant = "none"
@@ -2224,7 +2261,7 @@ class Engine:
         trim_silence: bool = True,
         abort_event: threading.Event | None = None,
     ) -> Iterable[bytes]:
-        import numpy as np
+        np = _get_np()
 
         if self._tts is None:
             raise EngineError("engine not loaded")
@@ -2233,9 +2270,9 @@ class Engine:
 
         delta = min(0.5, max(-0.5, float(duration_delta)))
         eff_gain = min(12.0, max(-12.0, float(gain_db)))
-        cur_delta = getattr(self, "_active_duration_delta", 0.0)
-        accepts_cond = getattr(self, "_stream_accepts_conditions", False)
-        if not accepts_cond and abs(delta - cur_delta) > 1e-6:
+        cur_delta = self._active_duration_delta
+        accepts_cond = self._stream_accepts_conditions
+        if not accepts_cond and self._ctor_accepts_conditions and abs(delta - cur_delta) > 1e-6:
             prev_device = self.active_device
             self._unload_sync(f"duration_delta change {cur_delta:+.2f} -> {delta:+.2f}")
             self._load_sync(
@@ -2245,17 +2282,19 @@ class Engine:
             )
             if abort_event is not None and abort_event.is_set():
                 raise _AbortedError()
-            accepts_cond = getattr(self, "_stream_accepts_conditions", False)
+            cur_delta = self._active_duration_delta
+            accepts_cond = self._stream_accepts_conditions
 
         tts = self._tts
         if voice_file:
             self._register_voice(voice, Path(voice_file))
 
         stream_kwargs: JsonDict = {"voice": voice}
-        if accepts_cond and delta != 0.0:
+        if accepts_cond and (delta != 0.0 or abs(cur_delta) > 1e-6):
             stream_kwargs["conditions"] = {"duration_delta": delta}
 
-        t0 = time.perf_counter()
+        compute_s = 0.0
+        step_t0 = time.perf_counter()
         raw_samples = 0
         emitted_samples = 0
         emitted_speech = False
@@ -2291,7 +2330,10 @@ class Engine:
                     last_sample = float(processed[-1])
                     emitted_samples += processed.size
                     self.stats.chunks += 1
-                    yield _quantize_pcm(processed, bit_depth)
+                    pcm = _quantize_pcm(processed, bit_depth)
+                    compute_s += time.perf_counter() - step_t0
+                    yield pcm
+                    step_t0 = time.perf_counter()
         except DuskyError, _AbortedError:
             raise
         except Exception as exc:
@@ -2323,7 +2365,10 @@ class Engine:
                 last_sample = float(processed[-1])
                 emitted_samples += processed.size
                 self.stats.chunks += 1
-                yield _quantize_pcm(processed, bit_depth)
+                pcm = _quantize_pcm(processed, bit_depth)
+                compute_s += time.perf_counter() - step_t0
+                yield pcm
+                step_t0 = time.perf_counter()
             trimmed_cache.clear()
 
         tail_parts: list[Any] = []
@@ -2335,16 +2380,20 @@ class Engine:
             tail = np.concatenate(tail_parts) if len(tail_parts) > 1 else tail_parts[0]
             emitted_samples += tail.size
             self.stats.chunks += 1
-            yield _quantize_pcm(tail, bit_depth)
+            pcm = _quantize_pcm(tail, bit_depth)
+            compute_s += time.perf_counter() - step_t0
+            yield pcm
+            step_t0 = time.perf_counter()
 
-        elapsed = time.perf_counter() - t0
+        compute_s += time.perf_counter() - step_t0
+        self._last_segment_synth_s = compute_s
         self.stats.segments += 1
-        self.stats.synth_s += elapsed
+        self.stats.synth_s += compute_s
         self.stats.audio_s += emitted_samples / SAMPLE_RATE
         self.touch()
         log.debug(
             "segment: %d chars -> %.2fs audio in %.0f ms (trimmed=%d frames)",
-            len(text), emitted_samples / SAMPLE_RATE, elapsed * 1000, trimmed_frames,
+            len(text), emitted_samples / SAMPLE_RATE, compute_s * 1000, trimmed_frames,
         )
 
 
@@ -2470,6 +2519,7 @@ class Daemon:
         self._shutdown_reason = ""
         self._owns_socket = False
         self._last_raw_digest = ""
+        self._last_raw_digest_at = 0.0
         self._last_digest = ""
         self._last_digest_at = 0.0
         self._notified_degraded = False
@@ -2555,13 +2605,13 @@ class Daemon:
         pending = [t for t in (self._worker_task, self._idle_task, self._job_task) if t is not None]
         pending += list(self._client_tasks) + list(self._bg_tasks)
         with contextlib.suppress(Exception):
-            async with asyncio.timeout(5.0):
+            async with asyncio.timeout(4.0):
                 await asyncio.gather(*pending, return_exceptions=True)
         if self._worker_task is not None and not self._worker_task.done():
             self._worker_task.cancel()
         if self.server is not None:
             with contextlib.suppress(Exception):
-                async with asyncio.timeout(2.0):
+                async with asyncio.timeout(1.0):
                     await self.server.wait_closed()
         await self.engine.shutdown()
         if self._owns_socket:
@@ -2680,6 +2730,8 @@ class Daemon:
                     await self._send(writer, {"ok": False, "error": f"invalid level {level}"})
                 else:
                     logging.getLogger().setLevel(level)
+                    self.cfg = dataclasses.replace(self.cfg, logging=dataclasses.replace(self.cfg.logging, level=level))
+                    self.engine.cfg = self.cfg
                     await self._send(writer, {"ok": True, "event": "loglevel", "level": level})
             case "shutdown":
                 await self._send(writer, {"ok": True, "event": "shutting_down"})
@@ -2753,16 +2805,27 @@ class Daemon:
             json.dumps([text, voice_name, voice_file, duration_delta, mpv_speed, gain_db], ensure_ascii=False).encode(),
             digest_size=16,
         ).hexdigest()
-        if raw_digest == self._last_raw_digest and now - self._last_digest_at < cfg.daemon.dedup_window_s:
-            self._last_digest_at = now
+        if raw_digest == self._last_raw_digest and now - self._last_raw_digest_at < cfg.daemon.dedup_window_s:
+            self._last_raw_digest_at = now
             await self._send(writer, {"ok": True, "event": "deduplicated", "window_s": cfg.daemon.dedup_window_s})
             return
+
+        prev_raw_digest, prev_raw_digest_at = self._last_raw_digest, self._last_raw_digest_at
+        self._last_raw_digest, self._last_raw_digest_at = raw_digest, now
+
+        def _revert_raw_digest() -> None:
+            if self._last_raw_digest == raw_digest:
+                self._last_raw_digest = prev_raw_digest
+                self._last_raw_digest_at = prev_raw_digest_at
 
         generation = self._prepare_generation
         self.engine.touch()
         self._preparing += 1
         try:
             paragraphs, segments = await asyncio.to_thread(prepare_text, text, cfg.text)
+        except BaseException:
+            _revert_raw_digest()
+            raise
         finally:
             self._preparing -= 1
             self.engine.touch()
@@ -2771,6 +2834,7 @@ class Daemon:
             await self._send(writer, {"ok": True, "event": "cancelled", "reason": "superseded during text preparation"})
             return
         if not segments:
+            _revert_raw_digest()
             await self._send(writer, {"ok": False, "error": "nothing readable after normalisation"})
             return
 
@@ -2781,6 +2845,7 @@ class Daemon:
         ).hexdigest()
         now = time.monotonic()
         if digest == self._last_digest and now - self._last_digest_at < cfg.daemon.dedup_window_s:
+            self._last_raw_digest_at = now
             self._last_digest_at = now
             await self._send(writer, {"ok": True, "event": "deduplicated", "window_s": cfg.daemon.dedup_window_s})
             return
@@ -2788,6 +2853,7 @@ class Daemon:
         if mode == "interrupt":
             self.stop_all("superseded by a new request")
         if self.jobs.qsize() >= cfg.daemon.max_queue:
+            _revert_raw_digest()
             await self._send(writer, {"ok": False, "error": f"queue full ({cfg.daemon.max_queue})"})
             return
 
@@ -2816,7 +2882,7 @@ class Daemon:
             job.subscribers.append(events)
         queued_ahead = self.jobs.qsize() + (1 if self.current else 0)
         self.jobs.put_nowait(job)
-        self._last_raw_digest = raw_digest
+        self._last_raw_digest, self._last_raw_digest_at = raw_digest, now
         self._last_digest, self._last_digest_at = digest, now
         self.jobs_total += 1
         self.last_activity = now
@@ -2925,6 +2991,7 @@ class Daemon:
     def stop_all(self, reason: str) -> int:
         self._prepare_generation += 1
         self._last_raw_digest = ""
+        self._last_raw_digest_at = 0.0
         self._last_digest = ""
         self._last_digest_at = 0.0
         flushed = self._clear_queue(reason)
@@ -3161,6 +3228,7 @@ class Daemon:
                 case _:
                     if self._last_digest == job.digest:
                         self._last_raw_digest = ""
+                        self._last_raw_digest_at = 0.0
                         self._last_digest = ""
                         self._last_digest_at = 0.0
                     detail = {"error": job.error}
@@ -3181,10 +3249,11 @@ class Daemon:
             )
             if self.engine.loaded and not engine_busy and now - self.engine.last_used >= self.cfg.engine.model_idle_timeout_s:
                 await self.engine.unload(f"idle for {self.cfg.engine.model_idle_timeout_s:.0f}s")
-                if self.current is not None:
-                    self._set_status(f"Speaking (model unloaded: {self.current.id})")
-                else:
-                    self._set_status("Idle (model not loaded)")
+                if not self.engine.loaded:
+                    if self.current is not None and self.current.state == "playing":
+                        self._set_status(f"Speaking (model unloaded: {self.current.id})")
+                    elif self.current is None:
+                        self._set_status("Idle (model not loaded)")
                 continue
 
             busy = self.current is not None or self._preparing > 0 or not self.jobs.empty()
@@ -3298,7 +3367,7 @@ def run_client(args: argparse.Namespace) -> int:
     if override:
         socket_path = _expand_path(override)
     else:
-        config_file = Path(args.config) if args.config else default_config_path()
+        config_file = _expand_path(args.config) if args.config else default_config_path()
         try:
             data = tomllib.loads(config_file.read_text(encoding="utf-8")) if config_file.is_file() else {}
             configured = data.get("daemon", {}).get("socket_path", "")
@@ -3691,7 +3760,9 @@ def run_daemon(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 78
-    setup_logging(cfg.logging, args.log_level)
+    if args.log_level:
+        cfg = dataclasses.replace(cfg, logging=dataclasses.replace(cfg.logging, level=args.log_level))
+    setup_logging(cfg.logging)
     log.info("%s %s starting; config=%s (%s)", APP_TITLE, VERSION, config_file, "loaded" if config_file.is_file() else "defaults")
     paths = resolve_paths(cfg, config_file, args.socket)
     paths.socket.parent.mkdir(parents=True, exist_ok=True)
@@ -3712,159 +3783,170 @@ def run_daemon(args: argparse.Namespace) -> int:
 
 
 def run_synth_worker(args: argparse.Namespace) -> int:
-    # stdout is a length-prefixed binary stream; all library logs go to stderr.
-    raw_initial = sys.stdin.buffer.readline()
-    if not raw_initial:
-        return 1
-    initial = json.loads(raw_initial)
-    cfg = Config(**{
-        name: _build_section(_SECTIONS[name], data, name)
-        for name, data in initial["config"].items()
-    })
-    _validate(cfg)
-    setup_logging(cfg.logging, os.environ.get("DUSKY_PHONON_LOG_LEVEL"))
-    cfg = dataclasses.replace(cfg, engine=dataclasses.replace(
-        cfg.engine,
-        models_dir=initial["models_dir"],
-        voice_catalog_dir=initial["voice_catalog_dir"],
-        custom_voices_dir=initial["custom_voices_dir"],
-    ))
-    _apply_engine_env(cfg)
-    config_file = _expand_path(args.config) if args.config else default_config_path()
-    paths = resolve_paths(cfg, config_file)
-    engine = Engine(cfg, paths, is_worker=True)
-
-    abort_lock = threading.Lock()
-    abort_event = threading.Event()
-    current_req_id = 0
-    aborted_req_id = 0
-
-    def _watch_abort(fd: int) -> None:
-        nonlocal aborted_req_id
-        buf = bytearray()
-        try:
-            while chunk := os.read(fd, 64):
-                buf.extend(chunk)
-                while len(buf) >= 4:
-                    (target_id,) = struct.unpack("<I", buf[:4])
-                    del buf[:4]
-                    with abort_lock:
-                        if target_id > aborted_req_id:
-                            aborted_req_id = target_id
-                        if target_id == current_req_id:
-                            abort_event.set()
-        except OSError:
-            pass
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-
-    if args.abort_fd is not None:
-        threading.Thread(target=_watch_abort, args=(args.abort_fd,), name="abort-watcher", daemon=True).start()
-
+    # Duplicate fd 1 for binary protocol framing and redirect fd 1 -> stderr so stray prints cannot corrupt frames.
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "wb")
     try:
-        engine._load_sync()
-    except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}), flush=True)
-        return 1
+        raw_initial = sys.stdin.buffer.readline()
+        if not raw_initial:
+            return 1
+        initial = json.loads(raw_initial)
+        cfg = Config(**{
+            name: _build_section(_SECTIONS[name], data, name)
+            for name, data in initial["config"].items()
+        })
+        _validate(cfg)
+        setup_logging(cfg.logging, os.environ.get("DUSKY_PHONON_LOG_LEVEL"))
+        _apply_engine_env(cfg)
+        config_file = _expand_path(args.config) if args.config else default_config_path()
+        paths = dataclasses.replace(
+            resolve_paths(cfg, config_file),
+            models_dir=Path(initial["models_dir"]),
+            voice_catalog_dir=Path(initial["voice_catalog_dir"]),
+            custom_voices_dir=Path(initial["custom_voices_dir"]),
+        )
+        engine = Engine(cfg, paths, is_worker=True)
 
-    print(json.dumps({
-        "ok": True,
-        "device": engine.active_device,
-        "quant": engine.active_quant,
-        "model": engine.active_model,
-        "degraded": engine.degraded,
-        "warnings": engine.pop_warnings(),
-        "load_s": engine.stats.last_load_s,
-    }), flush=True)
+        abort_lock = threading.Lock()
+        abort_event = threading.Event()
+        current_req_id = 0
+        aborted_req_id = 0
 
-    try:
-        while line := sys.stdin.buffer.readline():
-            req = json.loads(line)
-            if req.get("cmd") == "quit":
-                break
-            req_id = int(req.get("req_id", 0))
-            with abort_lock:
-                current_req_id = req_id
-                already_aborted = req_id > 0 and aborted_req_id >= req_id
-                if already_aborted:
-                    abort_event.set()
-                else:
-                    abort_event.clear()
-
-            error: str | None = None
-            aborted = False
-            emitted_any = False
-            bit_depth = int(req.get("bit_depth", cfg.archive.bit_depth))
-            trim_silence = bool(req.get("trim_silence", cfg.text.trim_silence))
-            duration_delta = float(req.get("duration_delta", cfg.voice.duration_delta))
-            gain_db = float(req.get("gain_db", cfg.voice.gain_db))
-            voice_file = req.get("voice_file")
-
-            def _run_once() -> None:
-                nonlocal emitted_any
-                for pcm in engine._synth_stream_sync(
-                    req["text"], req["voice"], duration_delta, int(req["pause_ms"]),
-                    voice_file=voice_file, gain_db=gain_db,
-                    bit_depth=bit_depth, trim_silence=trim_silence,
-                    abort_event=abort_event,
-                ):
-                    emitted_any = True
-                    _write_worker_frame({"type": "chunk", "req_id": req_id, "pcm_bytes": len(pcm)}, pcm)
-
+        def _watch_abort(fd: int) -> None:
+            nonlocal aborted_req_id
+            buf = bytearray()
             try:
-                if already_aborted:
-                    raise _AbortedError()
-                try:
-                    _run_once()
-                except _AbortedError, BrokenPipeError:
-                    raise
-                except Exception as exc:
-                    if abort_event.is_set():
-                        raise _AbortedError() from None
-                    if (
-                        emitted_any
-                        or engine.active_device == "cpu"
-                        or cfg.engine.require_accelerator
-                        or isinstance(exc, VoiceError)
-                    ):
-                        raise
-                    engine.fallback_to_cpu(exc)
-                    if abort_event.is_set():
-                        raise _AbortedError() from None
-                    _run_once()
-            except BrokenPipeError:
-                log.debug("worker stdout pipe closed by daemon; exiting")
-                break
-            except _AbortedError:
-                aborted = True
-            except Exception as exc:
-                log.exception("worker synthesis failed")
-                error = f"{type(exc).__name__}: {exc}"
+                while chunk := os.read(fd, 64):
+                    buf.extend(chunk)
+                    while len(buf) >= 4:
+                        (target_id,) = struct.unpack("<I", buf[:4])
+                        del buf[:4]
+                        with abort_lock:
+                            if target_id > aborted_req_id:
+                                aborted_req_id = target_id
+                            if target_id == current_req_id:
+                                abort_event.set()
+            except OSError:
+                pass
             finally:
-                with abort_lock:
-                    current_req_id = 0
-                    abort_event.clear()
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
-            try:
-                _write_worker_frame({
-                    "type": "done",
-                    "req_id": req_id,
-                    "pcm_bytes": 0,
-                    "aborted": aborted,
-                    "error": error,
-                    "device": engine.active_device,
-                    "quant": engine.active_quant,
-                    "model": engine.active_model,
-                    "degraded": engine.degraded,
-                    "warnings": engine.pop_warnings(),
-                })
-            except BrokenPipeError:
-                log.debug("worker stdout pipe closed before done frame; exiting")
-                break
+        if args.abort_fd is not None:
+            threading.Thread(target=_watch_abort, args=(args.abort_fd,), name="abort-watcher", daemon=True).start()
+
+        try:
+            engine._load_sync()
+        except Exception as exc:
+            proto_out.write((json.dumps({"ok": False, "error": str(exc)}) + "\n").encode("utf-8"))
+            proto_out.flush()
+            return 1
+
+        proto_out.write((json.dumps({
+            "ok": True,
+            "device": engine.active_device,
+            "quant": engine.active_quant,
+            "model": engine.active_model,
+            "degraded": engine.degraded,
+            "warnings": engine.pop_warnings(),
+            "load_s": engine.stats.last_load_s,
+        }) + "\n").encode("utf-8"))
+        proto_out.flush()
+
+        try:
+            while line := sys.stdin.buffer.readline():
+                req = json.loads(line)
+                if req.get("cmd") == "quit":
+                    break
+                req_id = int(req.get("req_id", 0))
+                with abort_lock:
+                    current_req_id = req_id
+                    already_aborted = req_id > 0 and aborted_req_id >= req_id
+                    if already_aborted:
+                        abort_event.set()
+                    else:
+                        abort_event.clear()
+
+                error: str | None = None
+                aborted = False
+                emitted_any = False
+                seg_synth_s = 0.0
+                bit_depth = int(req.get("bit_depth", cfg.archive.bit_depth))
+                trim_silence = bool(req.get("trim_silence", cfg.text.trim_silence))
+                duration_delta = float(req.get("duration_delta", cfg.voice.duration_delta))
+                gain_db = float(req.get("gain_db", cfg.voice.gain_db))
+                voice_file = req.get("voice_file")
+
+                def _run_once() -> None:
+                    nonlocal emitted_any, seg_synth_s
+                    for pcm in engine._synth_stream_sync(
+                        req["text"], req["voice"], duration_delta, int(req["pause_ms"]),
+                        voice_file=voice_file, gain_db=gain_db,
+                        bit_depth=bit_depth, trim_silence=trim_silence,
+                        abort_event=abort_event,
+                    ):
+                        emitted_any = True
+                        _write_worker_frame(proto_out, {"type": "chunk", "req_id": req_id, "pcm_bytes": len(pcm)}, pcm)
+                    seg_synth_s = engine._last_segment_synth_s
+
+                try:
+                    if already_aborted:
+                        raise _AbortedError()
+                    try:
+                        _run_once()
+                    except _AbortedError, BrokenPipeError:
+                        raise
+                    except Exception as exc:
+                        if abort_event.is_set():
+                            raise _AbortedError() from None
+                        if (
+                            emitted_any
+                            or engine.active_device == "cpu"
+                            or cfg.engine.require_accelerator
+                            or isinstance(exc, VoiceError)
+                        ):
+                            raise
+                        engine.fallback_to_cpu(exc)
+                        if abort_event.is_set():
+                            raise _AbortedError() from None
+                        _run_once()
+                except BrokenPipeError:
+                    log.debug("worker stdout pipe closed by daemon; exiting")
+                    break
+                except _AbortedError:
+                    aborted = True
+                except Exception as exc:
+                    log.exception("worker synthesis failed")
+                    error = f"{type(exc).__name__}: {exc}"
+                finally:
+                    with abort_lock:
+                        current_req_id = 0
+                        abort_event.clear()
+
+                try:
+                    _write_worker_frame(proto_out, {
+                        "type": "done",
+                        "req_id": req_id,
+                        "pcm_bytes": 0,
+                        "aborted": aborted,
+                        "error": error,
+                        "synth_s": round(seg_synth_s, 6),
+                        "device": engine.active_device,
+                        "quant": engine.active_quant,
+                        "model": engine.active_model,
+                        "degraded": engine.degraded,
+                        "warnings": engine.pop_warnings(),
+                    })
+                except BrokenPipeError:
+                    log.debug("worker stdout pipe closed before done frame; exiting")
+                    break
+        finally:
+            engine._unload_sync("worker shutdown")
+        return 0
     finally:
-        engine._unload_sync("worker shutdown")
-    return 0
+        with contextlib.suppress(OSError):
+            proto_out.close()
 
 
 def build_parser() -> argparse.ArgumentParser:

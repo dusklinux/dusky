@@ -60,8 +60,8 @@ Phonon ships a decoder-only Mimi audio codec and does not perform on-device audi
 
 Three ways to use a custom `.safetensors` voice in Dusky Phonon:
 
-1. **Auto-registered directory (recommended):** Drop `my_voice.safetensors` into `$HOME/contained_apps/uv/dusky_phonon/models/custom_voices/`, reload (`dusky_phonon --reload`), and select it by filename stem (`--voice my_voice`).
-2. **Configured default file:** Set `custom_file = "/path/to/my_voice.safetensors"` under `[voice]` in `${XDG_CONFIG_HOME:-$HOME/.config}/dusky_phonon/config.toml` (or via `dusky_phonon_tui`).
+1. **Auto-registered directory (recommended):** Drop `my_voice.safetensors` into `$HOME/contained_apps/uv/dusky_phonon/models/custom_voices/` and select it by filename stem (`--voice my_voice`). New or updated files are discovered automatically on the next request (run `dusky_phonon --reload` only after removing a previously loaded custom voice).
+2. **Configured default file:** Set `custom_file = "/path/to/my_voice.safetensors"` under `[voice]` in `${XDG_CONFIG_HOME:-$HOME/.config}/dusky_phonon/config.toml`.
 3. **One-off CLI override:** Pass the path directly to `--voice`:
    ```sh
    dusky_phonon --voice "$HOME/voices/my_voice.safetensors" --text "Testing a custom voice."
@@ -76,7 +76,7 @@ Dusky Phonon exposes two independent speed controls:
   - **Positive values speak slower** (e.g., `+0.20` is deliberate and measured).
   - Keep values moderate (`-0.30` to `+0.30`); extreme values can reduce prosody stability.
 - **Pitch-preserving playback tempo (`[playback] mpv_speed`, CLI `--speed`):** Applies `mpv` `scaletempo2` (`0.50` to `2.00`, default `1.0`). Ideal for speed-reading (`1.15`–`1.40`) without stressing the neural duration model.
-- **Output loudness (`[voice] gain_db`):** Phonon outputs slightly lower RMS loudness than some engines. Increase `gain_db` (e.g., `+2.0` to `+4.0` dB) in `config.toml` or `dusky_phonon_tui`; Dusky Phonon applies a smooth `-1 dBFS` peak limiter automatically to prevent clipping.
+- **Output loudness (`[voice] gain_db`):** Phonon outputs slightly lower RMS loudness than some engines. Increase `gain_db` (e.g., `+2.0` to `+4.0` dB) in `config.toml`; Dusky Phonon applies a smooth `-1 dBFS` peak limiter automatically to prevent clipping.
 
 ### Quick Examples
 

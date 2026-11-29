@@ -80,10 +80,12 @@ ctl() {
 ctl_full() {
     local -a base_args=(--config "$CONFIG_FILE")
     [[ -n "$SOCKET_PATH" ]] && base_args+=(--socket "$SOCKET_PATH")
-    local ld_path="${LD_LIBRARY_PATH:-}"
-    if [[ -d /opt/cuda/lib64 && ":$ld_path:" != *":/opt/cuda/lib64:"* ]]; then
-        ld_path="${ld_path:+$ld_path:}/opt/cuda/lib64"
-    fi
+    local ld_path="${LD_LIBRARY_PATH:-}" dir
+    for dir in /opt/cuda/lib64 /opt/cuda/targets/x86_64-linux/lib; do
+        if [[ -d "$dir" && ":$ld_path:" != *":$dir:"* ]]; then
+            ld_path="${ld_path:+$ld_path:}$dir"
+        fi
+    done
     LD_LIBRARY_PATH="$ld_path" "$VENV_PY" "$MAIN_PY" "${base_args[@]}" "$@"
 }
 
@@ -108,14 +110,39 @@ require_install() {
 # Zero-wake liveness check: proves whether a daemon is running without touching
 # the listening systemd socket (connecting to control.sock would cold-boot it).
 daemon_running() {
-    local lock_dir pid_file pid state line
+    local lock_dir pid_file pid state line cfg_sock="" in_daemon=0 use_default_unit=1
     if [[ -n "$SOCKET_PATH" ]]; then
         lock_dir="${SOCKET_PATH%/*}"
+        use_default_unit=0
     else
         lock_dir="$RUNTIME_DIR/dusky_phonon"
+        if [[ -r "$CONFIG_FILE" ]]; then
+            while IFS= read -r line; do
+                line="${line%%#*}"
+                if [[ "$line" =~ ^[[:space:]]*\[([^\]]+)\] ]]; then
+                    if [[ "${BASH_REMATCH[1]}" =~ ^[[:space:]]*daemon[[:space:]]*$ ]]; then
+                        in_daemon=1
+                    else
+                        in_daemon=0
+                    fi
+                elif (( in_daemon )) && [[ "$line" =~ ^[[:space:]]*socket_path[[:space:]]*=[[:space:]]*([\"\'])([^\"\']+)([\"\']) ]]; then
+                    cfg_sock="${BASH_REMATCH[2]}"
+                    break
+                fi
+            done < "$CONFIG_FILE"
+            if [[ -n "$cfg_sock" ]]; then
+                cfg_sock="${cfg_sock/#\~/$HOME}"
+                cfg_sock="${cfg_sock//\$\{XDG_RUNTIME_DIR\}/$RUNTIME_DIR}"
+                cfg_sock="${cfg_sock//\$XDG_RUNTIME_DIR/$RUNTIME_DIR}"
+                cfg_sock="${cfg_sock//\$\{HOME\}/$HOME}"
+                cfg_sock="${cfg_sock//\$HOME/$HOME}"
+                lock_dir="${cfg_sock%/*}"
+                use_default_unit=0
+            fi
+        fi
     fi
 
-    if [[ -z "$SOCKET_PATH" ]] && systemd_user_ok; then
+    if (( use_default_unit )) && systemd_user_ok; then
         state=$(systemctl --user is-active "$SERVICE_UNIT" "$ADHOC_UNIT" 2>/dev/null || true)
         while IFS= read -r line; do
             case "$line" in
@@ -128,17 +155,16 @@ daemon_running() {
     if [[ -r "$pid_file" ]]; then
         IFS= read -r pid < "$pid_file" || true
         if [[ "$pid" =~ ^[0-9]+$ && -r "/proc/$pid/cmdline" ]]; then
-            if tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq "dusky_main.py"; then
+            local -a cmd_args=()
+            local arg has_main=0 has_daemon=0
+            mapfile -d '' -t cmd_args < "/proc/$pid/cmdline" 2>/dev/null || true
+            for arg in "${cmd_args[@]}"; do
+                [[ "$arg" == *dusky_main.py ]] && has_main=1
+                [[ "$arg" == "daemon" ]] && has_daemon=1
+            done
+            if (( has_main && has_daemon )); then
                 return 0
             fi
-        fi
-    fi
-
-    # If a custom socket_path is configured in config.toml and DUSKY_PHONON_SOCKET
-    # is unset, let the caller probe it rather than falsely assuming idle.
-    if [[ -z "$SOCKET_PATH" && -r "$CONFIG_FILE" ]]; then
-        if grep -Eq '^[[:space:]]*socket_path[[:space:]]*=[[:space:]]*["'\''][^"'\'']+["'\'']' "$CONFIG_FILE"; then
-            return 0
         fi
     fi
 
@@ -164,7 +190,7 @@ ensure_daemon() {
     if ctl ping --timeout 3 >/dev/null 2>&1; then
         return 0
     fi
-    if systemd_user_ok && socket_unit_present; then
+    if [[ -z "$SOCKET_PATH" ]] && systemd_user_ok && socket_unit_present; then
         systemctl --user reset-failed "$SERVICE_UNIT" >/dev/null 2>&1 || true
         systemctl --user start "$SOCKET_UNIT" >/dev/null 2>&1 || true
         systemctl --user start "$SERVICE_UNIT" >/dev/null 2>&1 || true
@@ -185,7 +211,8 @@ ensure_daemon() {
 }
 
 read_selection() {  # clipboard | primary -> stdout (empty when there is no text)
-    local sel="$1" types mime=""
+    local sel="$1" types line lower
+    local mime_utf8="" mime_plain="" mime_legacy="" mime_any="" mime=""
     local -a flags=() wl_cmd=(wl-paste)
     if [[ -z "${WAYLAND_DISPLAY:-}" ]] || ! have wl-paste; then
         die "Wayland clipboard unavailable (wl-paste and WAYLAND_DISPLAY are required)"
@@ -195,13 +222,19 @@ read_selection() {  # clipboard | primary -> stdout (empty when there is no text
     types=$("${wl_cmd[@]}" "${flags[@]}" --list-types 2>/dev/null || true)
     [[ -n "$types" ]] || return 0
 
-    if mime=$(grep -iFxm 1 'text/plain;charset=utf-8' <<< "$types"); then :
-    elif mime=$(grep -iFxm 1 'text/plain' <<< "$types"); then :
-    elif mime=$(grep -iEm 1 '^(utf8_string|string|text)$' <<< "$types"); then :
-    elif mime=$(grep -iEm 1 '^text/' <<< "$types"); then :
-    else
-        return 0
-    fi
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        lower="${line,,}"
+        case "$lower" in
+            'text/plain;charset=utf-8') [[ -z "$mime_utf8" ]]   && mime_utf8="$line" ;;
+            'text/plain')               [[ -z "$mime_plain" ]]  && mime_plain="$line" ;;
+            utf8_string|string|text)    [[ -z "$mime_legacy" ]] && mime_legacy="$line" ;;
+            text/*)                     [[ -z "$mime_any" ]]    && mime_any="$line" ;;
+        esac
+    done <<< "$types"
+
+    mime="${mime_utf8:-${mime_plain:-${mime_legacy:-$mime_any}}}"
+    [[ -n "$mime" ]] || return 0
     "${wl_cmd[@]}" "${flags[@]}" --no-newline --type "$mime" 2>/dev/null || true
 }
 
@@ -265,6 +298,7 @@ while (( $# > 0 )); do
         --*)              die "unknown option: $1 (see --help)" ;;
         *)
             if [[ -f "$1" ]]; then
+                [[ "$SOURCE" == "file" ]] && die "multiple file arguments are not supported (already got: $SOURCE_FILE)"
                 SOURCE="file"
                 SOURCE_FILE="$1"
             else
@@ -338,7 +372,13 @@ case "$ACTION" in
         fi
         ctl reload --format pretty --timeout 10
         exit $? ;;
-    --loglevel)     ctl loglevel "$LEVEL" --format kv --timeout 5; exit $? ;;
+    --loglevel)
+        if ! daemon_running; then
+            echo "daemon not running - start it or edit [logging] level in $CONFIG_FILE"
+            exit 0
+        fi
+        ctl loglevel "$LEVEL" --format kv --timeout 5
+        exit $? ;;
     --voices)       ctl_full voices; exit $? ;;
     --doctor)       ctl_full doctor; exit $? ;;
     --doctor-synth) ctl_full doctor --synth; exit $? ;;
@@ -372,17 +412,24 @@ case "$ACTION" in
         echo "daemon restarted"
         exit 0 ;;
     --debug)
-        if systemd_user_ok && socket_unit_present; then
+        if [[ -z "$SOCKET_PATH" ]] && systemd_user_ok && socket_unit_present; then
+            _cleanup_debug() {
+                systemctl --user unset-environment DUSKY_PHONON_LOG_LEVEL >/dev/null 2>&1 || true
+                if daemon_running; then
+                    ctl reload --timeout 5 >/dev/null 2>&1 || true
+                fi
+            }
+            trap _cleanup_debug EXIT
+            trap 'exit 130' INT
+            trap 'exit 143' TERM
             systemctl --user set-environment DUSKY_PHONON_LOG_LEVEL=DEBUG
             if daemon_running; then
                 ctl shutdown --timeout 5 >/dev/null 2>&1 || true
             fi
             systemctl --user stop "$SERVICE_UNIT" >/dev/null 2>&1 || true
             ensure_daemon
-            printf 'trigger.sh: DEBUG logging enabled in systemd user environment.\n' >&2
-            printf 'trigger.sh: Revert with: systemctl --user unset-environment DUSKY_PHONON_LOG_LEVEL\n' >&2
-            trap 'printf "\nRevert DEBUG logging with:\n  systemctl --user unset-environment DUSKY_PHONON_LOG_LEVEL\n" >&2' INT TERM EXIT
-            journalctl --user -f -n 200 -u "$SERVICE_UNIT" -u "$ADHOC_UNIT"
+            printf 'trigger.sh: DEBUG logging enabled (will auto-revert on exit).\n' >&2
+            journalctl --user -f -n 200 -u "$SERVICE_UNIT" -u "$ADHOC_UNIT" || true
             exit 0
         else
             ensure_daemon
@@ -408,95 +455,55 @@ speak_args=(speak --format kv --client trigger --timeout "$REQUEST_TIMEOUT")
 [[ -n "$DURATION_DELTA" ]] && speak_args+=(--duration-delta "$DURATION_DELTA")
 [[ -n "$SPEED" ]]          && speak_args+=(--speed "$SPEED")
 
-if [[ "$SOURCE" == "file" ]]; then
-    [[ -f "$SOURCE_FILE" ]] || die "file not found: $SOURCE_FILE"
-    [[ -r "$SOURCE_FILE" ]] || die "cannot read $SOURCE_FILE (permission denied)"
-    speak_args+=(--file "$SOURCE_FILE")
-
-    if (( WAIT )); then
-        if ! daemon_running && ! { systemd_user_ok && socket_unit_present; }; then
-            ensure_daemon
-        fi
-        rc=0
-        ctl "${speak_args[@]}" --wait || rc=$?
-        if (( rc == 2 || rc == 3 )); then
-            ensure_daemon
-            rc=0
-            ctl "${speak_args[@]}" --wait || rc=$?
-        fi
-        exit "$rc"
-    fi
-
-    err_file=$(mktemp)
-    trap 'rm -f -- "$err_file"' EXIT
-    rc=0
-    out=$(ctl "${speak_args[@]}" 2>"$err_file") || rc=$?
-    if (( rc == 2 || rc == 3 )); then
-        ensure_daemon
-        rc=0
-        out=$(ctl "${speak_args[@]}" 2>"$err_file") || rc=$?
-    fi
-
-    parse_kv "$out"
-    case "${KV[event]:-}" in
-        accepted)
-            segments="${KV[segments]:-0}"
-            chars="${KV[chars]:-0}"
-            base_name="${SOURCE_FILE##*/}"
-            if [[ "${KV[engine_loaded]:-}" == true ]]; then
-                notify "Dusky Phonon" "Reading $base_name ($segments segments, $chars chars)" low
-            else
-                notify "Dusky Phonon" "Loading model... reading $base_name ($segments segments)" low
-            fi
-            ;;
-        deduplicated)
-            ;;
-        *)
-            err="${KV[error]:-}"
-            if [[ -z "$err" && -s "$err_file" ]]; then
-                err=$(tr '\n' ' ' < "$err_file")
-                err="${err% }"
-            fi
-            err="${err:-unknown error (exit code $rc)}"
-            notify "Dusky Phonon error" "$err" critical
-            printf 'trigger.sh: %s\n' "$err" >&2
-            exit 1 ;;
-    esac
-    exit 0
-fi
-
 stdin_tmp=""
+err_file=""
+trap 'rm -f -- "${stdin_tmp:-}" "${err_file:-}"' EXIT
+
 text=""
 case "$SOURCE" in
+    file)
+        [[ -f "$SOURCE_FILE" ]] || die "file not found: $SOURCE_FILE"
+        [[ -r "$SOURCE_FILE" ]] || die "cannot read $SOURCE_FILE (permission denied)"
+        speak_args+=(--file "$SOURCE_FILE")
+        ;;
     clipboard|primary)
         text=$(read_selection "$SOURCE")
-        if ! grep -q '[^[:space:]]' <<< "$text"; then
+        if [[ "$text" != *[![:space:]]* ]]; then
             notify "Dusky Phonon" "Nothing to read: the $SOURCE contains no text" low
             exit 0
         fi
+        speak_args+=(--stdin)
         ;;
     text)
         text="$SOURCE_TEXT"
-        if ! grep -q '[^[:space:]]' <<< "$text"; then
+        if [[ "$text" != *[![:space:]]* ]]; then
             notify "Dusky Phonon" "Nothing to read: the $SOURCE contains no text" low
             exit 0
         fi
+        speak_args+=(--stdin)
         ;;
     stdin)
         stdin_tmp=$(mktemp)
-        trap 'rm -f -- "$stdin_tmp"' EXIT
         cat > "$stdin_tmp"
-        if ! grep -q '[^[:space:]]' "$stdin_tmp"; then
+        has_text=0
+        while IFS= read -r _line || [[ -n "$_line" ]]; do
+            if [[ "$_line" == *[![:space:]]* ]]; then
+                has_text=1
+                break
+            fi
+        done < "$stdin_tmp"
+        if (( ! has_text )); then
             notify "Dusky Phonon" "Nothing to read: the $SOURCE contains no text" low
             exit 0
         fi
+        speak_args+=(--stdin)
         ;;
 esac
 
-speak_args+=(--stdin)
-
-run_ctl_with_input() {
-    if [[ -n "$stdin_tmp" ]]; then
+run_speak_ctl() {
+    if [[ "$SOURCE" == "file" ]]; then
+        ctl "$@"
+    elif [[ -n "$stdin_tmp" ]]; then
         ctl "$@" < "$stdin_tmp"
     else
         printf '%s' "$text" | ctl "$@"
@@ -504,26 +511,27 @@ run_ctl_with_input() {
 }
 
 if (( WAIT )); then
-    if ! daemon_running && ! { systemd_user_ok && socket_unit_present; }; then
+    if ! daemon_running && ! { [[ -z "$SOCKET_PATH" ]] && systemd_user_ok && socket_unit_present; }; then
         ensure_daemon
     fi
     rc=0
-    run_ctl_with_input "${speak_args[@]}" --wait || rc=$?
+    run_speak_ctl "${speak_args[@]}" --wait || rc=$?
     if (( rc == 2 || rc == 3 )); then
         ensure_daemon
         rc=0
-        run_ctl_with_input "${speak_args[@]}" --wait || rc=$?
+        run_speak_ctl "${speak_args[@]}" --wait || rc=$?
     fi
     exit "$rc"
 fi
 
+err_file=$(mktemp)
 rc=0
-out=$(run_ctl_with_input "${speak_args[@]}") || rc=$?
+out=$(run_speak_ctl "${speak_args[@]}" 2>"$err_file") || rc=$?
 if (( rc == 2 || rc == 3 )); then
     # Socket inactive or idle-exit race: start daemon once and retry.
     ensure_daemon
     rc=0
-    out=$(run_ctl_with_input "${speak_args[@]}") || rc=$?
+    out=$(run_speak_ctl "${speak_args[@]}" 2>"$err_file") || rc=$?
 fi
 
 parse_kv "$out"
@@ -531,16 +539,32 @@ case "${KV[event]:-}" in
     accepted)
         segments="${KV[segments]:-0}"
         chars="${KV[chars]:-0}"
-        if [[ "${KV[engine_loaded]:-}" == true ]]; then
-            notify "Dusky Phonon" "Reading $segments segment(s), $chars characters" low
+        trunc_note=""
+        [[ "${KV[truncated]:-}" == true ]] && trunc_note=" (truncated)"
+        if [[ "$SOURCE" == "file" ]]; then
+            base_name="${SOURCE_FILE##*/}"
+            if [[ "${KV[engine_loaded]:-}" == true ]]; then
+                notify "Dusky Phonon" "Reading $base_name ($segments segments, $chars chars)$trunc_note" low
+            else
+                notify "Dusky Phonon" "Loading model... reading $base_name ($segments segments)$trunc_note" low
+            fi
         else
-            notify "Dusky Phonon" "Loading model... reading $segments segment(s)" low
+            if [[ "${KV[engine_loaded]:-}" == true ]]; then
+                notify "Dusky Phonon" "Reading $segments segment(s), $chars characters$trunc_note" low
+            else
+                notify "Dusky Phonon" "Loading model... reading $segments segment(s)$trunc_note" low
+            fi
         fi
         ;;
     deduplicated)
         ;;
     *)
-        err="${KV[error]:-unknown error (exit code $rc)}"
+        err="${KV[error]:-}"
+        if [[ -z "$err" && -s "$err_file" ]]; then
+            err=$(tr '\n' ' ' < "$err_file")
+            err="${err% }"
+        fi
+        err="${err:-unknown error (exit code $rc)}"
         notify "Dusky Phonon error" "$err" critical
         printf 'trigger.sh: %s\n' "$err" >&2
         exit 1 ;;

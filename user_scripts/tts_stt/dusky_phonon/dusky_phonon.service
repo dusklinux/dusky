@@ -13,7 +13,6 @@ Type=notify
 NotifyAccess=main
 ExecStart="%h/contained_apps/uv/dusky_phonon/.venv/bin/python" -X utf8 -u "%h/contained_apps/uv/dusky_phonon/dusky_main.py" --config "%E/dusky_phonon/config.toml" --socket "%t/dusky_phonon/control.sock" daemon
 WorkingDirectory=%h/contained_apps/uv/dusky_phonon
-Environment=PYTHONUNBUFFERED=1
 Environment="DUSKY_PHONON_CONFIG=%E/dusky_phonon/config.toml"
 Restart=on-failure
 RestartSec=1
