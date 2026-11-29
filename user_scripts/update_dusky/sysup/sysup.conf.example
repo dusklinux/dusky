@@ -1,0 +1,20 @@
+# Copy to ~/.config/dusky/settings/sysup/sysup.conf
+# KEY=value per line. Parsed, never executed.
+
+# auto | claude | codex | custom | none
+SYSUP_AGENT=auto
+
+# Extra arguments for the claude/codex preset.
+# Local model through Codex + Ollama:  SYSUP_AGENT_ARGS=--oss -m qwen3-coder
+SYSUP_AGENT_ARGS=
+
+# For SYSUP_AGENT=custom: a command that reads the prompt on stdin
+# (the prompt's path is also in $SYSUP_PROMPT_FILE).
+SYSUP_AGENT_CMD=
+
+# 1 = push the merged Dusky main to origin when origin is your fork.
+SYSUP_PUSH=0
+
+# Packages to hold back during -Syu, space separated.
+# Hold the app hosting your agent so it isn't replaced mid-run (e.g. claude-desktop).
+SYSUP_HOLD_PACKAGES=
