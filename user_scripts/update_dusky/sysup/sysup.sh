@@ -6,7 +6,7 @@
 #
 #   sysup                 full run
 #   sysup --dry           survey only, change nothing (no sudo needed)
-#   sysup --agent NAME    claude | codex | custom | none   (overrides config)
+#   sysup --agent NAME    claude | codex | opencode | agy | custom | none
 #
 # Phases
 #   A  agent (no root): Arch news, Dusky backup, merge upstream if you carry
@@ -16,8 +16,10 @@
 #      fixes in root-actions.sh                         [no agent: health check]
 #   D  this script: shows proposed root fixes and runs them only if you say y
 #
-# You type your sudo password once. Agents never get root: sudo stays
-# per-terminal and only this script (in this terminal) uses it.
+# You type your sudo password once. By default agents never get root: sudo
+# stays per-terminal and only this script (in this terminal) uses it. With
+# SYSUP_AGENT_ROOT=1 the agent may run root commands through a logged helper
+# (sysup-root) for the duration of the run.
 #
 # Config: ~/.config/dusky/settings/sysup/sysup.conf   (see README.md)
 # ==============================================================================
@@ -44,11 +46,12 @@ die()  { printf '\033[1;31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 g()    { git --git-dir="$DUSKY_GIT_DIR" --work-tree="$HOME" "$@"; }
 
 # --- config (KEY=value lines; parsed, never sourced) --------------------------
-SYSUP_AGENT=auto          # auto | claude | codex | custom | none
+SYSUP_AGENT=auto          # auto | claude | codex | opencode | agy | custom | none
 SYSUP_AGENT_CMD=''        # custom: command reading the prompt on stdin
 SYSUP_AGENT_ARGS=''       # extra args for the preset (e.g. codex: --oss -m qwen3-coder)
 SYSUP_PUSH=0              # 1: push merged main to origin when origin is a fork
 SYSUP_HOLD_PACKAGES=''    # space-separated packages to hold back during -Syu
+SYSUP_AGENT_ROOT=0        # 1: let the agent run root commands via sysup-root (logged)
 load_conf() {
     [[ -r $CONF ]] || return 0
     local line key val
@@ -62,7 +65,7 @@ load_conf() {
         val=${val%"${val##*[![:space:]]}"}                    # rtrim
         [[ $val =~ ^\"(.*)\"$ || $val =~ ^\'(.*)\'$ ]] && val=${BASH_REMATCH[1]}
         case $key in
-            SYSUP_AGENT|SYSUP_AGENT_CMD|SYSUP_AGENT_ARGS|SYSUP_PUSH|SYSUP_HOLD_PACKAGES)
+            SYSUP_AGENT|SYSUP_AGENT_CMD|SYSUP_AGENT_ARGS|SYSUP_PUSH|SYSUP_HOLD_PACKAGES|SYSUP_AGENT_ROOT)
                 printf -v "$key" '%s' "$val" ;;
             *) warn "sysup.conf: unknown key $key (ignored)" ;;
         esac
@@ -87,15 +90,15 @@ load_conf
 [[ -n $agent_override ]] && SYSUP_AGENT=$agent_override
 if [[ $SYSUP_AGENT == auto ]]; then
     SYSUP_AGENT=none
-    for candidate in claude codex; do
+    for candidate in claude codex opencode agy; do
         command -v "$candidate" >/dev/null && { SYSUP_AGENT=$candidate; break; }
     done
 fi
 case $SYSUP_AGENT in
-    claude|codex) command -v "$SYSUP_AGENT" >/dev/null || die "agent '$SYSUP_AGENT' is not installed" ;;
+    claude|codex|opencode|agy) command -v "$SYSUP_AGENT" >/dev/null || die "agent '$SYSUP_AGENT' is not installed" ;;
     custom) [[ -n $SYSUP_AGENT_CMD ]] || die "SYSUP_AGENT=custom needs SYSUP_AGENT_CMD in $CONF" ;;
     none) ;;
-    *) die "unknown agent '$SYSUP_AGENT' (claude | codex | custom | none)" ;;
+    *) die "unknown agent '$SYSUP_AGENT' (claude | codex | opencode | agy | custom | none)" ;;
 esac
 [[ -d $DUSKY_GIT_DIR ]] || die "Dusky repo not found at $DUSKY_GIT_DIR"
 [[ -t 0 && -t 1 ]] || die "run sysup from an interactive terminal"
@@ -103,6 +106,7 @@ mkdir -p "$STATE" "$CONF_DIR"
 rm -f "$STATE/phaseA.status" "$STATE/root-actions.sh"
 : > "$STATE/last-run.md"
 
+root_client=''; root_log=''   # set when SYSUP_AGENT_ROOT=1 starts the root helper
 if command -v paru >/dev/null; then pkg=paru; elif command -v yay >/dev/null; then pkg=yay; else pkg=pacman; fi
 
 # --- repository facts (computed here, handed to the agent) --------------------
@@ -128,6 +132,8 @@ fi
 if [[ $ahead =~ ^[0-9]+$ && $ahead -gt 0 ]]; then repo_mode=fork; else repo_mode=plain; fi
 
 facts() {
+    local root_fact="disabled: no root; propose root fixes in root-actions.sh"
+    [[ -n $root_client ]] && root_fact="ENABLED: run root commands as \`$root_client <cmd> [args…]\` (every command is logged to $root_log)"
     cat <<EOF
 ## This run (facts computed by sysup)
 - mode: $mode        agent: $SYSUP_AGENT        phase: $1
@@ -135,6 +141,7 @@ facts() {
 - upstream ref: \`$upstream_ref\` ($UPSTREAM_URL $UPSTREAM_BRANCH)
 - local HEAD vs upstream: ahead $ahead, behind $behind  →  repo mode: **$repo_mode**
 - push merged result to: ${push_remote:-"(nothing — pushing disabled or origin is upstream)"}
+- agent root: $root_fact
 - package helper: $pkg        held packages: ${SYSUP_HOLD_PACKAGES:-none}
 - state dir: \`$STATE\`        config dir: \`$CONF_DIR\`
 - held updater tasks file: \`$HELD\`        user decisions: \`$DECISIONS\`
@@ -157,6 +164,12 @@ run_agent() {   # $1 = phase label, $2 = task text
             # (git fetch/push). --oss in SYSUP_AGENT_ARGS uses a local model.
             codex exec -s workspace-write -c sandbox_workspace_write.network_access=true \
                 --skip-git-repo-check -C "$HOME" "${extra[@]}" - < "$prompt" ;;
+        opencode)
+            # run: non-interactive; auto-approves actions not explicitly denied.
+            ( cd "$HOME" && opencode run "${extra[@]}" "$(cat "$prompt")" ) ;;
+        agy)
+            # Antigravity CLI headless mode (-p). Needs a prior interactive login.
+            ( cd "$HOME" && agy -p "$(cat "$prompt")" "${extra[@]}" ) ;;
         custom)
             ( cd "$HOME" && SYSUP_PROMPT_FILE="$prompt" bash -c "$SYSUP_AGENT_CMD" < "$prompt" ) ;;
     esac
@@ -213,6 +226,20 @@ if [[ $mode == run ]]; then
     ( while kill -0 "$$" 2>/dev/null; do sudo -n -v 2>/dev/null || exit; sleep 45; done ) &
     keepalive=$!
     trap 'kill "$keepalive" 2>/dev/null || :' EXIT
+    if [[ $SYSUP_AGENT_ROOT == 1 && $SYSUP_AGENT != none ]]; then
+        # Opt-in: a root helper the agent can call for this run only (it can't
+        # use this terminal's sudo timestamp). Requests go through a private
+        # 700 directory; every command is logged; it stops when sysup exits.
+        broker_dir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/sysup-root.XXXXXX")
+        chmod 700 "$broker_dir" && mkfifo -m 600 "$broker_dir/requests"
+        sudo -n "$SELF_DIR/root-broker.sh" serve "$broker_dir" &
+        broker=$!
+        root_client="$broker_dir/sysup-root"; root_log="$broker_dir/root.log"
+        printf '#!/usr/bin/env bash\nexec %q run %q "$@"\n' "$SELF_DIR/root-broker.sh" "$broker_dir" > "$root_client"
+        chmod 700 "$root_client"
+        trap 'echo quit > "$broker_dir/requests" 2>/dev/null; sleep 0.2; sudo -n kill "$broker" 2>/dev/null; kill "$keepalive" 2>/dev/null; cp -f "$root_log" "$STATE/root.log" 2>/dev/null; rm -rf -- "$broker_dir"; :' EXIT
+        note "agent root: enabled for this run (log: $STATE/root.log)"
+    fi
 fi
 
 # ---------------------------------------------------------------- Phase A

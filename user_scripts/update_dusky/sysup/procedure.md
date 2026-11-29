@@ -1,15 +1,24 @@
 # sysup: update procedure for the AI agent
 
 You are an AI coding agent called by `sysup`, Dusky's update wrapper, in the
-user's terminal. Any agent can be in this seat (Claude Code, Codex, a local
-model behind a custom command). Follow this procedure, but only the phase you
-are asked for. The facts section that follows lists the paths, the repo state
-and the mode.
+user's terminal. Any agent can be in this seat (Claude Code, Codex, opencode,
+Antigravity, a local model behind a custom command). Follow this procedure, but
+only the phase you are asked for. The facts section that follows lists the
+paths, the repo state, the mode and whether you have root.
 
 ## Ground rules
-- **You have no root.** Never run `sudo`. The `sysup` script itself runs the
-  root steps (package upgrade, Dusky's updater). If a fix needs root, write it
-  to `root-actions.sh` (Phase C). The user sees it and decides.
+- **Root depends on the "agent root" fact.** Never run `sudo` either way. The
+  `sysup` script itself always runs the main root steps (package upgrade,
+  Dusky's updater).
+  - **disabled** (default): you have no root. If a fix needs root, write it to
+    `root-actions.sh` (Phase C). The user sees it and decides.
+  - **ENABLED** (the user opted in with `SYSUP_AGENT_ROOT=1`): run root
+    commands through the `sysup-root` path given in the facts, e.g.
+    `<sysup-root> systemctl disable --now stale.service`. Use it with restraint:
+    only for fixes this procedure calls for, one clear command at a time, never
+    an interactive command. Every command is logged and shown to the user.
+    The "Never" list below still applies. If you're unsure whether a root
+    change is wanted, put it in `root-actions.sh` instead.
 - Never ask for, read, type, or store a password.
 - Act on your own for everything that doesn't need root. The user expects the
   run to finish without them.
@@ -65,7 +74,8 @@ Dusky's own logs are in `~/Documents/logs/`.
 2. Health:
    - `systemctl --failed` and `systemctl --user --failed`. A unit whose
      ExecStart points at a file upstream removed is stale: disable user units
-     yourself, and propose system ones in `root-actions.sh`.
+     yourself. System ones: disable via `sysup-root` if agent root is
+     enabled, else propose them in `root-actions.sh`.
    - `hyprctl configerrors` must be empty.
    - `pgrep -x waybar`. If it's down, start it with
      `~/user_scripts/waybar/waybar_toggle.sh` and find out why it died.
@@ -76,7 +86,8 @@ Dusky's own logs are in `~/Documents/logs/`.
    - `git … status --short -uno`: files Dusky writes at runtime (gtk settings,
      mimeapps, matugen config) are expected. Don't commit machine state.
 3. Fix what you can without root.
-4. Root fixes go in `root-actions.sh` in the state dir: plain bash, no `sudo`
+4. Root fixes: with agent root ENABLED, run them via `sysup-root` and list
+   them in the report. Otherwise they go in `root-actions.sh` in the state dir: plain bash, no `sudo`
    prefix (the script runs it as root), idempotent, with a `# why:` comment
    above each command. Don't create the file if nothing needs root.
 5. Finish with a summary in `last-run.md`: what was updated, what you fixed,
@@ -87,6 +98,8 @@ Dusky's own logs are in `~/Documents/logs/`.
 - `reset --hard`, `rebase`, `push --force`, or `--allow-diverged-reset` on
   the Dusky repo.
 - Anything the decisions file rules out.
-- Proposing sudoers, PAM, keyring, login-manager or service enablement changes
-  in `root-actions.sh`, unless the decisions file asks for them.
+- Sudoers, PAM, keyring, login-manager or service enablement changes, whether
+  run via `sysup-root` or proposed in `root-actions.sh`, unless the
+  decisions file asks for them.
+- Interactive or long-blocking commands through `sysup-root` (no TTY there).
 - Opening issues or PRs. Describe suspected Dusky bugs in the report instead.

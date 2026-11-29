@@ -9,7 +9,7 @@ plus a plain merge and a health check.
 ```bash
 sysup              # full run
 sysup --dry        # survey only, changes nothing, no sudo
-sysup --agent codex  # pick an agent for this run (claude | codex | custom | none)
+sysup --agent codex  # pick an agent for this run (claude | codex | opencode | agy | custom | none)
 ```
 
 ## How it works
@@ -22,9 +22,12 @@ sysup --agent codex  # pick an agent for this run (claude | codex | custom | non
 | D | sysup | show the proposed root fixes, run them only if you answer `y` |
 
 - **One password.** You type it once. Sudo stays per-terminal (Arch's
-  default), and only `sysup` itself, running in your terminal, uses it.
-  **Agents never get root.** `paru --sudoloop` keeps long AUR builds from
-  re-prompting.
+  default), and `sysup` itself runs the root steps in your terminal.
+  `paru --sudoloop` keeps long AUR builds from re-prompting.
+- **Agent root is opt-in.** By default the agent has no root and only
+  *proposes* root fixes, which you confirm with `y`. Set `SYSUP_AGENT_ROOT=1`
+  to let it run root commands itself during the run, through a logged helper
+  (`sysup-root`, see below).
 - **Your Dusky customisations are kept.** If your local `main` has commits
   that upstream doesn't, sysup merges upstream into it (never reset or
   rebase) and runs Dusky's updater with `--skip-sync`, because the updater's
@@ -38,19 +41,17 @@ lines; the file is parsed, never executed. See `sysup.conf.example`.
 
 | `SYSUP_AGENT` | Uses | Notes |
 | --- | --- | --- |
-| `auto` (default) | the first of `claude`, `codex` found on `PATH`, else `none` | |
+| `auto` (default) | the first of `claude`, `codex`, `opencode`, `agy` found on `PATH`, else `none` | |
 | `claude` | Claude Code: `claude -p --permission-mode auto` | Runs from sysup's state dir with `--add-dir ~` |
 | `codex` | Codex CLI: `codex exec -s workspace-write` (network on) | For a **local model** use `SYSUP_AGENT_ARGS="--oss -m <model>"` (Ollama) |
+| `opencode` | opencode: `opencode run` | Auto-approves actions not explicitly denied; pick a model with `SYSUP_AGENT_ARGS="-m provider/model"` |
+| `agy` | Antigravity CLI: `agy -p` (headless) | Sign in once interactively first |
 | `custom` | any command in `SYSUP_AGENT_CMD` | Gets the full prompt on **stdin**, and its path in `$SYSUP_PROMPT_FILE` |
 | `none` | no AI | Plain merge (aborts on conflict and skips the Dusky updater), then a built-in health check |
 
-Custom examples. Check each tool's own flags, since they change:
+Custom example. Check the tool's own flags, since they change:
 
 ```ini
-# opencode
-SYSUP_AGENT=custom
-SYSUP_AGENT_CMD=opencode run "$(cat "$SYSUP_PROMPT_FILE")"
-
 # aider with a local Ollama model
 SYSUP_AGENT=custom
 SYSUP_AGENT_CMD=aider --yes-always --model ollama_chat/qwen2.5-coder --message-file "$SYSUP_PROMPT_FILE"
@@ -60,11 +61,32 @@ The agent gets `procedure.md` (its playbook), a facts section (paths, repo
 mode, ahead/behind counts) and the phase task. It must be able to run shell
 commands to be useful.
 
+## Letting the agent use root (`SYSUP_AGENT_ROOT=1`)
+
+Agents run without a terminal, so they can't use the sudo unlock in your
+terminal, and sysup doesn't change your sudo configuration. Instead, with
+`SYSUP_AGENT_ROOT=1`, sysup starts a small **root helper**
+(`root-broker.sh`) right after your password prompt:
+
+- The agent runs `<sysup-root> <command> [args…]`. The path is in the prompt.
+  Requests go through a private `0700` directory in `$XDG_RUNTIME_DIR`. The
+  helper runs each command as root and returns its output and exit code.
+- Every command is logged, then copied to `~/.local/state/dusky/sysup/root.log`
+  at the end of the run.
+- The helper only lives for the run, and stops when sysup exits.
+- **Trade-off:** while it runs, any program running as your user could use it
+  too. That's the same exposure as a shared, session-wide sudo timestamp.
+  Leave it at `0` if you'd rather approve root fixes yourself.
+
+The playbook still limits the agent with root: no sudoers, PAM, keyring,
+login-manager or service-enablement changes unless your `decisions.md` asks
+for them, and nothing interactive.
+
 ## Your standing choices
 
 All of these live in `~/.config/dusky/settings/sysup/`:
 
-- `sysup.conf`: agent, `SYSUP_PUSH=1` to push the merged result to your fork
+- `sysup.conf`: agent, `SYSUP_AGENT_ROOT` (see above), `SYSUP_PUSH=1` to push the merged result to your fork
   (`origin`, only when it isn't upstream itself), and `SYSUP_HOLD_PACKAGES`,
   a space-separated list of packages to skip during `-Syu`.
 - `held-tasks`: Dusky updater task scripts to leave out of the run, one per
@@ -77,4 +99,5 @@ All of these live in `~/.config/dusky/settings/sysup/`:
 
 Everything goes to `~/.local/state/dusky/sysup/`: `last-run.md` (report),
 `packages.log`, `dusky-update.log`, `prompt.md` (exactly what the agent was
-told), and `root-actions.sh` (proposed root fixes, if any).
+told), `root-actions.sh` (proposed root fixes, if any) and `root.log` (root
+commands the agent ran, when agent root is enabled).
