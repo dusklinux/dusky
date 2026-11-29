@@ -760,7 +760,8 @@ check_hw_prereqs() {
 find_standard_python() {
     local series found=""
     for series in 3.15 3.14; do
-        if found=$(UV_PYTHON_DOWNLOADS=never uv python find --managed-python "$series" 2>/dev/null) && \
+        if found=$(cd / && env -u VIRTUAL_ENV UV_PYTHON_DOWNLOADS=never uv python find --no-project --managed-python "$series" 2>/dev/null) && \
+           [[ "$found" != "$DUSKY_HOME/.venv/"* ]] && \
            "$found" -c 'import sys; assert sys.version_info >= (3, 14) and sys._is_gil_enabled()' >/dev/null 2>&1; then
             printf '%s\n' "$found"
             return 0
@@ -768,8 +769,9 @@ find_standard_python() {
     done
     if ! (( OFFLINE )); then
         info "installing uv-managed standard-GIL CPython 3.15" >&2
-        if uv python install 3.15 >&2 && \
-           found=$(UV_PYTHON_DOWNLOADS=never uv python find --managed-python 3.15 2>/dev/null) && \
+        if (cd / && env -u VIRTUAL_ENV uv python install 3.15) >&2 && \
+           found=$(cd / && env -u VIRTUAL_ENV UV_PYTHON_DOWNLOADS=never uv python find --no-project --managed-python 3.15 2>/dev/null) && \
+           [[ "$found" != "$DUSKY_HOME/.venv/"* ]] && \
            "$found" -c 'import sys; assert sys.version_info >= (3, 14) and sys._is_gil_enabled()' >/dev/null 2>&1; then
             printf '%s\n' "$found"
             return 0
@@ -795,16 +797,34 @@ cuda_ld_library_path() {
 
 # --- optional NVIDIA CUDA ptts-pyo3 wheel build -------------------------------
 configure_cuda_toolchain() {
+    local user_nvcc_ccbin="${NVCC_CCBIN:-}"
+    local user_cudahostcxx="${CUDAHOSTCXX:-}"
+    local defined_append_path=0
     if [[ -r /etc/profile.d/cuda.sh ]]; then
+        if ! declare -F append_path >/dev/null 2>&1; then
+            append_path() {
+                case ":$PATH:" in
+                    *:"$1":*) ;;
+                    *) PATH="${PATH:+$PATH:}$1" ;;
+                esac
+            }
+            defined_append_path=1
+        fi
         set +u
         # shellcheck disable=SC1091
         source /etc/profile.d/cuda.sh
         set -u
+        if (( defined_append_path )); then
+            unset -f append_path
+        fi
     fi
+    [[ -n "$user_nvcc_ccbin" ]] && export NVCC_CCBIN="$user_nvcc_ccbin"
+    [[ -n "$user_cudahostcxx" ]] && export CUDAHOSTCXX="$user_cudahostcxx"
+
     export CUDA_PATH="${CUDA_PATH:-/opt/cuda}"
     export CUDA_ROOT="${CUDA_ROOT:-$CUDA_PATH}"
     export CUDA_TOOLKIT_ROOT_DIR="${CUDA_TOOLKIT_ROOT_DIR:-$CUDA_PATH}"
-    if [[ -d "$CUDA_PATH/bin" ]]; then
+    if [[ -d "$CUDA_PATH/bin" && ":$PATH:" != *":$CUDA_PATH/bin:"* ]]; then
         export PATH="$CUDA_PATH/bin:$PATH"
     fi
     have nvcc || die "nvcc not found in PATH or $CUDA_PATH/bin"
@@ -816,17 +836,29 @@ configure_cuda_toolchain() {
     printf '__global__ void k() {}\nint main() { return 0; }\n' > "$smoke_cu"
 
     local -a ccbin_candidates=()
-    [[ -n "${NVCC_CCBIN:-}" ]] && ccbin_candidates+=("$NVCC_CCBIN")
-    ccbin_candidates+=("")
     local cand
-    for cand in /usr/bin/g++-15 /usr/bin/g++-14 /usr/bin/g++-13; do
-        [[ -x "$cand" ]] && ccbin_candidates+=("$cand")
+    add_ccbin_candidate() {
+        local c="$1" e
+        if [[ -n "$c" && ! -x "$c" ]]; then
+            return 0
+        fi
+        for e in "${ccbin_candidates[@]}"; do
+            [[ "$e" == "$c" ]] && return 0
+        done
+        ccbin_candidates+=("$c")
+    }
+    [[ -n "${CUDAHOSTCXX:-}" ]] && add_ccbin_candidate "$CUDAHOSTCXX"
+    [[ -n "${NVCC_CCBIN:-}" ]] && add_ccbin_candidate "$NVCC_CCBIN"
+    add_ccbin_candidate ""
+    for cand in /usr/bin/g++-16 /usr/bin/g++-15 /usr/bin/g++-14 /usr/bin/g++-13; do
+        add_ccbin_candidate "$cand"
     done
+    unset -f add_ccbin_candidate
 
     local working_ccbin="__none__"
     for cand in "${ccbin_candidates[@]}"; do
         if [[ -z "$cand" ]]; then
-            if nvcc -c "$smoke_cu" -o "$smoke_out" >/dev/null 2>&1; then
+            if env -u NVCC_CCBIN -u CUDAHOSTCXX nvcc -c "$smoke_cu" -o "$smoke_out" >/dev/null 2>&1; then
                 working_ccbin=""
                 break
             fi
@@ -837,36 +869,85 @@ configure_cuda_toolchain() {
             fi
         fi
     done
-    rm -rf "$smoke_dir"
 
     if [[ "$working_ccbin" == "__none__" ]]; then
+        rm -rf -- "$smoke_dir"
         die "nvcc failed host-compiler smoke test (Arch GCC may be newer than nvcc supports; install a compatible gcc14/gcc13 package or use --hw cpu)"
     fi
     if [[ -n "$working_ccbin" ]]; then
         export NVCC_CCBIN="$working_ccbin"
         export CUDAHOSTCXX="$working_ccbin"
+        if ! nvcc -c "$smoke_cu" -o "$smoke_out" >/dev/null 2>&1; then
+            if [[ " ${NVCC_PREPEND_FLAGS:-} " != *" -ccbin"* ]]; then
+                export NVCC_PREPEND_FLAGS="${NVCC_PREPEND_FLAGS:+$NVCC_PREPEND_FLAGS }-ccbin=$working_ccbin"
+            fi
+        fi
         info "nvcc host compiler verified: $working_ccbin"
     else
+        unset NVCC_CCBIN CUDAHOSTCXX
         info "nvcc default host compiler verified"
     fi
+    rm -rf -- "$smoke_dir"
 
-    local raw_cap cap_num supported_caps max_cap chosen_cap
-    raw_cap="${NVIDIA_COMPUTE_CAP:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]')}"
-    cap_num="${raw_cap/./}"
-    supported_caps=$(nvcc --list-gpu-code 2>/dev/null | sed -n 's/^sm_\([0-9][0-9]*\)$/\1/p' | sort -n | uniq || true)
-    if [[ -n "$supported_caps" ]]; then
-        if grep -qx "$cap_num" <<< "$supported_caps"; then
-            chosen_cap="$cap_num"
-        else
-            max_cap=$(tail -n 1 <<< "$supported_caps")
-            warn "nvcc does not list sm_$cap_num; clamping CUDA_COMPUTE_CAP to sm_$max_cap"
-            chosen_cap="$max_cap"
-        fi
+    if [[ -n "${CUDARC_CUDA_VERSION:-}" ]]; then
+        export CUDARC_CUDA_VERSION
+        info "using user CUDARC_CUDA_VERSION=$CUDARC_CUDA_VERSION"
     else
-        chosen_cap="$cap_num"
+        local nvcc_ver cuda_maj="" cuda_min=""
+        nvcc_ver=$(nvcc --version 2>/dev/null || true)
+        if [[ "$nvcc_ver" =~ release[[:space:]]+([0-9]+)\.([0-9]+) ]]; then
+            cuda_maj="${BASH_REMATCH[1]}"
+            cuda_min="${BASH_REMATCH[2]}"
+            if (( 10#$cuda_maj > 13 || (10#$cuda_maj == 13 && 10#$cuda_min > 3) )); then
+                export CUDARC_CUDA_VERSION="13030"
+                warn "CUDA toolkit ${cuda_maj}.${cuda_min} exceeds cudarc 0.19 max (13.3); clamping CUDARC_CUDA_VERSION=13030"
+                local cudart_found="" dir
+                for dir in "$CUDA_PATH/lib64" "$CUDA_PATH/targets/x86_64-linux/lib" /opt/cuda/lib64 /opt/cuda/targets/x86_64-linux/lib; do
+                    if [[ -e "$dir/libcudart.so.13" ]]; then
+                        cudart_found="$dir/libcudart.so.13"
+                        break
+                    fi
+                done
+                if [[ -n "$cudart_found" ]]; then
+                    info "verified CUDA 13 runtime library: $cudart_found"
+                else
+                    warn "libcudart.so.13 not found under $CUDA_PATH (CUDA ${cuda_maj}.${cuda_min} may be ABI-incompatible with CUDARC_CUDA_VERSION=13030)"
+                fi
+            else
+                info "CUDA toolkit version: ${cuda_maj}.${cuda_min}"
+            fi
+        fi
     fi
-    export CUDA_COMPUTE_CAP="$chosen_cap"
-    info "CUDA_COMPUTE_CAP=$CUDA_COMPUTE_CAP"
+
+    if [[ -n "${CUDA_COMPUTE_CAP:-}" ]]; then
+        export CUDA_COMPUTE_CAP="${CUDA_COMPUTE_CAP/./}"
+        info "using user CUDA_COMPUTE_CAP=$CUDA_COMPUTE_CAP"
+    else
+        local raw_cap cap_num supported_caps chosen_cap="" max_cap="" cap
+        raw_cap="${NVIDIA_COMPUTE_CAP:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d '[:space:]' || true)}"
+        cap_num="${raw_cap/./}"
+        [[ "$cap_num" =~ ^[0-9]+$ ]] || die "could not determine numeric NVIDIA compute capability (got: '${raw_cap:-empty}')"
+        supported_caps=$(nvcc --list-gpu-code 2>/dev/null | sed -n 's/^sm_\([0-9][0-9]*\)$/\1/p' | sort -n | uniq || true)
+        if [[ -n "$supported_caps" ]]; then
+            while IFS= read -r cap; do
+                [[ -n "$cap" ]] || continue
+                max_cap="$cap"
+                if (( cap <= cap_num )); then
+                    chosen_cap="$cap"
+                fi
+            done <<< "$supported_caps"
+            if [[ -z "$chosen_cap" ]]; then
+                chosen_cap="$max_cap"
+            fi
+            if [[ "$chosen_cap" != "$cap_num" ]]; then
+                warn "nvcc does not list sm_$cap_num; clamping CUDA_COMPUTE_CAP to sm_$chosen_cap"
+            fi
+        else
+            chosen_cap="$cap_num"
+        fi
+        export CUDA_COMPUTE_CAP="$chosen_cap"
+        info "CUDA_COMPUTE_CAP=$CUDA_COMPUTE_CAP"
+    fi
 }
 
 build_cuda_wheel() {
@@ -893,26 +974,33 @@ build_cuda_wheel() {
     fi
 
     configure_cuda_toolchain
-    local build_dir
+    local build_dir built_wheel=""
     build_dir=$(mktemp -d "${TMPDIR:-/tmp}/dusky_phonon_build.XXXXXX")
     (
         trap 'rm -rf -- "$build_dir"' EXIT
+        mkdir -p "$build_dir/out"
         info "cloning xn-ptts ($PTTS_BUILD_TAG) for CUDA wheel build"
         git clone --depth 1 --branch "$PTTS_BUILD_TAG" "$XN_PTTS_REPO" "$build_dir/xn-ptts"
 
         info "building ptts-pyo3 CUDA wheel via uvx maturin (this may take a few minutes)"
-        rm -f "$WHEELS_DIR"/ptts-*.whl
+        cd "$build_dir"
+        LD_LIBRARY_PATH="$(cuda_ld_library_path)" \
         PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 \
         PYO3_PYTHON="$VENV_PY" \
-        uvx --from maturin maturin build --release \
+        env -u VIRTUAL_ENV uvx --from maturin maturin build --release \
             --manifest-path "$build_dir/xn-ptts/ptts-pyo3/Cargo.toml" \
             --features cuda \
             --interpreter "$VENV_PY" \
-            --out "$WHEELS_DIR"
+            --out "$build_dir/out"
+
+        built_wheel=$(find "$build_dir/out" -maxdepth 1 -type f -name 'ptts-*.whl' | sort -V | tail -n 1 || true)
+        [[ -n "$built_wheel" ]] || die "maturin build completed but no ptts-*.whl was produced"
+        rm -f "$WHEELS_DIR"/ptts-*.whl
+        mv -f -- "$built_wheel" "$WHEELS_DIR/"
     )
 
     ACTIVE_PTTS_WHEEL=$(find "$WHEELS_DIR" -maxdepth 1 -type f -name 'ptts-*.whl' | sort -V | tail -n 1 || true)
-    [[ -n "$ACTIVE_PTTS_WHEEL" ]] || die "maturin build completed but no ptts-*.whl was produced in $WHEELS_DIR"
+    [[ -n "$ACTIVE_PTTS_WHEEL" ]] || die "maturin build completed but no ptts-*.whl was found in $WHEELS_DIR"
     REBUILT_PTTS_WHEEL=1
     ok "built CUDA wheel: $(basename -- "$ACTIVE_PTTS_WHEEL")"
 }
