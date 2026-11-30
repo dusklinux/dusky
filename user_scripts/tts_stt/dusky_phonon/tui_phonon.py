@@ -337,7 +337,7 @@ SCHEMA = {
             type_="bool",
             default=True,
             group="Audio Archiving",
-            extended_help="**Coalesced WAV Archiver**\n\nSaves completed utterances as mono 24 kHz WAV files under `~/.cache/dusky_phonon/audio` using 64 KiB off-loop writes.",
+            extended_help="**Coalesced WAV Archiver**\n\nSaves completed utterances as mono 24 kHz WAV files under `/mnt/zram1/dusky_phonon` (falling back to `~/.cache/dusky_phonon/audio` if ZRAM1 is unavailable) using 64 KiB off-loop writes.",
         ),
         ConfigItem(
             label="Archive Bit Depth",

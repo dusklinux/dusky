@@ -108,7 +108,7 @@ write_stall_timeout_s = 0.0   # abort if mpv stops consuming audio for this long
 
 [archive]
 enabled = true
-dir = ""                   # "" = ~/.cache/dusky_phonon/audio
+dir = ""                   # "" = /mnt/zram1/dusky_phonon (fallback: ~/.cache/dusky_phonon/audio)
 max_files = 32
 bit_depth = 16             # 16 | 24 (sets worker -> daemon -> mpv & WAV PCM bit depth)
 

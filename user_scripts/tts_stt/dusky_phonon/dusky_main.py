@@ -362,7 +362,7 @@ write_stall_timeout_s = 0.0   # abort if mpv stops consuming audio for this long
 
 [archive]
 enabled = true
-dir = ""                   # "" = ~/.cache/dusky_phonon/audio
+dir = ""                   # "" = /mnt/zram1/dusky_phonon (fallback: ~/.cache/dusky_phonon/audio)
 max_files = 32
 bit_depth = 16             # 16 | 24 (sets worker -> daemon -> mpv & WAV PCM bit depth)
 
@@ -517,6 +517,14 @@ class Paths:
     cache_dir: Path
 
 
+def default_archive_dir(cache: Path) -> Path:
+    """Prefer /mnt/zram1/dusky_phonon when mounted and writable, else ~/.cache/dusky_phonon/audio."""
+    zram_root = Path("/mnt/zram1")
+    if zram_root.is_dir() and os.access(zram_root, os.W_OK | os.X_OK):
+        return zram_root / APP_NAME
+    return cache / "audio"
+
+
 def _expand_path(value: str) -> Path:
     return Path(os.path.expandvars(value)).expanduser()
 
@@ -533,7 +541,7 @@ def resolve_paths(cfg: Config, config_file: Path, socket_override: str | None = 
     sock = _expand_path(socket_override) if socket_override else (
         _expand_path(cfg.daemon.socket_path) if cfg.daemon.socket_path else default_socket_path()
     )
-    archive_dir = _expand_path(cfg.archive.dir) if cfg.archive.dir else cache / "audio"
+    archive_dir = _expand_path(cfg.archive.dir) if cfg.archive.dir else default_archive_dir(cache)
     return Paths(
         config_file=config_file,
         socket=sock,
