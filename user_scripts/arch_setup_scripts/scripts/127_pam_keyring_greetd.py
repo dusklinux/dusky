@@ -222,6 +222,17 @@ def managed_tty_override(path: Path) -> bool:
     )
 
 
+def other_display_manager(path: Path) -> str | None:
+    """Name of the enabled display manager when it is not greetd, else None."""
+    if not path.is_symlink():
+        return None
+    name = Path(os.readlink(path)).name
+    # A dangling alias means that display manager was uninstalled; nothing to keep.
+    if name == "greetd.service" or not path.exists():
+        return None
+    return name
+
+
 def systemd_active() -> bool:
     try:
         if Path("/proc/1/comm").read_text(encoding="utf-8").strip() != "systemd":
@@ -374,6 +385,13 @@ def configure(args: argparse.Namespace) -> None:
 
 def deploy(args: argparse.Namespace, user: pwd.struct_passwd | None) -> None:
     mode = resolve_mode(args.mode)
+    if not args.login_only and not args.force_greetd:
+        other = other_display_manager(DISPLAY_MANAGER)
+        if other:
+            # Keep a display manager the user chose (e.g. 465_sddm_setup.sh); updates rerun this script.
+            print(f"Display manager is {other}; keeping it and configuring login PAM and keyring only. "
+                  "Pass --force-greetd to switch to greetd.")
+            args.login_only = True
     passwordless = mode == "luks"
     if passwordless and user is None:
         user = target_user(args.user)
@@ -507,6 +525,9 @@ def main() -> int:
                              "a passwordless keyring; unencrypted: password login; "
                              "autologin: skip login without changing keyring policy")
     parser.add_argument("--login-only", action="store_true", help="Configure console login PAM and keyring policy")
+    parser.add_argument("--force-greetd", action="store_true",
+                        help="Replace another enabled display manager with greetd "
+                             "(by default it is kept and only login PAM/keyring are configured)")
     parser.add_argument("--user", help="Desktop user (defaults to invoking user or sole regular user)")
     parser.add_argument("--config-home", help="Absolute target user's XDG configuration directory")
     parser.add_argument("--data-home", help="Absolute target user's XDG data directory")
