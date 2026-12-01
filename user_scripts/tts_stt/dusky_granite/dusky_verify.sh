@@ -53,7 +53,7 @@ assert h.hexdigest() == sys.argv[2], h.hexdigest()
 import json, subprocess, sys
 out = subprocess.check_output([sys.argv[1], "--config", sys.argv[2], "--backend", "cpu", "--self-test"], text=True)
 rep = json.loads(out.strip().splitlines()[-1])
-assert rep.get("ok") is True and rep.get("backend") == "cpu", rep
+assert rep.get("ok") is True and str(rep.get("backend", "")).casefold().startswith("cpu"), rep
 ' "$WORKER" "$CONFIG"
 
     if "$PY" -c '
@@ -70,7 +70,7 @@ sys.exit(0 if want else 1)
 import json, subprocess, sys
 out = subprocess.check_output([sys.argv[1], "--config", sys.argv[2], "--backend", "gpu", "--self-test"], text=True)
 rep = json.loads(out.strip().splitlines()[-1])
-assert rep.get("ok") is True and rep.get("backend") == "vulkan", rep
+assert rep.get("ok") is True and str(rep.get("backend", "")).casefold().startswith("vulkan"), rep
 ' "$WORKER" "$CONFIG"
     fi
 
@@ -82,7 +82,7 @@ assert rep.get("ok") is True and rep.get("backend") == "vulkan", rep
 }
 
 live_checks() {
-    local response job result state_dir idle_timeout status_json worker_pid
+    local response job result state_dir idle_timeout status_json daemon_pid worker_pid
     if ! response=$("$TRIGGER" --start --json); then
         FAILED=$((FAILED + 1))
         printf '✗ Capture start failed\n'
@@ -119,6 +119,7 @@ live_checks() {
 
     if [[ $idle_timeout -gt 0 ]]; then
         status_json=$("$TRIGGER" --status --json)
+        daemon_pid=$("$PY" -c 'import json, sys; s = json.load(sys.stdin); print(s.get("pid") or "")' <<< "$status_json")
         worker_pid=$("$PY" -c 'import json, sys; s = json.load(sys.stdin); print(s.get("worker_pid") or "")' <<< "$status_json")
         check 'Warm worker retained during grace period' \
             "$PY" -c '
@@ -131,18 +132,19 @@ assert s["state"] == "idle" and s.get("worker_pid") and s.get("grace_remaining_s
             "$PY" -c '
 import json, subprocess, sys, time
 from pathlib import Path
-trigger, pid_str = sys.argv[1], sys.argv[2]
+trigger, daemon_str, worker_str = sys.argv[1], sys.argv[2], sys.argv[3]
 out = subprocess.check_output([trigger, "--unload", "--json"], text=True)
 assert json.loads(out).get("ok") is True, out
 deadline = time.monotonic() + 10.0
 while time.monotonic() < deadline:
     st = json.loads(subprocess.check_output([trigger, "--status", "--json"], text=True))
-    worker_gone = not pid_str or not Path(f"/proc/{pid_str}").exists()
-    if st.get("running") is False and worker_gone:
+    daemon_gone = not daemon_str or not Path(f"/proc/{daemon_str}").exists()
+    worker_gone = not worker_str or not Path(f"/proc/{worker_str}").exists()
+    if st.get("running") is False and daemon_gone and worker_gone:
         sys.exit(0)
     time.sleep(0.1)
 raise AssertionError("Worker or daemon remained alive after --unload")
-' "$TRIGGER" "$worker_pid"
+' "$TRIGGER" "$daemon_pid" "$worker_pid"
     fi
 }
 

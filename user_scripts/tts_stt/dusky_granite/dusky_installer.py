@@ -77,6 +77,7 @@ BASE_PACKAGES = (
     "cmake",
     "ninja",
     "vulkan-headers",
+    "spirv-headers",
     "shaderc",
     "vulkan-icd-loader",
     "curl",
@@ -436,12 +437,28 @@ def copy_shared_libs(src_lib_dir: Path, dst_lib_dir: Path) -> None:
             shutil.copy2(item, target)
 
 
+def _clear_stale_cmake_build(build_dir: Path, expected_source: Path) -> None:
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return
+    expected = str(expected_source.resolve())
+    for line in cache.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("CMAKE_HOME_DIRECTORY:INTERNAL="):
+            if line.split("=", 1)[1].strip() != expected:
+                shutil.rmtree(build_dir)
+            return
+
+
 def build_native_worker(stage: Path, transcribe_src: Path) -> None:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     build_dir = CACHE_DIR / f"transcribe_build_{TRANSCRIBE_VERSION}"
     prefix_dir = CACHE_DIR / f"transcribe_prefix_{TRANSCRIBE_VERSION}"
     worker_build = CACHE_DIR / "worker_build"
     jobs = str(max(1, os.process_cpu_count() or 1))
+
+    _clear_stale_cmake_build(build_dir, transcribe_src)
+    if worker_build.exists():
+        shutil.rmtree(worker_build)
 
     log_step(f"Building transcribe.cpp v{TRANSCRIBE_VERSION} (Vulkan + dynamic CPU variants)")
     run(
@@ -519,9 +536,10 @@ def verify_worker(stage: Path, config_path: Path, backend: str) -> JsonObject:
         raise InstallError("Worker returned no valid self-test report") from exc
     if not isinstance(report, dict) or report.get("ok") is not True:
         raise InstallError(f"Worker self-test failed ({backend}): {report}")
-    if backend == "gpu" and report.get("backend") != "vulkan":
+    reported_backend = str(report.get("backend", "")).casefold()
+    if backend == "gpu" and not reported_backend.startswith("vulkan"):
         raise InstallError(f"GPU self-test did not bind Vulkan: {report}")
-    if backend == "cpu" and report.get("backend") != "cpu":
+    if backend == "cpu" and not reported_backend.startswith("cpu"):
         raise InstallError(f"CPU self-test did not bind CPU: {report}")
     return report
 

@@ -265,7 +265,15 @@ class WorkerManager:
                 if gen == self._gen:
                     self.ready = ok
                     if ok:
-                        self.actual_backend = str(resp.get("backend", "vulkan" if backend == "gpu" else "cpu"))
+                        raw_backend = str(
+                            resp.get("backend", "vulkan" if backend == "gpu" else "cpu")
+                        ).casefold()
+                        if raw_backend.startswith("vulkan"):
+                            self.actual_backend = "vulkan"
+                        elif raw_backend.startswith("cpu"):
+                            self.actual_backend = "cpu"
+                        else:
+                            self.actual_backend = raw_backend
                         self.device_info = {
                             "device": resp.get("device", ""),
                             "device_type": resp.get("device_type", ""),
@@ -895,12 +903,21 @@ class DuskyDaemon:
             raise RuntimeError("XDG_RUNTIME_DIR unset")
         self.control_path = Path(rt) / "dusky_stt" / "control.sock"
         self.control_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self._instance_lock = open(self.control_path.parent / "instance.lock", "a+b")
+        lock_fd = os.open(
+            self.control_path.parent / "instance.lock",
+            os.O_RDWR | os.O_CREAT | os.O_CLOEXEC,
+            0o600,
+        )
+        self._instance_lock = os.fdopen(lock_fd, "r+b")
         try:
             fcntl.flock(self._instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             self._instance_lock.close()
             raise RuntimeError("A recording process is already running")
+        self._instance_lock.seek(0)
+        self._instance_lock.truncate(0)
+        self._instance_lock.write(f"{os.getpid()}\n".encode("ascii"))
+        self._instance_lock.flush()
         self._listener = self._bind_socket()
 
     def _bind_socket(self) -> socket.socket:
@@ -995,7 +1012,9 @@ class DuskyDaemon:
         finally:
             sel.close()
             self._listener.close()
+            self.control_path.unlink(missing_ok=True)
             with self._lock:
+                self.state = "stopping"
                 if self._session:
                     self._session.cancel_event.set()
                     self._session.stop_event.set()
@@ -1003,7 +1022,6 @@ class DuskyDaemon:
             if self._session_thread:
                 self._session_thread.join(timeout=5)
             self.worker.stop()
-            self.control_path.unlink(missing_ok=True)
             self._instance_lock.close()
         return 0
 
@@ -1211,7 +1229,14 @@ class DuskyDaemon:
                     except OSError:
                         pass
 
-            keep_warm = self.idle_timeout > 0 and self.worker.pid is not None and not self._stop.is_set()
+            cancelled = sess.stop_event.is_set() if is_file else sess.cancel_event.is_set()
+            keep_warm = (
+                error is None
+                and not cancelled
+                and self.idle_timeout > 0
+                and self.worker.pid is not None
+                and not self._stop.is_set()
+            )
             if not keep_warm:
                 try:
                     self.worker.stop()
@@ -1231,7 +1256,6 @@ class DuskyDaemon:
                         / "jobs"
                     )
                     results.mkdir(parents=True, exist_ok=True)
-                    cancelled = sess.stop_event.is_set() if is_file else sess.cancel_event.is_set()
                     atomic_write_text(
                         results / f"{sess.session_id}.json",
                         json.dumps(

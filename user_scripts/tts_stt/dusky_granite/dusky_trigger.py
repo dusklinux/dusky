@@ -80,6 +80,32 @@ def control_path() -> Path:
     return Path(rt) / "dusky_stt" / "control.sock"
 
 
+def _daemon_pid_alive(pid: int) -> bool:
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return False
+        if stat_text[rparen + 2 : rparen + 3] == "Z":
+            return False
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return b"dusky_main.py" in cmdline
+
+
+def active_daemon_pid() -> int | None:
+    try:
+        lock_path = control_path().parent / "instance.lock"
+    except RuntimeError:
+        return None
+    try:
+        pid = int(lock_path.read_text(encoding="utf-8", errors="replace").strip())
+    except (OSError, ValueError):
+        return None
+    return pid if pid > 0 and _daemon_pid_alive(pid) else None
+
+
 def runtime_available() -> bool:
     sock_path = control_path()
     if not sock_path.exists():
@@ -143,12 +169,15 @@ def ensure_running() -> None:
     raise TimeoutError(f"Recording process did not become ready; see {runtime_log()}")
 
 
-def stop_running(timeout: float = 20.0) -> None:
-    try:
-        send_command({"command": "shutdown"}, start_process=False)
-    except (FileNotFoundError, ConnectionRefusedError, OSError):
-        return
+def wait_for_exit(timeout: float = 20.0, pid: int | None = None) -> None:
     deadline = time.monotonic() + timeout
+    target_pid = pid if pid is not None else active_daemon_pid()
+    if target_pid is not None:
+        while _daemon_pid_alive(target_pid):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Recording process did not exit")
+            time.sleep(0.02)
+        return
     lock_path = control_path().parent / "instance.lock"
     if not lock_path.exists():
         return
@@ -158,9 +187,20 @@ def stop_running(timeout: float = 20.0) -> None:
                 fcntl.flock(instance_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return
             except BlockingIOError:
+                if runtime_available():
+                    return
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Recording process did not exit")
                 time.sleep(0.02)
+
+
+def stop_running(timeout: float = 20.0) -> None:
+    pid = active_daemon_pid()
+    try:
+        send_command({"command": "shutdown"}, start_process=False)
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        pass
+    wait_for_exit(timeout, pid=pid)
 
 
 def send_command(
@@ -203,27 +243,69 @@ def send_command(
     return response
 
 
+def unload_running(timeout: float) -> JsonObject:
+    """Evict any idle worker and wait cleanly for daemon exit (idempotent while stopping)."""
+    pid = active_daemon_pid()
+    wait_s = max(timeout, 20.0)
+    try:
+        resp = send_command({"command": "unload"}, timeout=timeout, start_process=False)
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        if pid is not None or active_daemon_pid() is not None:
+            wait_for_exit(wait_s, pid=pid)
+        return {"ok": True, "event": "already_unloaded", "worker_pid": None, "running": False}
+    if resp.get("ok") is True:
+        wait_for_exit(wait_s, pid=pid)
+        return resp
+    if resp.get("retry"):
+        wait_for_exit(wait_s, pid=pid)
+        return {"ok": True, "event": "already_unloaded", "worker_pid": None, "running": False}
+    return resp
+
+
 def set_backend_offline_or_live(preference: str, timeout: float) -> JsonObject:
     """Switch backend on a live idle daemon, or edit config.json directly when idle."""
+    wait_s = max(timeout, 20.0)
+    pid = active_daemon_pid()
     try:
-        return send_command(
+        resp = send_command(
             {"command": "backend", "backend": preference},
             timeout=max(timeout, 30.0),
             start_process=False,
         )
     except (FileNotFoundError, ConnectionRefusedError, OSError):
-        pass
+        resp = None
+
+    if resp is not None:
+        if resp.get("ok") is True:
+            wait_for_exit(wait_s, pid=resp.get("pid") or pid)
+            return resp
+        if not resp.get("retry"):
+            return resp
+        wait_for_exit(wait_s, pid=pid)
 
     directory = control_path().parent
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     with open(directory / "launch.lock", "a+b") as launch_lock:
         fcntl.flock(launch_lock, fcntl.LOCK_EX)
+        if not runtime_available() and active_daemon_pid() is not None:
+            wait_for_exit(wait_s)
         if runtime_available():
-            return send_command(
-                {"command": "backend", "backend": preference},
-                timeout=max(timeout, 30.0),
-                start_process=False,
-            )
+            live_pid = active_daemon_pid()
+            try:
+                live_resp = send_command(
+                    {"command": "backend", "backend": preference},
+                    timeout=max(timeout, 30.0),
+                    start_process=False,
+                )
+            except (FileNotFoundError, ConnectionRefusedError, OSError):
+                live_resp = None
+            if live_resp is not None:
+                if live_resp.get("ok") is True:
+                    wait_for_exit(wait_s, pid=live_resp.get("pid") or live_pid)
+                    return live_resp
+                if not live_resp.get("retry"):
+                    return live_resp
+                wait_for_exit(wait_s, pid=live_pid)
         cfg_path = app_config_path()
         if not cfg_path.is_file():
             raise RuntimeError(f"Config not found: {cfg_path}")
@@ -378,10 +460,12 @@ Control
             resp = send_command({"command": "status"}, timeout=args.timeout, start_process=False)
         except (OSError, RuntimeError):
             cfg = read_config()
+            tearing_down_pid = active_daemon_pid()
             resp = {
                 "ok": True,
-                "state": "idle",
-                "running": False,
+                "state": "stopping" if tearing_down_pid is not None else "idle",
+                "running": tearing_down_pid is not None,
+                "pid": tearing_down_pid,
                 "backend_preference": cfg.get("backend", "auto"),
                 "idle_timeout_seconds": cfg.get("idle_timeout_seconds", 30),
                 "grace_remaining_seconds": 0.0,
@@ -408,10 +492,7 @@ Control
         if args.wait and resp.get("ok"):
             resp = wait_for_transcript(baseline, resp.get("job"))
     elif args.unload:
-        try:
-            resp = send_command({"command": "unload"}, timeout=args.timeout, start_process=False)
-        except (FileNotFoundError, ConnectionRefusedError, OSError):
-            resp = {"ok": True, "event": "already_unloaded", "worker_pid": None, "running": False}
+        resp = unload_running(args.timeout)
     else:
         resp = send_command({"command": "toggle"}, timeout=max(args.timeout, 180.0))
 

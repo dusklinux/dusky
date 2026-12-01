@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <poll.h>
 #include <signal.h>
 #include <sstream>
@@ -307,6 +308,13 @@ std::string to_lower_ascii(std::string_view sv) {
         out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(sv[i])));
     }
     return out;
+}
+
+std::string normalize_backend_name(std::string_view raw) {
+    std::string lower = to_lower_ascii(raw);
+    if (lower.rfind("vulkan", 0) == 0) return "vulkan";
+    if (lower.rfind("cpu", 0) == 0) return "cpu";
+    return lower;
 }
 
 bool is_all_digits(std::string_view sv) {
@@ -706,23 +714,18 @@ bool load_engine(const WorkerConfig &cfg, LoadedEngine &eng, std::string &err) {
         return false;
     }
 
-    const char *be = transcribe_model_backend(model);
-    eng.actual_backend = be ? be : "cpu";
-    if (cfg.backend == "gpu" && eng.actual_backend != "vulkan") {
-        err = "Requested Vulkan GPU backend, but model bound to: " + eng.actual_backend;
-        return false;
-    }
-
     const char *arch = transcribe_model_arch_string(model);
     const char *variant = transcribe_model_variant_string(model);
     eng.arch = arch ? arch : "";
     eng.variant = variant ? variant : "";
 
+    std::string bound_kind;
     transcribe_device_t bound_dev = transcribe_model_device(model);
     if (bound_dev) {
         struct transcribe_device_info info;
         transcribe_device_info_init(&info);
         if (transcribe_device_get_info(bound_dev, &info) == TRANSCRIBE_OK) {
+            if (info.kind && info.kind[0] != '\0') bound_kind = normalize_backend_name(info.kind);
             if (info.name) eng.device_name = info.name;
             if (info.description) eng.device_description = info.description;
             eng.device_type = device_type_name(info.device_type);
@@ -730,6 +733,14 @@ bool load_engine(const WorkerConfig &cfg, LoadedEngine &eng, std::string &err) {
             if (info.device_uuid) eng.device_uuid = info.device_uuid;
             eng.memory_total_mib = info.memory_total / (1024ULL * 1024ULL);
         }
+    }
+
+    const char *be = transcribe_model_backend(model);
+    eng.actual_backend = !bound_kind.empty() ? bound_kind : normalize_backend_name(be ? be : "cpu");
+    if (cfg.backend == "gpu" && eng.actual_backend != "vulkan") {
+        err = "Requested Vulkan GPU backend, but model bound to: " +
+              std::string(be && be[0] ? be : eng.actual_backend.c_str());
+        return false;
     }
 
     struct transcribe_capabilities caps;
