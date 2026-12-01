@@ -185,7 +185,7 @@ class WorkerManager:
             self._stop_worker()
             self.config["backend"] = preference
             if update_gpu_device:
-                self.config["gpu_device"] = normalize_gpu_device_pref(gpu_device)
+                self.config["gpu_device"] = normalize_gpu_device_pref(gpu_device) or "auto"
             self._select_backend()
 
     @property
@@ -938,7 +938,7 @@ class DuskyDaemon:
             raise RuntimeError("backend must be auto, gpu, or cpu")
         cfg["backend"] = backend
         if "gpu_device" in cfg:
-            cfg["gpu_device"] = normalize_gpu_device_pref(cfg.get("gpu_device"))
+            cfg["gpu_device"] = normalize_gpu_device_pref(cfg.get("gpu_device")) or "auto"
         finalize_timeout = float(cfg.get("finalize_timeout_seconds", 120.0))
         if not math.isfinite(finalize_timeout) or finalize_timeout <= 0:
             raise RuntimeError("finalize_timeout_seconds must be finite and positive")

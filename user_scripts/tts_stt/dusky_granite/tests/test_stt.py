@@ -980,7 +980,7 @@ class TriggerTests(unittest.TestCase):
             changed, evicted = daemon.refresh_config_if_stale()
             self.assertTrue(changed)
             self.assertTrue(evicted)
-            daemon.worker.set_backend.assert_called_once_with("cpu", None, update_gpu_device=True)
+            daemon.worker.set_backend.assert_called_once_with("cpu", "auto", update_gpu_device=True)
 
     def test_device_switcher_and_tui_schema_preserves_detached_gpu(self):
         fake_gpus = [
@@ -1043,7 +1043,7 @@ class TriggerTests(unittest.TestCase):
 
                 auto_sw = trigger.set_backend_offline_or_live("auto", 5.0)
                 self.assertTrue(auto_sw["ok"])
-                self.assertIsNone(json.loads(cfg.read_text(encoding="utf-8"))["gpu_device"])
+                self.assertEqual(json.loads(cfg.read_text(encoding="utf-8"))["gpu_device"], "auto")
 
                 cfg.write_text(json.dumps({"schema_version": 4, "backend": "gpu", "gpu_device": "0000:09:00.0"}), encoding="utf-8")
                 tui_py = __import__("shutil").which("python3") or sys.executable

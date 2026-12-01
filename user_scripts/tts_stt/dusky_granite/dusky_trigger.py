@@ -341,7 +341,7 @@ def set_backend_offline_or_live(
         update_gpu_device = True
     payload: JsonObject = {"command": "backend", "backend": preference}
     if update_gpu_device:
-        payload["gpu_device"] = normalize_gpu_device_pref(gpu_device)
+        payload["gpu_device"] = normalize_gpu_device_pref(gpu_device) or "auto"
 
     live = _try_live_backend_switch(payload, wait_s, timeout)
     if live is not None:
@@ -363,7 +363,7 @@ def set_backend_offline_or_live(
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["backend"] = preference
         if update_gpu_device:
-            cfg["gpu_device"] = normalize_gpu_device_pref(gpu_device)
+            cfg["gpu_device"] = normalize_gpu_device_pref(gpu_device) or "auto"
         atomic_write_text(cfg_path, json.dumps(cfg, indent=2) + "\n")
         return {
             "ok": True,
