@@ -62,15 +62,43 @@ class HardwareTests(unittest.TestCase):
         drv_target.mkdir(parents=True, exist_ok=True)
         (dev / "driver").symlink_to(drv_target)
 
-    def test_passive_sysfs_and_icd_prioritizes_discrete_gpu_without_subprocesses(self):
+    def _make_drm_card(
+        self,
+        pci_dir: Path,
+        drm_dir: Path,
+        pci_id: str,
+        card_name: str,
+        connectors: list[tuple[str, str]],
+    ) -> None:
+        card = drm_dir / card_name
+        card.mkdir(parents=True, exist_ok=True)
+        (card / "device").symlink_to(pci_dir / pci_id)
+        for conn_name, status in connectors:
+            cdir = drm_dir / f"{card_name}-{conn_name}"
+            cdir.mkdir(parents=True, exist_ok=True)
+            (cdir / "status").write_text(status + "\n", encoding="utf-8")
+
+    def test_passive_active_gpu_selection_and_icd_scoping(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             pci_dir = root / "pci"
+            drm_dir = root / "drm"
             icd_dir = root / "icd.d"
+            dri_dir = root / "dev_dri"
             pci_dir.mkdir()
+            drm_dir.mkdir()
             icd_dir.mkdir()
+            dri_dir.mkdir()
             loader = root / "libvulkan.so.1"
             loader.write_bytes(b"")
+            ids_file = root / "pci.ids"
+            ids_file.write_text(
+                "8086  Intel Corporation\n"
+                "\t46a6  Alder Lake-P GT2 [Iris Xe Graphics]\n"
+                "10de  NVIDIA Corporation\n"
+                "\t25a0  GA107M [GeForce RTX 3050 Ti Mobile]\n",
+                encoding="utf-8",
+            )
 
             self._make_pci_dev(
                 pci_dir, "0000:00:02.0", "0x030000", "0x8086", "0x46a6", "i915", "1", "active"
@@ -79,10 +107,23 @@ class HardwareTests(unittest.TestCase):
                 pci_dir, "0000:01:00.0", "0x030000", "0x10de", "0x25a0", "nvidia", "0", "suspended"
             )
             self._make_pci_dev(
+                pci_dir, "0000:02:00.0", "0x030000", "0x1a03", "0x2000", "ast", "0", "active"
+            )
+            self._make_pci_dev(
+                pci_dir, "0000:03:00.0", "0x030000", "0x1002", "0x73bf", "vfio-pci", "0", "active"
+            )
+            self._make_pci_dev(
                 pci_dir, "0000:00:1f.3", "0x040300", "0x8086", "0x51c8", "snd_hda_intel", "0", "active"
             )
+            self._make_drm_card(pci_dir, drm_dir, "0000:00:02.0", "card0", [("eDP-1", "connected")])
+            self._make_drm_card(pci_dir, drm_dir, "0000:01:00.0", "card1", [("HDMI-A-1", "connected")])
+            card0_dev = dri_dir / "card0"
+            card0_dev.write_bytes(b"")
             (icd_dir / "intel_icd.json").write_text(
                 json.dumps({"ICD": {"library_path": "/usr/lib/libvulkan_intel.so"}}), encoding="utf-8"
+            )
+            (icd_dir / "intel_icd.i686.json").write_text(
+                json.dumps({"ICD": {"library_path": "/usr/lib32/libvulkan_intel.so"}}), encoding="utf-8"
             )
             (icd_dir / "nvidia_icd.json").write_text(
                 json.dumps({"ICD": {"library_path": "libGLX_nvidia.so.0"}}), encoding="utf-8"
@@ -91,31 +132,93 @@ class HardwareTests(unittest.TestCase):
                 json.dumps({"ICD": {"library_path": "/usr/lib/libvulkan_lvp.so"}}), encoding="utf-8"
             )
 
+            hardware.lookup_pci_ids.cache_clear()
             with (
                 patch.object(hardware, "PCI_DEVICES_DIR", pci_dir),
+                patch.object(hardware, "DRM_CLASS_DIR", drm_dir),
+                patch.object(hardware, "PCI_IDS_PATHS", (ids_file,)),
                 patch.object(hardware, "VULKAN_LOADER_CANDIDATES", (loader,)),
                 patch.object(hardware, "DEFAULT_ICD_DIRS", (icd_dir,)),
-                patch.dict(os.environ, {"VK_DRIVER_FILES": "", "VK_ICD_FILENAMES": "", "XDG_DATA_HOME": str(root / "nodata")}),
+                patch.dict(
+                    os.environ,
+                    {
+                        "AQ_DRM_DEVICES": str(card0_dev),
+                        "VK_DRIVER_FILES": "",
+                        "VK_ICD_FILENAMES": "",
+                        "XDG_DATA_HOME": str(root / "nodata"),
+                    },
+                ),
             ):
                 icds = hardware.vulkan_icds()
                 self.assertEqual([i["vendor"] for i in icds], ["intel", "nvidia"])
 
                 gpus = hardware.detect_gpus()
-                self.assertEqual([g["pci_id"] for g in gpus], ["0000:01:00.0", "0000:00:02.0"])
-                self.assertEqual(gpus[0]["device_type"], "gpu")
-                self.assertEqual(gpus[0]["runtime_status"], "suspended")
-                self.assertTrue(gpus[0]["vulkan_capable"])
-                self.assertEqual(gpus[1]["device_type"], "igpu")
-                self.assertTrue(hardware.has_vulkan_gpu(gpus))
-                self.assertEqual(hardware.select_gpu_hint(gpus)["pci_id"], "0000:01:00.0")
-                self.assertEqual(hardware.select_gpu_hint(gpus, "0000:00:02.0")["pci_id"], "0000:00:02.0")
-                self.assertEqual(hardware.select_gpu_hint(gpus, 1)["pci_id"], "0000:00:02.0")
-                self.assertIsNone(hardware.select_gpu_hint(gpus, 99))
-                rec_backend, detail = hardware.recommend_backend(gpus)
-                self.assertEqual(rec_backend, "gpu")
-                self.assertIn("NVIDIA", detail)
-                self.assertEqual(hardware.gpu_runtime_status(), {"0000:01:00.0": "suspended"})
-                self.assertEqual(hardware.gpu_runtime_status("0000:01:00.0"), {"0000:01:00.0": "suspended"})
+                # Suspended NVIDIA must stay behind awake compositor Intel; BMC ast & vfio-pci stay last.
+                self.assertEqual(
+                    [g["pci_id"] for g in gpus[:2]],
+                    ["0000:00:02.0", "0000:01:00.0"],
+                )
+                by_id = {g["pci_id"]: g for g in gpus}
+                intel, nvidia = gpus[0], gpus[1]
+                bmc, vfio = by_id["0000:02:00.0"], by_id["0000:03:00.0"]
+                self.assertTrue(intel["compositor_primary"])
+                self.assertEqual(intel["connected_outputs"], 1)
+                self.assertIn("Iris Xe", intel["device_name"])
+                # Never probe connectors on a suspended GPU.
+                self.assertEqual(nvidia["connected_outputs"], 0)
+                self.assertFalse(bmc["vulkan_capable"])
+                self.assertFalse(vfio["vulkan_capable"])
+
+                eff, target, vk_files, _ = hardware.resolve_worker_target({"backend": "auto", "gpu_device": "auto"}, gpus)
+                self.assertEqual(eff, "gpu")
+                self.assertEqual(target["pci_id"], "0000:00:02.0")
+                self.assertEqual(vk_files, str(icd_dir / "intel_icd.json"))
+
+                # Explicit dGPU pin resolves short BDF & vendor ICD cleanly.
+                eff_pin, target_pin, vk_pin, _ = hardware.resolve_worker_target(
+                    {"backend": "gpu", "gpu_device": "01:00.0"}, gpus
+                )
+                self.assertEqual(eff_pin, "gpu")
+                self.assertEqual(target_pin["pci_id"], "0000:01:00.0")
+                self.assertEqual(vk_pin, str(icd_dir / "nvidia_icd.json"))
+
+    def test_desktop_active_display_dgpu_beats_idle_igpu(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pci_dir = root / "pci"
+            drm_dir = root / "drm"
+            icd_dir = root / "icd.d"
+            pci_dir.mkdir()
+            drm_dir.mkdir()
+            icd_dir.mkdir()
+            loader = root / "libvulkan.so.1"
+            loader.write_bytes(b"")
+
+            self._make_pci_dev(
+                pci_dir, "0000:00:02.0", "0x030000", "0x8086", "0x46a6", "i915", "1", "unsupported"
+            )
+            self._make_pci_dev(
+                pci_dir, "0000:01:00.0", "0x030000", "0x10de", "0x25a0", "nvidia", "0", "active"
+            )
+            self._make_drm_card(pci_dir, drm_dir, "0000:00:02.0", "card0", [("eDP-1", "disconnected")])
+            self._make_drm_card(pci_dir, drm_dir, "0000:01:00.0", "card1", [("DP-1", "connected")])
+            (icd_dir / "intel_icd.json").write_text(
+                json.dumps({"ICD": {"library_path": "/usr/lib/libvulkan_intel.so"}}), encoding="utf-8"
+            )
+            (icd_dir / "nvidia_icd.json").write_text(
+                json.dumps({"ICD": {"library_path": "libGLX_nvidia.so.0"}}), encoding="utf-8"
+            )
+            with (
+                patch.object(hardware, "PCI_DEVICES_DIR", pci_dir),
+                patch.object(hardware, "DRM_CLASS_DIR", drm_dir),
+                patch.object(hardware, "PCI_IDS_PATHS", ()),
+                patch.object(hardware, "VULKAN_LOADER_CANDIDATES", (loader,)),
+                patch.object(hardware, "DEFAULT_ICD_DIRS", (icd_dir,)),
+                patch.dict(os.environ, {"AQ_DRM_DEVICES": "", "VK_DRIVER_FILES": "", "VK_ICD_FILENAMES": ""}),
+            ):
+                top, _reason = hardware.select_active_gpu()
+                self.assertIsNotNone(top)
+                self.assertEqual(top["pci_id"], "0000:01:00.0")
 
     def test_software_only_icd_recommends_cpu(self):
         with tempfile.TemporaryDirectory() as td:
@@ -806,6 +909,156 @@ class TriggerTests(unittest.TestCase):
             notify.assert_called_once()
             cmd = notify.call_args.args[0]
             self.assertIn("string:x-canonical-private-synchronous:dusky_stt", cmd)
+
+    def test_worker_scopes_vk_driver_files_and_config_reload_evicts_changed_gpu(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg_path = root / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 4,
+                        "backend": "auto",
+                        "gpu_device": "auto",
+                        "state_dir": str(root),
+                        "idle_timeout_seconds": 30,
+                        "finalize_timeout_seconds": 120,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            fake_gpu = {"pci_id": "0000:00:02.0", "device_name": "Intel Iris Xe"}
+            with (
+                patch.object(main, "has_vulkan_gpu", return_value=True),
+                patch.object(
+                    main,
+                    "resolve_worker_target",
+                    return_value=("gpu", fake_gpu, "/usr/share/vulkan/icd.d/intel_icd.json", "compositor"),
+                ),
+            ):
+                manager = main.WorkerManager(json.loads(cfg_path.read_text(encoding="utf-8")), cfg_path)
+            proc = Mock()
+            proc.pid = 888
+            proc.poll.return_value = None
+            sock_mock = Mock()
+            with (
+                patch.object(main.subprocess, "Popen", return_value=proc) as popen,
+                patch.object(main.threading, "Thread"),
+                patch.dict(os.environ, {"VK_ICD_FILENAMES": "/tmp/legacy.json"}),
+            ):
+                with manager._selection_lock:
+                    manager._spawn_locked()
+            manager._proc = None
+            if manager._sock:
+                manager._sock.close()
+                manager._sock = None
+            cmd = popen.call_args.args[0]
+            self.assertIn("--gpu-device", cmd)
+            self.assertIn("0000:00:02.0", cmd)
+            env = popen.call_args.kwargs["env"]
+            self.assertEqual(env.get("VK_DRIVER_FILES"), "/usr/share/vulkan/icd.d/intel_icd.json")
+            self.assertNotIn("VK_ICD_FILENAMES", env)
+
+            daemon = object.__new__(main.DuskyDaemon)
+            daemon.config_path = cfg_path
+            daemon.config = json.loads(cfg_path.read_text(encoding="utf-8"))
+            daemon._config_stamp = main.DuskyDaemon._read_config_stamp(cfg_path)
+            daemon.idle_timeout = 30.0
+            daemon._lock = threading.RLock()
+            daemon._stop = threading.Event()
+            daemon.state = "idle"
+            daemon._session = None
+            daemon._session_thread = None
+            daemon._start_time = time.monotonic()
+            daemon._grace_deadline = time.monotonic() + 20.0
+            daemon._jobs_completed = 1
+            daemon.worker = Mock(pid=888, backend="gpu", actual_backend="vulkan", device_info={}, fallback_reason="", ready=True, progress=0.0, target_gpu=fake_gpu, config_path=cfg_path)
+
+            cfg_updated = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg_updated["backend"] = "cpu"
+            cfg_path.write_text(json.dumps(cfg_updated), encoding="utf-8")
+            changed, evicted = daemon.refresh_config_if_stale()
+            self.assertTrue(changed)
+            self.assertTrue(evicted)
+            daemon.worker.set_backend.assert_called_once_with("cpu", None, update_gpu_device=True)
+
+    def test_device_switcher_and_tui_schema_preserves_detached_gpu(self):
+        fake_gpus = [
+            {
+                "pci_id": "0000:00:02.0",
+                "vendor_id": "0x8086",
+                "device_id": "0x46a6",
+                "vendor": "intel",
+                "device_name": "Intel Iris Xe Graphics",
+                "driver": "i915",
+                "boot_vga": True,
+                "device_type": "igpu",
+                "runtime_status": "active",
+                "awake": True,
+                "drm_card": "card0",
+                "connected_outputs": 1,
+                "connected_connectors": ["card0-eDP-1"],
+                "has_internal_panel": True,
+                "compositor_primary": True,
+                "vulkan_capable": True,
+                "icd_paths": ["/usr/share/vulkan/icd.d/intel_icd.json"],
+            },
+            {
+                "pci_id": "0000:01:00.0",
+                "vendor_id": "0x10de",
+                "device_id": "0x25a0",
+                "vendor": "nvidia",
+                "device_name": "NVIDIA GeForce RTX 3050 Ti Mobile",
+                "driver": "nvidia",
+                "boot_vga": False,
+                "device_type": "gpu",
+                "runtime_status": "suspended",
+                "awake": False,
+                "drm_card": "card1",
+                "connected_outputs": 0,
+                "connected_connectors": [],
+                "has_internal_panel": False,
+                "compositor_primary": False,
+                "vulkan_capable": True,
+                "icd_paths": ["/usr/share/vulkan/icd.d/nvidia_icd.json"],
+            },
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = root / "config.json"
+            cfg.write_text(json.dumps({"schema_version": 4, "backend": "auto", "gpu_device": "auto"}), encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(root / "rt"), "DUSKY_CONFIG": str(cfg)}),
+                patch.object(trigger, "detect_gpus", return_value=fake_gpus),
+                patch.object(trigger, "gpu_runtime_status", return_value={"0000:01:00.0": "suspended"}),
+            ):
+                sw = trigger.set_device_target("nvidia", 5.0)
+                self.assertTrue(sw["ok"])
+                saved = json.loads(cfg.read_text(encoding="utf-8"))
+                self.assertEqual(saved["backend"], "gpu")
+                self.assertEqual(saved["gpu_device"], "0000:01:00.0")
+
+                bad = trigger.set_device_target("99:99.0", 5.0)
+                self.assertFalse(bad["ok"])
+
+                auto_sw = trigger.set_backend_offline_or_live("auto", 5.0)
+                self.assertTrue(auto_sw["ok"])
+                self.assertIsNone(json.loads(cfg.read_text(encoding="utf-8"))["gpu_device"])
+
+                cfg.write_text(json.dumps({"schema_version": 4, "backend": "gpu", "gpu_device": "0000:09:00.0"}), encoding="utf-8")
+                tui_py = __import__("shutil").which("python3") or sys.executable
+                res = subprocess.run(
+                    [
+                        tui_py,
+                        "-c",
+                        "import importlib.util, sys; spec = importlib.util.spec_from_file_location('tg', sys.argv[1]); mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); dev = [x for x in mod.SCHEMA[0] if x.key == 'gpu_device'][0]; assert mod.ENGINE_TYPE == 'json' and '0000:09:00.0' in dev.options and 'auto' in dev.options",
+                        str(ROOT / "tui_granite.py"),
+                    ],
+                    env={**os.environ, "DUSKY_CONFIG": str(cfg), "DUSKY_APP_DIR": str(root)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
 
 
 if __name__ == "__main__":

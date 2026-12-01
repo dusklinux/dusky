@@ -4486,6 +4486,20 @@ style = "suggested"
 type = "exec"
 command = "kitty --class dusky_installer.py --hold sh -c \"python3 $HOME/user_scripts/tts_stt/dusky_granite/dusky_installer.py\""
 
+[[pages.layout.items]]
+type = "button"
+[pages.layout.items.properties]
+title = "Granite STT Engine"
+description = "Switch active GPU/iGPU/CPU, timeouts, and hardware presets"
+icon = "audio-input-microphone-symbolic"
+
+[[pages.layout.items.properties.buttons]]
+icon = "audio-input-microphone-symbolic"
+style = "suggested"
+[pages.layout.items.properties.buttons.on_press]
+type = "exec"
+command = "kitty --class dusky_tui --title \"Granite STT Engine TUI\" --hold python3 $HOME/user_scripts/tts_stt/dusky_granite/tui_granite.py"
+
 
 
 [[pages.layout]]

@@ -27,7 +27,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from dusky_hardware import gpu_runtime_status, has_vulkan_gpu
+from dusky_hardware import (
+    gpu_runtime_status,
+    has_vulkan_gpu,
+    normalize_gpu_device_pref,
+    resolve_worker_target,
+)
 
 MIN_PYTHON = (3, 15)
 SCHEMA_VERSION = 4
@@ -131,39 +136,56 @@ class WorkerManager:
         self.backend = "cpu"
         self.actual_backend = "cpu"
         self.device_info: JsonObject = {}
+        self.target_gpu: JsonObject | None = None
+        self.vk_driver_files: str | None = None
+        self.target_reason = ""
         self.fallback_reason = ""
         self._select_backend()
 
     def _select_backend(self) -> None:
-        preference = self.config.get("backend", "auto")
+        preference = str(self.config.get("backend", "auto") or "auto").strip().casefold()
         if preference not in ("auto", "gpu", "cpu"):
             raise ValueError("backend must be auto, gpu, or cpu")
         self.backend = "cpu"
         self.actual_backend = "cpu"
         self.device_info = {}
+        self.target_gpu = None
+        self.vk_driver_files = None
+        self.target_reason = ""
         self.fallback_reason = ""
         if preference == "cpu":
+            self.target_reason = "CPU mode configured"
             return
-        if preference == "gpu":
-            self.backend = "gpu"
-            return
-        # Auto mode: passive sysfs + Vulkan ICD check (never wakes a sleeping dGPU).
-        if has_vulkan_gpu():
-            self.backend = "gpu"
-        else:
+        pinned = normalize_gpu_device_pref(self.config.get("gpu_device"))
+        if preference == "auto" and pinned is None and not has_vulkan_gpu():
             self.fallback_reason = "No Vulkan-capable hardware GPU detected"
+            self.target_reason = self.fallback_reason
+            return
+        effective_backend, target_gpu, vk_files, reason = resolve_worker_target(self.config)
+        self.backend = effective_backend
+        self.actual_backend = "vulkan" if effective_backend == "gpu" else "cpu"
+        self.target_gpu = target_gpu
+        self.vk_driver_files = vk_files
+        self.target_reason = reason
+        if effective_backend == "cpu":
+            self.fallback_reason = reason
 
     def _fallback_cpu(self, reason: str) -> None:
         self.backend = "cpu"
         self.actual_backend = "cpu"
         self.device_info = {}
+        self.target_gpu = None
+        self.vk_driver_files = None
+        self.target_reason = reason
         self.fallback_reason = reason
         LOG.warning("Vulkan GPU unavailable; falling back to CPU worker: %s", reason)
 
-    def set_backend(self, preference: str) -> None:
+    def set_backend(self, preference: str, gpu_device: Any = ..., *, update_gpu_device: bool = False) -> None:
         with self._selection_lock:
             self._stop_worker()
             self.config["backend"] = preference
+            if update_gpu_device:
+                self.config["gpu_device"] = normalize_gpu_device_pref(gpu_device)
             self._select_backend()
 
     @property
@@ -211,8 +233,12 @@ class WorkerManager:
             "--ppid",
             str(os.getpid()),
         ]
-        gpu_device = self.config.get("gpu_device")
-        if self.backend == "gpu" and gpu_device is not None and str(gpu_device) != "":
+        gpu_device = (
+            self.target_gpu.get("pci_id")
+            if self.target_gpu
+            else normalize_gpu_device_pref(self.config.get("gpu_device"))
+        )
+        if self.backend == "gpu" and gpu_device:
             cmd.extend(["--gpu-device", str(gpu_device)])
         max_chunk = self.config.get("max_chunk_seconds")
         if max_chunk is not None:
@@ -221,11 +247,16 @@ class WorkerManager:
         if module_dir:
             cmd.extend(["--module-dir", str(module_dir)])
 
+        worker_env = dict(os.environ)
+        worker_env.pop("VK_ICD_FILENAMES", None)
+        if self.backend == "gpu" and self.vk_driver_files:
+            worker_env["VK_DRIVER_FILES"] = self.vk_driver_files
+
         try:
             proc = subprocess.Popen(
                 cmd,
                 cwd=APP_DIR,
-                env=dict(os.environ),
+                env=worker_env,
                 close_fds=True,
                 pass_fds=(child.fileno(),),
             )
@@ -736,9 +767,9 @@ class RecordingSession:
             "--latency",
             "20ms",
         ]
-        target = self.config.get("capture_target")
+        target = str(self.config.get("capture_target") or "").strip()
         if target:
-            command.extend(["--target", str(target)])
+            command.extend(["--target", target])
         command.append("-")
 
         with tempfile.TemporaryFile() as errors:
@@ -895,17 +926,53 @@ def _kill_indicator(sess: RecordingSession) -> None:
 
 
 class DuskyDaemon:
-    def __init__(self, config_path: Path) -> None:
-        self.config = json.loads(config_path.read_text(encoding="utf-8"))
-        if self.config.get("schema_version") != SCHEMA_VERSION:
+    @staticmethod
+    def _load_validated_config(config_path: Path) -> JsonObject:
+        cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(cfg, dict):
+            raise RuntimeError("config.json must contain a JSON object")
+        if cfg.get("schema_version") != SCHEMA_VERSION:
             raise RuntimeError(f"config schema_version must be {SCHEMA_VERSION}")
-        finalize_timeout = float(self.config.get("finalize_timeout_seconds", 120.0))
+        backend = str(cfg.get("backend", "auto") or "auto").strip().casefold()
+        if backend not in ("auto", "gpu", "cpu"):
+            raise RuntimeError("backend must be auto, gpu, or cpu")
+        cfg["backend"] = backend
+        if "gpu_device" in cfg:
+            cfg["gpu_device"] = normalize_gpu_device_pref(cfg.get("gpu_device"))
+        finalize_timeout = float(cfg.get("finalize_timeout_seconds", 120.0))
         if not math.isfinite(finalize_timeout) or finalize_timeout <= 0:
             raise RuntimeError("finalize_timeout_seconds must be finite and positive")
-        idle_timeout = float(self.config.get("idle_timeout_seconds", 30.0))
+        idle_timeout = float(cfg.get("idle_timeout_seconds", 30.0))
         if not math.isfinite(idle_timeout) or idle_timeout < 0:
             raise RuntimeError("idle_timeout_seconds must be finite and non-negative")
-        self.idle_timeout = idle_timeout
+        return cfg
+
+    @staticmethod
+    def _read_config_stamp(config_path: Path | None) -> tuple[int, int] | None:
+        if config_path is None:
+            return None
+        try:
+            st = config_path.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    @staticmethod
+    def _worker_config_key(cfg: JsonObject) -> tuple[Any, ...]:
+        return (
+            str(cfg.get("backend", "auto") or "auto").strip().casefold(),
+            normalize_gpu_device_pref(cfg.get("gpu_device")),
+            cfg.get("model_path"),
+            cfg.get("module_dir"),
+            cfg.get("max_chunk_seconds"),
+            cfg.get("worker_binary"),
+        )
+
+    def __init__(self, config_path: Path) -> None:
+        self.config_path = config_path
+        self.config = self._load_validated_config(config_path)
+        self._config_stamp = self._read_config_stamp(config_path)
+        self.idle_timeout = float(self.config.get("idle_timeout_seconds", 30.0))
         self.worker = WorkerManager(self.config, config_path)
         self.state = "idle"
         self._lock = threading.RLock()
@@ -938,6 +1005,41 @@ class DuskyDaemon:
         self._instance_lock.flush()
         self._listener = self._bind_socket()
 
+    def refresh_config_if_stale(self, *, force: bool = False) -> tuple[bool, bool]:
+        """Reload on-disk config edits while idle; return (changed, worker_evicted)."""
+        with self._lock:
+            if self.state != "idle":
+                return False, False
+            cfg_path = getattr(self, "config_path", None) or getattr(self.worker, "config_path", None)
+            new_stamp = self._read_config_stamp(cfg_path)
+            if new_stamp is None:
+                return False, False
+            old_stamp = getattr(self, "_config_stamp", None)
+            if not force and old_stamp is not None and new_stamp == old_stamp:
+                return False, False
+            new_cfg = self._load_validated_config(cfg_path)
+            old_worker_key = self._worker_config_key(self.config)
+            new_worker_key = self._worker_config_key(new_cfg)
+            self._config_stamp = new_stamp
+            self.config = new_cfg
+            self.idle_timeout = float(new_cfg.get("idle_timeout_seconds", 30.0))
+            if self._grace_deadline is not None:
+                if self.idle_timeout == 0:
+                    self._grace_deadline = time.monotonic()
+                else:
+                    self._grace_deadline = min(self._grace_deadline, time.monotonic() + self.idle_timeout)
+            if old_worker_key != new_worker_key:
+                had_worker = self.worker.pid is not None
+                self.worker.config = new_cfg
+                self.worker.set_backend(
+                    new_cfg["backend"],
+                    new_cfg.get("gpu_device"),
+                    update_gpu_device=True,
+                )
+                return True, had_worker
+            self.worker.config = new_cfg
+            return old_stamp != new_stamp, False
+
     def _bind_socket(self) -> socket.socket:
         self.control_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.control_path.unlink(missing_ok=True)
@@ -956,6 +1058,12 @@ class DuskyDaemon:
             grace_remaining = 0.0
             if state == "idle" and self._grace_deadline is not None:
                 grace_remaining = round(max(0.0, self._grace_deadline - time.monotonic()), 1)
+            target_gpu = getattr(self.worker, "target_gpu", None) or {}
+            resolved_device = (
+                self.worker.device_info.get("device")
+                or target_gpu.get("device_name")
+                or ("CPU" if self.worker.backend == "cpu" else "auto")
+            )
             return {
                 "ok": True,
                 "state": state,
@@ -965,6 +1073,10 @@ class DuskyDaemon:
                 "hardware": self.worker.backend,
                 "backend": self.worker.actual_backend,
                 "backend_preference": self.config.get("backend", "auto"),
+                "gpu_device": normalize_gpu_device_pref(self.config.get("gpu_device")) or "auto",
+                "resolved_backend": self.worker.backend,
+                "resolved_gpu": target_gpu.get("pci_id"),
+                "resolved_device": resolved_device,
                 "device": self.worker.device_info.get("device", ""),
                 "device_type": self.worker.device_info.get("device_type", ""),
                 "fallback_reason": self.worker.fallback_reason,
@@ -1083,23 +1195,44 @@ class DuskyDaemon:
                         resp = {"ok": True, "event": "stopping"}
                     elif cmd == "status":
                         resp = self.status()
+                    elif cmd == "reload":
+                        if self.state != "idle":
+                            resp = {"ok": False, "error": "busy", "state": self.state}
+                        else:
+                            changed, evicted = self.refresh_config_if_stale(force=True)
+                            if evicted or self.worker.pid is None:
+                                self._grace_deadline = None
+                                retire = True
+                            resp = {
+                                **self.status(),
+                                "event": "reloaded",
+                                "changed": changed,
+                                "evicted": evicted,
+                            }
                     elif cmd == "backend":
                         preference = req.get("backend")
+                        has_gpu_dev = "gpu_device" in req
                         if self.state != "idle":
                             resp = {"ok": False, "error": "busy", "state": self.state}
                         elif preference not in ("auto", "gpu", "cpu"):
                             resp = {"ok": False, "error": "backend must be auto, gpu, or cpu"}
                         else:
                             self._grace_deadline = None
-                            self.worker.set_backend(preference)
+                            self.worker.set_backend(
+                                preference,
+                                req.get("gpu_device"),
+                                update_gpu_device=has_gpu_dev,
+                            )
                             atomic_write_text(
                                 self.worker.config_path,
                                 json.dumps(self.config, indent=2) + "\n",
                             )
+                            self._config_stamp = self._read_config_stamp(self.worker.config_path)
                             resp = self.status()
                             retire = True
                     elif cmd in ("start", "toggle"):
                         if self.state == "idle":
+                            self.refresh_config_if_stale()
                             self._grace_deadline = None
                             self._session = RecordingSession(self)
                             self.state = "recording"
@@ -1156,6 +1289,7 @@ class DuskyDaemon:
                                 if not src.is_file():
                                     resp = {"ok": False, "error": f"file not found: {src}"}
                                 else:
+                                    self.refresh_config_if_stale()
                                     self._grace_deadline = None
                                     self._session = RecordingSession(self)
                                     self.state = "transcribing"

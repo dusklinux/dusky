@@ -9,6 +9,7 @@ import fcntl
 import json
 import math
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -17,12 +18,20 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from dusky_hardware import gpu_runtime_status
+from dusky_hardware import (
+    detect_gpus,
+    gpu_runtime_status,
+    normalize_gpu_device_pref,
+    resolve_gpu_identifier,
+    resolve_worker_target,
+    select_active_gpu,
+)
 
 MAX_PACKET = 65536
 DEFAULT_TIMEOUT = 10.0
 WAIT_DEADLINE_S = 4 * 3600
 UNREACHABLE_LIMIT_S = 30.0
+_UNSET = object()
 
 type JsonObject = dict[str, Any]
 
@@ -283,26 +292,60 @@ def unload_running(timeout: float) -> JsonObject:
     return resp
 
 
-def set_backend_offline_or_live(preference: str, timeout: float) -> JsonObject:
-    """Switch backend on a live idle daemon, or edit config.json directly when idle."""
-    wait_s = max(timeout, 20.0)
+def _offline_target_fields(cfg: JsonObject) -> JsonObject:
+    try:
+        eff_backend, target_gpu, _vk, reason = resolve_worker_target(cfg)
+    except Exception:
+        eff_backend = str(cfg.get("backend", "auto") or "auto")
+        target_gpu = None
+        reason = ""
+    return {
+        "gpu_device": normalize_gpu_device_pref(cfg.get("gpu_device")) or "auto",
+        "resolved_backend": eff_backend,
+        "resolved_gpu": target_gpu.get("pci_id") if target_gpu else None,
+        "resolved_device": (
+            target_gpu.get("device_name")
+            if target_gpu
+            else ("CPU" if eff_backend == "cpu" else "auto")
+        ),
+        "target_reason": reason,
+    }
+
+
+def _try_live_backend_switch(payload: JsonObject, wait_s: float, timeout: float) -> JsonObject | None:
     pid = active_daemon_pid()
     try:
-        resp = send_command(
-            {"command": "backend", "backend": preference},
-            timeout=max(timeout, 30.0),
-            start_process=False,
-        )
+        resp = send_command(payload, timeout=max(timeout, 30.0), start_process=False)
     except (FileNotFoundError, ConnectionRefusedError, OSError):
-        resp = None
+        return None
+    if resp.get("ok") is True:
+        wait_for_exit(wait_s, pid=resp.get("pid") or pid)
+        return resp
+    if not resp.get("retry"):
+        return resp
+    wait_for_exit(wait_s, pid=pid)
+    return None
 
-    if resp is not None:
-        if resp.get("ok") is True:
-            wait_for_exit(wait_s, pid=resp.get("pid") or pid)
-            return resp
-        if not resp.get("retry"):
-            return resp
-        wait_for_exit(wait_s, pid=pid)
+
+def set_backend_offline_or_live(
+    preference: str,
+    timeout: float,
+    *,
+    gpu_device: Any = _UNSET,
+    update_gpu_device: bool = False,
+) -> JsonObject:
+    """Switch backend (and optionally gpu_device) on an idle daemon or config.json."""
+    wait_s = max(timeout, 20.0)
+    if preference == "auto" and not update_gpu_device:
+        gpu_device = None
+        update_gpu_device = True
+    payload: JsonObject = {"command": "backend", "backend": preference}
+    if update_gpu_device:
+        payload["gpu_device"] = normalize_gpu_device_pref(gpu_device)
+
+    live = _try_live_backend_switch(payload, wait_s, timeout)
+    if live is not None:
+        return live
 
     directory = control_path().parent
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -311,35 +354,128 @@ def set_backend_offline_or_live(preference: str, timeout: float) -> JsonObject:
         if not runtime_available() and active_daemon_pid() is not None:
             wait_for_exit(wait_s)
         if runtime_available():
-            live_pid = active_daemon_pid()
-            try:
-                live_resp = send_command(
-                    {"command": "backend", "backend": preference},
-                    timeout=max(timeout, 30.0),
-                    start_process=False,
-                )
-            except (FileNotFoundError, ConnectionRefusedError, OSError):
-                live_resp = None
-            if live_resp is not None:
-                if live_resp.get("ok") is True:
-                    wait_for_exit(wait_s, pid=live_resp.get("pid") or live_pid)
-                    return live_resp
-                if not live_resp.get("retry"):
-                    return live_resp
-                wait_for_exit(wait_s, pid=live_pid)
+            live = _try_live_backend_switch(payload, wait_s, timeout)
+            if live is not None:
+                return live
         cfg_path = app_config_path()
         if not cfg_path.is_file():
             raise RuntimeError(f"Config not found: {cfg_path}")
         cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         cfg["backend"] = preference
+        if update_gpu_device:
+            cfg["gpu_device"] = normalize_gpu_device_pref(gpu_device)
         atomic_write_text(cfg_path, json.dumps(cfg, indent=2) + "\n")
         return {
             "ok": True,
             "state": "idle",
             "running": False,
             "backend_preference": preference,
+            **_offline_target_fields(cfg),
             "gpu_runtime_status": gpu_runtime_status(),
         }
+
+
+def set_device_target(target: str, timeout: float) -> JsonObject:
+    cleaned = target.strip()
+    lower = cleaned.casefold()
+    if lower == "auto":
+        return set_backend_offline_or_live("auto", timeout, gpu_device=None, update_gpu_device=True)
+    if lower == "cpu":
+        return set_backend_offline_or_live("cpu", timeout)
+    if lower == "gpu":
+        return set_backend_offline_or_live("gpu", timeout, gpu_device=None, update_gpu_device=True)
+
+    gpus = detect_gpus()
+    matched = resolve_gpu_identifier(gpus, cleaned)
+    if matched is None:
+        available = [f"{g['pci_id']} ({g['device_name']})" for g in gpus if g.get("vulkan_capable")]
+        return {
+            "ok": False,
+            "error": f"No Vulkan-capable GPU matched {target!r}",
+            "available_gpus": available,
+        }
+    return set_backend_offline_or_live("gpu", timeout, gpu_device=matched["pci_id"], update_gpu_device=True)
+
+
+def reload_running(timeout: float) -> JsonObject:
+    """Ask a live idle daemon to reload config.json; zero-wake no-op when stopped."""
+    pid = active_daemon_pid()
+    wait_s = max(timeout, 20.0)
+    try:
+        resp = send_command({"command": "reload"}, timeout=timeout, start_process=False)
+    except (FileNotFoundError, ConnectionRefusedError, OSError):
+        if pid is not None:
+            wait_for_exit(wait_s, pid=pid)
+        cfg = read_config()
+        return {
+            "ok": True,
+            "event": "already_idle",
+            "running": False,
+            "backend_preference": cfg.get("backend", "auto"),
+            **_offline_target_fields(cfg),
+            "gpu_runtime_status": gpu_runtime_status(),
+        }
+    if resp.get("ok") is True and resp.get("worker_pid") is None and resp.get("evicted"):
+        wait_for_exit(wait_s, pid=pid)
+    return resp
+
+
+def print_gpus(as_json: bool) -> int:
+    gpus = detect_gpus()
+    active, reason = select_active_gpu(gpus)
+    cfg = read_config()
+    eff_backend, target_gpu, _vk, target_reason = resolve_worker_target(cfg, gpus=gpus)
+    active_pci = active["pci_id"] if active else None
+    payload = {
+        "ok": True,
+        "configured_backend": cfg.get("backend", "auto"),
+        "configured_gpu_device": normalize_gpu_device_pref(cfg.get("gpu_device")) or "auto",
+        "resolved_backend": eff_backend,
+        "resolved_gpu": target_gpu["pci_id"] if target_gpu else None,
+        "resolved_reason": target_reason,
+        "active_auto_gpu": active_pci,
+        "active_auto_reason": reason,
+        "gpus": [
+            {k: v for k, v in gpu.items() if k != "icd_paths"}
+            for gpu in gpus
+        ],
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(
+        f"Configured: backend={payload['configured_backend']}  gpu_device={payload['configured_gpu_device']}  "
+        f"->  Resolved: {eff_backend}"
+        + (f" ({target_gpu['device_name']} [{target_gpu['pci_id']}])" if target_gpu else " (CPU)")
+    )
+    print(f"Reason:     {target_reason}")
+    if not gpus:
+        print("No PCI GPUs detected; Granite will run on CPU.")
+        return 0
+    print()
+    print(f"{'PICK':4} {'PCI ID':13} {'TYPE':5} {'DRIVER':10} {'POWER':12} {'DISPLAYS':20} {'VULKAN':7} DEVICE")
+    for gpu in gpus:
+        tags: list[str] = []
+        if target_gpu and gpu["pci_id"] == target_gpu["pci_id"]:
+            tags.append("*")
+        if active_pci and gpu["pci_id"] == active_pci:
+            tags.append("A")
+        mark = "".join(tags) or "-"
+        disp = ",".join(gpu.get("connected_connectors") or ()) or "-"
+        if gpu.get("compositor_primary"):
+            disp = f"{disp} [comp]" if disp != "-" else "[comp]"
+        if len(disp) > 20:
+            disp = disp[:19] + "…"
+        dtype = "dGPU" if gpu["device_type"] == "gpu" else "iGPU"
+        vk = "yes" if gpu["vulkan_capable"] else "no"
+        print(
+            f"{mark:4} {gpu['pci_id']:13} {dtype:5} {gpu['driver'] or '-':10} "
+            f"{gpu['runtime_status']:12} {disp:20} {vk:7} {gpu['device_name']}"
+        )
+    print("\nLegend: * = current resolved target, A = zero-wake auto pick")
+    print("Switch: dusky_trigger --device <auto|cpu|gpu|PCI_ID|vendor>  or  dusky_trigger --tui")
+    return 0
 
 
 def wait_for_transcript(baseline: float, job: str | None = None) -> JsonObject:
@@ -414,9 +550,13 @@ def main() -> int:
     group.add_argument("--status", action="store_true")
     group.add_argument("--file", type=Path, default=None, help="Transcribe audio/video file")
     group.add_argument("--unload", action="store_true", help="Unload worker immediately and release VRAM/RAM")
+    group.add_argument("--reload", action="store_true", help="Reload config.json on a live idle daemon")
+    group.add_argument("--gpus", action="store_true", help="List detected GPUs and zero-wake active pick")
+    group.add_argument("--tui", action="store_true", help="Open interactive Dusky Granite GPU/config TUI")
     group.add_argument("--kill", action="store_true")
     group.add_argument("--logs", action="store_true")
     group.add_argument("--backend", choices=("auto", "gpu", "cpu"), help="Select backend while idle")
+    group.add_argument("--device", metavar="TARGET", help="Select auto, cpu, gpu, PCI ID, or vendor while idle")
     ap.add_argument(
         "--wait",
         action="store_true",
@@ -442,10 +582,16 @@ Files
   --file PATH --wait    Transcribe and print the exact job's result
   --file PATH           Transcribe in the background
 
+Hardware & TUI
+  --gpus                Show detected GPUs, D3 state, and active auto pick
+  --device TARGET       Switch to auto, cpu, gpu, PCI ID (e.g. 01:00.0), or vendor
+  --backend MODE        auto / gpu / cpu (--backend auto clears pinned GPU)
+  --tui                 Open interactive TUI configurator
+
 Control
   --status              Show state and passive dGPU power status (never spawns daemon)
+  --reload              Apply config.json edits on live idle daemon (no-op if stopped)
   --unload              Immediately evict worker from VRAM/RAM and exit daemon
-  --backend MODE        auto / gpu / cpu; switch while idle
   --kill                Cancel and stop the recording process
   --logs                Follow the recording log
   --json                Print structured responses
@@ -472,6 +618,23 @@ Control
         log.touch(exist_ok=True)
         os.execvp("tail", ["tail", "-n", "50", "-F", str(log)])
 
+    if args.gpus:
+        return print_gpus(args.json)
+
+    if args.tui:
+        candidates = (Path(__file__).resolve().parent / "tui_granite.py", app_dir() / "tui_granite.py")
+        tui_script = next((p for p in candidates if p.is_file()), None)
+        if tui_script is None:
+            print("tui_granite.py not found", file=sys.stderr)
+            return 1
+        venv_bin = str((app_dir() / ".venv/bin").resolve())
+        clean_path = os.pathsep.join(
+            entry for entry in os.environ.get("PATH", "").split(os.pathsep)
+            if entry and str(Path(entry).expanduser().resolve()) != venv_bin
+        )
+        py_bin = shutil.which("python3", path=clean_path or os.defpath) or sys.executable
+        os.execv(py_bin, [py_bin, str(tui_script)])
+
     if args.kill:
         stop_running()
         return 0
@@ -488,12 +651,17 @@ Control
                 "running": tearing_down_pid is not None,
                 "pid": tearing_down_pid,
                 "backend_preference": cfg.get("backend", "auto"),
+                **_offline_target_fields(cfg),
                 "idle_timeout_seconds": cfg.get("idle_timeout_seconds", 30),
                 "grace_remaining_seconds": 0.0,
                 "gpu_runtime_status": gpu_runtime_status(),
             }
+    elif args.device:
+        resp = set_device_target(args.device, args.timeout)
     elif args.backend:
         resp = set_backend_offline_or_live(args.backend, args.timeout)
+    elif args.reload:
+        resp = reload_running(args.timeout)
     elif args.start:
         resp = send_command({"command": "start"}, timeout=args.timeout)
     elif args.stop:

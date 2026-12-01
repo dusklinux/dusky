@@ -28,11 +28,16 @@ desktop notification. It never types, pastes, or injects keystrokes.
     primary iGPU so GTK4 never probes the NVIDIA Vulkan ICD.
   * In `cpu` mode, `dusky_worker` passes `TRANSCRIBE_BACKEND_MASK_CPU` to
     `transcribe_init_backends_ex()`, so `libggml-vulkan` is never loaded.
-  * In `auto`/`gpu` mode, `dusky_worker` starts only after PipeWire delivers
-    audio, selects discrete Vulkan GPUs (`>= 1536 MiB` VRAM) ahead of iGPUs,
-    and chunks long audio on 120 ms quiet/minimum-energy boundaries within the
-    model's effective input limit (max 30 s per chunk) to stay comfortably inside
-    2 GiB VRAM.
+  * In `auto` mode, `dusky_hardware.py` passively inspects sysfs PCI/DRM state,
+    `AQ_DRM_DEVICES`, connected displays, and `pci.ids` without waking sleeping
+    dGPUs: it selects the currently active display/compositor GPU and scopes
+    `VK_DRIVER_FILES` in the worker environment so `libvulkan` never probes or
+    wakes a D3-suspended dGPU. You can also pin any detected GPU explicitly
+    (`dusky_trigger --device ...` or `dusky_trigger --tui`).
+  * `dusky_worker` starts only after PipeWire delivers audio, chunks long audio
+    on 120 ms quiet/minimum-energy boundaries within the model's effective input
+    limit (max 30 s per chunk) to stay comfortably inside 2 GiB VRAM, and falls
+    back cleanly to CPU if Vulkan initialization or inference fails.
 * **30-second warm grace period + complete VRAM eviction:**
   * On-demand self-exiting daemon with no systemd service.
   * After each job finishes, the warm `dusky_worker` stays loaded in VRAM (or
@@ -119,9 +124,13 @@ dusky_trigger --start          # Start recording
 dusky_trigger --pause          # Pause / resume recording
 dusky_trigger --stop           # Stop capture (or cancel during processing)
 dusky_trigger --file clip.m4a --wait
+dusky_trigger --gpus           # List detected GPUs, D3 state, and active auto pick
+dusky_trigger --device 01:00.0 # Switch target GPU (auto / cpu / gpu / PCI ID / vendor)
+dusky_trigger --tui            # Open interactive GPU/config TUI (tui_granite.py)
 dusky_trigger --status         # Passive state + dGPU power status (never spawns daemon)
+dusky_trigger --reload         # Apply config.json edits on live idle daemon
 dusky_trigger --unload         # Immediately evict worker from VRAM/RAM and exit daemon
-dusky_trigger --backend auto   # Switch backend while idle (auto / gpu / cpu)
+dusky_trigger --backend auto   # Switch backend while idle (auto clears pinned GPU)
 dusky_trigger --kill           # Cancel and stop the active daemon
 dusky_trigger --logs           # Follow runtime.log
 dusky_verify                   # Static integrity & self-test checks

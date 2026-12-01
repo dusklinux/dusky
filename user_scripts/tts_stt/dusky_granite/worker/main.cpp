@@ -310,6 +310,19 @@ std::string to_lower_ascii(std::string_view sv) {
     return out;
 }
 
+std::string normalize_pci_bdf(std::string_view raw) {
+    std::string lower = to_lower_ascii(raw);
+    if (lower.rfind("0000:", 0) == 0 && lower.size() > 5) {
+        return lower.substr(5);
+    }
+    return lower;
+}
+
+bool is_auto_token(std::string_view raw) {
+    std::string lower = to_lower_ascii(raw);
+    return lower.empty() || lower == "auto" || lower == "none" || lower == "null";
+}
+
 std::string normalize_backend_name(std::string_view raw) {
     std::string lower = to_lower_ascii(raw);
     if (lower.rfind("vulkan", 0) == 0) return "vulkan";
@@ -605,11 +618,16 @@ transcribe_device_t select_vulkan_device(const std::string &requested, std::stri
         return nullptr;
     }
 
-    if (!requested.empty()) {
+    if (!is_auto_token(requested)) {
         std::string needle = to_lower_ascii(requested);
+        std::string needle_bdf = normalize_pci_bdf(requested);
         for (const auto &c : candidates) {
             if (c.info.device_uuid && to_lower_ascii(c.info.device_uuid) == needle) return c.handle;
-            if (c.info.device_id && to_lower_ascii(c.info.device_id) == needle) return c.handle;
+            if (c.info.device_id && *c.info.device_id &&
+                (to_lower_ascii(c.info.device_id) == needle ||
+                 normalize_pci_bdf(c.info.device_id) == needle_bdf)) {
+                return c.handle;
+            }
             if (c.info.name && to_lower_ascii(c.info.name) == needle) return c.handle;
         }
         if (is_all_digits(requested)) {
@@ -618,27 +636,34 @@ transcribe_device_t select_vulkan_device(const std::string &requested, std::stri
                 return candidates[static_cast<size_t>(idx)].handle;
             }
         }
+        // Under scoped VK_DRIVER_FILES, drivers omitting VK_EXT_pci_bus_info leave
+        // device_id empty while exposing exactly the target vendor physical device.
+        if (candidates.size() == 1 &&
+            (!candidates[0].info.device_id || candidates[0].info.device_id[0] == '\0')) {
+            return candidates[0].handle;
+        }
         err = "Requested Vulkan device not found: " + requested;
         return nullptr;
     }
 
-    // Automatic selection: require >= 1536 MiB VRAM (2 GiB dGPU safe),
-    // prioritize discrete GPUs (GPU) strictly before integrated GPUs (IGPU),
-    // and sort descending by total VRAM within each tier.
+    // Automatic selection: require >= 1536 MiB VRAM for discrete GPUs (2 GiB dGPU safe);
+    // integrated GPUs with shared RAM may report smaller carved-out heaps.
     std::vector<VulkanCandidate> eligible;
     for (const auto &c : candidates) {
         if (c.info.device_type != TRANSCRIBE_DEVICE_TYPE_GPU &&
             c.info.device_type != TRANSCRIBE_DEVICE_TYPE_IGPU) {
             continue;
         }
-        if (c.info.memory_total < MIN_GPU_VRAM_BYTES) {
+        if (c.info.device_type == TRANSCRIBE_DEVICE_TYPE_GPU &&
+            c.info.memory_total > 0 &&
+            c.info.memory_total < MIN_GPU_VRAM_BYTES) {
             continue;
         }
         eligible.push_back(c);
     }
 
     if (eligible.empty()) {
-        err = "No Vulkan GPU meets the 1536 MiB minimum VRAM requirement";
+        err = "No Vulkan GPU meets minimum memory requirements";
         return nullptr;
     }
 
@@ -1093,7 +1118,7 @@ bool load_config_file(const std::string &path, WorkerConfig &cfg,
         auto it = obj.find("gpu_device");
         if (it != obj.end()) {
             if (it->second.kind == JsonVal::String) {
-                cfg.gpu_device = it->second.str;
+                cfg.gpu_device = is_auto_token(it->second.str) ? "" : it->second.str;
             } else if (it->second.kind == JsonVal::Number) {
                 cfg.gpu_device = std::to_string(static_cast<int64_t>(it->second.num));
             }

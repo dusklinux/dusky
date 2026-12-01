@@ -60,22 +60,50 @@ assert rep.get("ok") is True and str(rep.get("backend", "")).casefold().startswi
 import json, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
-from dusky_hardware import has_vulkan_gpu
+from dusky_hardware import resolve_worker_target
 cfg = json.loads(Path(sys.argv[2]).read_text())
-want = cfg.get("backend", "auto") != "cpu" and (cfg.get("backend") == "gpu" or has_vulkan_gpu())
-sys.exit(0 if want else 1)
+eff, _gpu, _vk, _ = resolve_worker_target(cfg)
+sys.exit(0 if eff == "gpu" else 1)
 ' "$APP_DIR" "$CONFIG"; then
-        check 'Granite Vulkan GPU self-test (silence -> empty)' \
+        check 'Granite Vulkan GPU self-test (active/pinned target -> empty silence)' \
             "$PY" -c '
-import json, subprocess, sys
-out = subprocess.check_output([sys.argv[1], "--config", sys.argv[2], "--backend", "gpu", "--self-test"], text=True)
+import json, os, subprocess, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from dusky_hardware import resolve_worker_target
+cfg = json.loads(Path(sys.argv[3]).read_text())
+eff, gpu, vk_files, _ = resolve_worker_target(cfg)
+cmd = [sys.argv[2], "--config", sys.argv[3], "--backend", "gpu", "--self-test"]
+if gpu and gpu.get("pci_id"):
+    cmd.extend(["--gpu-device", gpu["pci_id"]])
+env = dict(os.environ)
+env.pop("VK_ICD_FILENAMES", None)
+if vk_files:
+    env["VK_DRIVER_FILES"] = vk_files
+out = subprocess.check_output(cmd, env=env, text=True)
 rep = json.loads(out.strip().splitlines()[-1])
 assert rep.get("ok") is True and str(rep.get("backend", "")).casefold().startswith("vulkan"), rep
-' "$WORKER" "$CONFIG"
+' "$APP_DIR" "$WORKER" "$CONFIG"
     fi
 
     check 'Native Rust UI (dusky_rec_indicator) installed' \
         test -x "$APP_DIR/dusky_rec_indicator"
+
+    check 'Passive GPU discovery (--gpus --json)' \
+        "$TRIGGER" --gpus --json
+
+    check 'Granite TUI schema (tui_granite.py) valid' \
+        python3 -c '
+import importlib.util, os, sys
+from pathlib import Path
+os.environ.setdefault("DUSKY_CONFIG", sys.argv[2])
+tui_path = Path(sys.argv[1]) / "tui_granite.py"
+assert tui_path.is_file(), f"missing {tui_path}"
+spec = importlib.util.spec_from_file_location("tui_granite", tui_path)
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+assert mod.ENGINE_TYPE == "json" and len(mod.TABS) == 3 and len(mod.SCHEMA[0]) >= 5
+' "$APP_DIR" "$CONFIG"
 
     check 'Passive status check (never spawns daemon)' \
         "$TRIGGER" --status --json

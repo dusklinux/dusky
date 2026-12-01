@@ -19,7 +19,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from dusky_hardware import detect_gpus, has_vulkan_gpu, recommend_backend
+from dusky_hardware import (
+    detect_gpus,
+    has_vulkan_gpu,
+    normalize_gpu_device_pref,
+    recommend_backend,
+    resolve_worker_target,
+)
 
 MIN_PYTHON = (3, 15)
 MIN_KERNEL = (7, 3)
@@ -51,6 +57,7 @@ REQUIRED_SOURCES = (
     "dusky_main.py",
     "dusky_hardware.py",
     "dusky_trigger.py",
+    "tui_granite.py",
     "dusky_verify.sh",
     "README.md",
     "worker/CMakeLists.txt",
@@ -517,17 +524,33 @@ def build_native_worker(stage: Path, transcribe_src: Path) -> None:
     copy_shared_libs(prefix_dir / "lib", stage / "native/lib")
 
 
-def verify_worker(stage: Path, config_path: Path, backend: str) -> JsonObject:
+def verify_worker(
+    stage: Path,
+    config_path: Path,
+    backend: str,
+    *,
+    gpu_device: str | None = None,
+    vk_driver_files: str | None = None,
+) -> JsonObject:
+    cmd = [
+        str(stage / "dusky_worker"),
+        "--config",
+        str(config_path),
+        "--backend",
+        backend,
+        "--self-test",
+    ]
+    if backend == "gpu" and gpu_device:
+        cmd.extend(["--gpu-device", gpu_device])
+    env: dict[str, str] | None = None
+    if backend == "gpu" and vk_driver_files:
+        env = dict(os.environ)
+        env.pop("VK_ICD_FILENAMES", None)
+        env["VK_DRIVER_FILES"] = vk_driver_files
     result = run(
-        [
-            str(stage / "dusky_worker"),
-            "--config",
-            str(config_path),
-            "--backend",
-            backend,
-            "--self-test",
-        ],
+        cmd,
         cwd=stage,
+        env=env,
         timeout=300.0,
     )
     try:
@@ -698,8 +721,9 @@ def main(argv: list[str]) -> int:
 
     try:
         log_step("Staging source files and Python 3.15 uv environment")
-        for name in ("dusky_main.py", "dusky_hardware.py", "dusky_trigger.py", "dusky_verify.sh", "README.md"):
+        for name in ("dusky_main.py", "dusky_hardware.py", "dusky_trigger.py", "tui_granite.py", "dusky_verify.sh", "README.md"):
             shutil.copy2(SOURCE_DIR / name, stage / name)
+        (stage / "tui_granite.py").chmod(0o755)
         shutil.copytree(SOURCE_DIR / "worker", stage / "worker", ignore=shutil.ignore_patterns("build"))
         shutil.copytree(SOURCE_DIR / "indicator", stage / "indicator", ignore=shutil.ignore_patterns("target"))
 
@@ -714,24 +738,24 @@ def main(argv: list[str]) -> int:
         if idle_timeout < 0:
             raise InstallError("--idle-timeout must be non-negative")
 
-        gpu_device = (
+        gpu_device = normalize_gpu_device_pref(
             args.gpu_device
             if args.gpu_device is not None
             else previous.get("gpu_device")
         )
-        if gpu_device == "auto":
-            gpu_device = None
+        raw_capture = (
+            previous.get("capture_target")
+            if args.input_device is None
+            else ("" if args.input_device == "auto" else args.input_device)
+        )
+        capture_target = str(raw_capture or "").strip()
 
         config: JsonObject = {
             "schema_version": SCHEMA_VERSION,
             "backend": backend,
             "model_path": str(model_path),
-            "gpu_device": gpu_device,
-            "capture_target": (
-                previous.get("capture_target")
-                if args.input_device is None
-                else (None if args.input_device == "auto" else args.input_device)
-            ),
+            "gpu_device": gpu_device or "auto",
+            "capture_target": capture_target,
             "state_dir": str(
                 Path(args.state_dir or previous.get("state_dir", DEFAULT_STATE_DIR)).expanduser().resolve()
             ),
@@ -748,10 +772,17 @@ def main(argv: list[str]) -> int:
         self_test: JsonObject = {"cpu": cpu_report}
 
         gpu_verified = False
-        if backend != "cpu" and has_vulkan_gpu(gpus):
+        eff_backend, target_gpu, vk_files, _ = resolve_worker_target(config, gpus=gpus)
+        if eff_backend == "gpu":
             log_step("Running Granite Vulkan GPU self-test")
             try:
-                self_test["gpu"] = verify_worker(stage, cfg_path, "gpu")
+                self_test["gpu"] = verify_worker(
+                    stage,
+                    cfg_path,
+                    "gpu",
+                    gpu_device=target_gpu["pci_id"] if target_gpu else gpu_device,
+                    vk_driver_files=vk_files,
+                )
                 gpu_verified = True
             except (InstallError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 if backend == "gpu":
