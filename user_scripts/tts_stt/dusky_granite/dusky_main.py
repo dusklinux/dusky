@@ -50,6 +50,20 @@ logging.basicConfig(
 )
 LOG = logging.getLogger("dusky")
 
+
+def _log_thread_exception(args: threading.ExceptHookArgs) -> None:
+    if issubclass(args.exc_type, SystemExit):
+        return
+    name = args.thread.name if args.thread else "?"
+    LOG.critical(
+        "Unhandled exception in thread %s",
+        name,
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+
+threading.excepthook = _log_thread_exception
+
 APP_DIR = Path(os.environ.get("DUSKY_APP_DIR", Path(__file__).resolve().parent))
 CONFIG_PATH = Path(os.environ.get("DUSKY_CONFIG", APP_DIR / "config.json"))
 
@@ -665,10 +679,14 @@ class RecordingSession:
                         "Dusky STT",
                         "-t",
                         "3500",
+                        "-h",
+                        "string:x-canonical-private-synchronous:dusky_stt",
                         "--",
                         title,
                         html.escape(text[:220]),
                     ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     check=True,
                     timeout=5,
                 )

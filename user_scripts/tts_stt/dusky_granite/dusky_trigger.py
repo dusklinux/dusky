@@ -126,6 +126,15 @@ def runtime_log() -> Path:
     return Path(state).expanduser() / "runtime.log"
 
 
+def rotate_runtime_log(log: Path, max_bytes: int = 2 * 1024 * 1024) -> None:
+    """Keep runtime.log bounded by rotating to .log.1 before daemon launch."""
+    try:
+        if log.stat().st_size > max_bytes:
+            os.replace(log, log.with_name(f"{log.name}.1"))
+    except OSError:
+        pass
+
+
 def ensure_running() -> None:
     if runtime_available():
         return
@@ -150,12 +159,24 @@ def ensure_running() -> None:
                     app = app_dir()
                     log = runtime_log()
                     log.parent.mkdir(parents=True, exist_ok=True)
+                    rotate_runtime_log(log)
                     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
                     env.pop("NOTIFY_SOCKET", None)
                     env.pop("WATCHDOG_USEC", None)
                     with log.open("ab") as output:
                         child = subprocess.Popen(
-                            [str(app / ".venv/bin/python"), str(app / "dusky_main.py"), "--config", str(config)],
+                            [
+                                str(app / ".venv/bin/python"),
+                                "-B",
+                                "-s",
+                                "-S",
+                                "-X",
+                                "utf8",
+                                "-u",
+                                str(app / "dusky_main.py"),
+                                "--config",
+                                str(config),
+                            ],
                             cwd=app,
                             env=env,
                             stdin=subprocess.DEVNULL,

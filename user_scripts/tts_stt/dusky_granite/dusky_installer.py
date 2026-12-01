@@ -598,7 +598,7 @@ def install_entrypoints() -> None:
     log_step("Installing on-demand entry points")
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     for name, command in (
-        ("dusky_trigger", 'exec "$app_dir/.venv/bin/python" "$app_dir/dusky_trigger.py" "$@"'),
+        ("dusky_trigger", 'exec "$app_dir/.venv/bin/python" -B -s -S -X utf8 "$app_dir/dusky_trigger.py" "$@"'),
         ("dusky_verify", 'exec bash "$app_dir/dusky_verify.sh" "$@"'),
     ):
         target = BIN_DIR / name

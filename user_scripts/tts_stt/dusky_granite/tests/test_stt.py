@@ -240,6 +240,7 @@ class InstallerTests(unittest.TestCase):
             text = (root / "bin/dusky_trigger").read_text(encoding="utf-8")
             self.assertIn("export DUSKY_APP_DIR=", text)
             self.assertIn("'"+str(app)+"'", text)
+            self.assertIn("-B -s -S -X utf8", text)
 
 
 class RecordingTests(unittest.TestCase):
@@ -778,6 +779,33 @@ class TriggerTests(unittest.TestCase):
             wait_be.assert_called_once_with(20.0, pid=45735)
             self.assertTrue(switched["ok"])
             self.assertEqual(json.loads(cfg.read_text(encoding="utf-8"))["backend"], "gpu")
+
+    def test_runtime_log_rotation_and_synchronous_notification(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            log = root / "runtime.log"
+            log.write_bytes(b"a" * 32)
+            trigger.rotate_runtime_log(log, max_bytes=64)
+            self.assertTrue(log.exists())
+            self.assertFalse((root / "runtime.log.1").exists())
+
+            log.write_bytes(b"b" * 128)
+            trigger.rotate_runtime_log(log, max_bytes=64)
+            self.assertFalse(log.exists())
+            self.assertEqual((root / "runtime.log.1").read_bytes(), b"b" * 128)
+
+            daemon = SimpleNamespace(
+                config={"state_dir": str(root), "notifications": True},
+                worker=SimpleNamespace(actual_backend="cpu"),
+                _lock=threading.RLock(),
+                state="idle",
+            )
+            sess = main.RecordingSession(daemon)
+            with patch.object(main.subprocess, "run") as notify:
+                sess._notify("Copied transcription", "Hello world")
+            notify.assert_called_once()
+            cmd = notify.call_args.args[0]
+            self.assertIn("string:x-canonical-private-synchronous:dusky_stt", cmd)
 
 
 if __name__ == "__main__":
