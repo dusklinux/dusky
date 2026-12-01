@@ -1,6 +1,6 @@
 [package]
-name = "dusky-rec-indicator"
-version = "2.0.0"
+name = "dusky_rec_indicator"
+version = "3.0.0"
 edition = "2024"
 
 [dependencies]

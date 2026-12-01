@@ -108,8 +108,8 @@ fn primary_card() -> Option<std::path::PathBuf> {
 }
 
 fn configure_renderer() {
-    // Match the tray/wallpaper's display GPU choice, using Wayland EGL.
-    // All environment changes happen before GTK or background threads start.
+    // Match the compositor's display GPU choice using Wayland EGL so GTK4 never
+    // probes Vulkan or wakes a D3-suspended discrete GPU.
     unsafe {
         env::set_var("GDK_BACKEND", "wayland");
         if env::var_os("GSK_RENDERER").is_none() {
@@ -158,8 +158,9 @@ fn configure_renderer() {
 fn main() {
     configure_renderer();
     let session = env::args().nth(1).unwrap_or_default();
+    let owner = session.clone();
     let runtime = env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR unset");
-    let path = CString::new(format!("{runtime}/dusky-stt/control.sock")).unwrap();
+    let path = CString::new(format!("{runtime}/dusky_stt/control.sock")).unwrap();
     let (commands, command_rx) = mpsc::channel::<&'static str>();
     let (status_tx, statuses) = mpsc::channel();
     thread::spawn(move || {
@@ -180,8 +181,7 @@ fn main() {
         .application_id("org.dusky.SttIndicator")
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
-    let owner = env::args().nth(1).unwrap_or_default();
-    let statuses = std::cell::RefCell::new(Some(statuses));
+    let statuses = RefCell::new(Some(statuses));
     app.connect_activate(move |app| {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
@@ -192,7 +192,7 @@ fn main() {
         let css = gtk::CssProvider::new();
         css.load_from_string(
             r#"
-            .dusky-pill {
+            .dusky_pill {
                 background: alpha(@theme_bg_color, 0.96);
                 border: 1px solid alpha(@theme_fg_color, 0.14);
                 border-radius: 28px;
@@ -200,21 +200,21 @@ fn main() {
                 box-shadow: 0 4px 12px alpha(black, 0.18);
                 color: @theme_fg_color;
             }
-            .dusky-pill label { font-family: sans-serif; font-size: 13px; }
-            .dusky-state { font-weight: 700; letter-spacing: 1px; }
-            .dusky-clock { font-weight: 500; opacity: 0.65; }
-            .dusky-dot { color: @theme_selected_bg_color; font-size: 15px; }
-            .dusky-wave { color: @theme_selected_bg_color; }
-            .dusky-pill button {
+            .dusky_pill label { font-family: sans-serif; font-size: 13px; }
+            .dusky_state { font-weight: 700; letter-spacing: 1px; }
+            .dusky_clock { font-weight: 500; opacity: 0.65; }
+            .dusky_dot { color: @theme_selected_bg_color; font-size: 15px; }
+            .dusky_wave { color: @theme_selected_bg_color; }
+            .dusky_pill button {
                 background: alpha(@theme_fg_color, 0.07);
                 border: none; border-radius: 18px;
                 box-shadow: none; min-height: 32px; min-width: 32px;
                 padding: 0; color: @theme_fg_color;
                 transition: background 120ms ease;
             }
-            .dusky-pill button:hover { background: alpha(@theme_fg_color, 0.16); }
-            .dusky-pill button.stop { background: alpha(@theme_selected_bg_color, 0.22); }
-            .dusky-pill button.stop:hover { background: alpha(@theme_selected_bg_color, 0.4); }
+            .dusky_pill button:hover { background: alpha(@theme_fg_color, 0.16); }
+            .dusky_pill button.stop { background: alpha(@theme_selected_bg_color, 0.22); }
+            .dusky_pill button.stop:hover { background: alpha(@theme_selected_bg_color, 0.4); }
         "#,
         );
         gtk::style_context_add_provider_for_display(
@@ -222,42 +222,41 @@ fn main() {
             &css,
             gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        // gtk.css uses USER priority and can repaint window.background.
-        // Keep only this surface's transparency above that generic rule;
-        // the pill's colors and controls continue to use the user's theme.
         let surface_css = gtk::CssProvider::new();
         surface_css
-            .load_from_string("window.dusky-shell { background: transparent; box-shadow: none; }");
+            .load_from_string("window.dusky_shell { background: transparent; box-shadow: none; }");
         gtk::style_context_add_provider_for_display(
             &gtk::prelude::WidgetExt::display(&window),
             &surface_css,
             gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
         );
-        window.add_css_class("dusky-shell");
+        window.add_css_class("dusky_shell");
         window.init_layer_shell();
-        window.set_namespace(Some("dusky-stt"));
+        window.set_namespace(Some("dusky_stt"));
         window.set_layer(Layer::Overlay);
         window.set_keyboard_mode(KeyboardMode::None);
         window.set_anchor(Edge::Bottom, true);
         window.set_margin(Edge::Bottom, 56);
+
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.add_css_class("dusky-pill");
+        row.add_css_class("dusky_pill");
         row.set_margin_top(8);
         row.set_margin_bottom(8);
         row.set_margin_start(8);
         row.set_margin_end(8);
         let dot = gtk::Label::new(Some("●"));
-        dot.add_css_class("dusky-dot");
+        dot.add_css_class("dusky_dot");
         let label = gtk::Label::new(Some("STARTING"));
-        label.add_css_class("dusky-state");
+        label.add_css_class("dusky_state");
         let clock = gtk::Label::new(Some("00:00"));
-        clock.add_css_class("dusky-clock");
+        clock.add_css_class("dusky_clock");
         clock.set_width_chars(5);
         let level = gtk::DrawingArea::new();
-        level.add_css_class("dusky-wave");
+        level.add_css_class("dusky_wave");
         level.set_content_width(108);
         level.set_content_height(30);
         level.set_tooltip_text(Some("Microphone level"));
+
         let history = Rc::new(RefCell::new(([0.0_f64; 18], [0.0_f64; 18])));
         let bars = history.clone();
         let processing = Rc::new(std::cell::Cell::new(false));
@@ -291,9 +290,9 @@ fn main() {
                 let _ = cr.stroke();
             }
         });
+
         let pause = gtk::Button::with_label("Ⅱ");
         pause.set_sensitive(false);
-        pause.set_tooltip_text(Some("Pause recording"));
         let stop = gtk::Button::with_label("■");
         stop.add_css_class("stop");
         stop.set_tooltip_text(Some("Stop and transcribe"));
@@ -304,6 +303,7 @@ fn main() {
         row.append(&pause);
         row.append(&stop);
         window.set_child(Some(&row));
+
         let tx = commands.clone();
         pause.connect_clicked(move |_| {
             let _ = tx.send("pause");
@@ -312,6 +312,7 @@ fn main() {
         stop.connect_clicked(move |_| {
             let _ = tx.send("stop");
         });
+
         let rx = statuses.borrow_mut().take().expect("single activation");
         let weak = window.downgrade();
         let owner = owner.clone();
@@ -412,8 +413,6 @@ fn main() {
             }
             {
                 let mut bars = history.borrow_mut();
-                // A model call is indivisible. Animate activity until measured
-                // block progress arrives, and during final result publication.
                 if indeterminate.get() {
                     let phase = animation_start.elapsed().as_secs_f64() * 4.0;
                     for i in 0..18 {
