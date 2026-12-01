@@ -628,10 +628,10 @@ hl.bind(
     { description = "TTS VC" }
 )
 
--- English dictation (Moonshine CPU)
+-- English dictation (Granite Speech)
 hl.bind(
     "SUPER + I",
-    hl.dsp.exec_cmd(dusky_scripts .. "tts_stt/dusky_parakeet/dusky_trigger.py --push"),
+    hl.dsp.exec_cmd(dusky_scripts .. "tts_stt/dusky_granite/dusky_trigger.py --toggle"),
     { description = "STT English to clipboard" }
 )
 

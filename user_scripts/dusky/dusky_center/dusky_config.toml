@@ -4476,7 +4476,7 @@ description = ""
 [[pages.layout.items]]
 type = "button"
 [pages.layout.items.properties]
-title = "Dusky STT (Parakeet)"
+title = "Dusky STT (Granite)"
 button_text = "Install"
 description = "Supports Nvidia, AMD, CPU"
 icon = "microphone-sensitivity-high-symbolic"
@@ -4484,7 +4484,7 @@ icon = "microphone-sensitivity-high-symbolic"
 style = "suggested"
 [pages.layout.items.on_press]
 type = "exec"
-command = "kitty --class dusky_installer.py --hold sh -c \"python3 $HOME/user_scripts/tts_stt/dusky_parakeet/dusky_installer.py\""
+command = "kitty --class dusky_installer.py --hold sh -c \"python3 $HOME/user_scripts/tts_stt/dusky_granite/dusky_installer.py\""
 
 
 

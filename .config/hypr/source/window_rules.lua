@@ -1027,7 +1027,7 @@ hl.window_rule({
     size = {876, 601}
 })
 
---- parakeet Setup ---
+--- Dusky Granite Setup ---
 hl.window_rule({
     name = "dusky_installer.py",
     match = { class = "^(dusky_installer.py)$" },
