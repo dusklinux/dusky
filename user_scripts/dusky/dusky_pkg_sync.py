@@ -314,6 +314,20 @@ def _urlopen_with_retry(
     raise last_exc
 
 
+def _cache_bust(url: str) -> str:
+    """Append a unique query parameter so CDNs never serve stale package bytes."""
+    nonce = f"{int(time.time())}_{secrets.token_hex(4)}"
+    parsed = urllib.parse.urlsplit(url)
+    query = urllib.parse.urlencode([*urllib.parse.parse_qsl(parsed.query), ("cb", nonce)])
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, ""))
+
+
+NO_CACHE_HEADERS = {
+    "Cache-Control": "no-cache, no-store, max-age=0",
+    "Pragma": "no-cache",
+}
+
+
 def fetch_manifest(
     repo_url: str,
     *,
@@ -328,14 +342,8 @@ def fetch_manifest(
     }
 
     if bypass_cache:
-        nonce = f"{int(time.time())}_{secrets.token_hex(4)}"
-        parsed = urllib.parse.urlsplit(base_manifest)
-        query = urllib.parse.urlencode({"cb": nonce})
-        manifest_url = urllib.parse.urlunsplit(
-            (parsed.scheme, parsed.netloc, parsed.path, query, "")
-        )
-        headers["Cache-Control"] = "no-cache, no-store, max-age=0"
-        headers["Pragma"] = "no-cache"
+        manifest_url = _cache_bust(base_manifest)
+        headers.update(NO_CACHE_HEADERS)
     else:
         manifest_url = base_manifest
 
@@ -645,7 +653,10 @@ def _stream_single_package(
     ui: ConsoleUI,
     on_chunk: Callable[[int], None],
 ) -> Path:
-    url = f"{repo_url.rstrip('/')}/{plan.filename.lstrip('/')}"
+    # Package archives must bypass the CDN cache too: a fresh manifest can point
+    # to a rebuilt archive whose old bytes are still cached under the plain URL,
+    # which would otherwise fail the size/SHA-256 verification below.
+    url = _cache_bust(f"{repo_url.rstrip('/')}/{plan.filename.lstrip('/')}")
     safe_name = PurePosixPath(plan.filename).name
     dest_path = staging_dir / safe_name
     part_path = staging_dir / f".{safe_name}.part"
@@ -655,7 +666,10 @@ def _stream_single_package(
         raise ManifestError(f"Path traversal blocked for {plan.filename!r}")
 
     ui.debug(f"Downloading {url} -> {part_path}")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, **NO_CACHE_HEADERS},
+    )
 
     try:
         with (
