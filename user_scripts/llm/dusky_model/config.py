@@ -352,6 +352,7 @@ class AudioConfig:
     latency_ms: int = 32
     duplex_mode: str = "auto"
     listen_mode: str = "vad"
+    ptt_indicator: bool = True
     post_playback_guard_ms: int = 350
 
 
@@ -582,6 +583,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
             latency_ms=_as_int(sec_audio.get("latency_ms", 32), "audio.latency_ms", minimum=8, maximum=250),
             duplex_mode=_as_choice(sec_audio.get("duplex_mode", "auto"), "audio.duplex_mode", _VALID_DUPLEX),
             listen_mode=_as_choice(sec_audio.get("listen_mode", "vad"), "audio.listen_mode", _VALID_LISTEN_MODES),
+            ptt_indicator=_as_bool(sec_audio.get("ptt_indicator", True), "audio.ptt_indicator"),
             post_playback_guard_ms=_as_int(
                 sec_audio.get("post_playback_guard_ms", 350), "audio.post_playback_guard_ms", minimum=0
             ),
@@ -750,6 +752,8 @@ latency_ms = 32
 duplex_mode = "auto"
 # "vad" (hands-free voice activity detection) or "ptt" (push-to-talk via ptt-start / ptt-stop / ptt-toggle)
 listen_mode = "vad"
+# Blinking top-right recording dot indicator (uses dusky-recorder mako styling) while Push-to-Talk is active
+ptt_indicator = true
 post_playback_guard_ms = 350
 
 [vad]

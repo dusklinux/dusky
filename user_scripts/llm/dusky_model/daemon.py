@@ -16,8 +16,10 @@ import json
 import logging
 import os
 import selectors
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -120,6 +122,163 @@ def setup_logging(level_name: str) -> None:
 # === Queue-Coupled Voice Pipeline ===
 
 
+class _PttIndicator:
+    """Blinking top-right recording dot indicator matching dusky_recorder (mako app-name=dusky-recorder)."""
+
+    def __init__(self, *, enabled: bool = True) -> None:
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._enabled = enabled
+        self._active = False
+        self._shutdown = False
+        self._gen = 0
+        self._notif_id = 0
+        self._thread: threading.Thread | None = None
+        self._notify_send = shutil.which("notify-send")
+        self._busctl = shutil.which("busctl")
+
+    def start(self) -> None:
+        with self._lock:
+            if not self._enabled or self._shutdown or not self._notify_send:
+                return
+            self._active = True
+            self._gen += 1
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="ptt-indicator", daemon=True)
+                self._thread.start()
+            self._wake.set()
+
+    def stop(self) -> None:
+        with self._lock:
+            if not self._active and self._notif_id == 0:
+                return
+            self._active = False
+            self._gen += 1
+            self._wake.set()
+
+    def set_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._enabled = enabled
+            if not enabled:
+                self._active = False
+                self._gen += 1
+                self._wake.set()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._active = False
+            self._shutdown = True
+            self._gen += 1
+            self._wake.set()
+            thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3.0)
+
+    def _close_notif(self, notif_id: int) -> None:
+        if notif_id <= 0 or not self._busctl:
+            return
+        try:
+            subprocess.run(
+                [
+                    self._busctl,
+                    "--user",
+                    "--timeout=1",
+                    "call",
+                    "org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                    "CloseNotification",
+                    "u",
+                    str(notif_id),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2.0,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        symbol = ""
+        while True:
+            with self._lock:
+                active = self._active
+                shutdown = self._shutdown
+                gen = self._gen
+                cur_id = self._notif_id
+
+            if not active:
+                if cur_id > 0:
+                    self._close_notif(cur_id)
+                    with self._lock:
+                        if self._notif_id == cur_id:
+                            self._notif_id = 0
+                symbol = ""
+                if shutdown:
+                    return
+                with self._lock:
+                    if self._active or self._shutdown or self._gen != gen:
+                        continue
+                    self._wake.clear()
+                self._wake.wait()
+                continue
+
+            next_id = 0
+            try:
+                res = subprocess.run(
+                    [
+                        self._notify_send,
+                        "-p",
+                        "-r",
+                        str(cur_id),
+                        "-a",
+                        "dusky-recorder",
+                        "-t",
+                        "0",
+                        symbol,
+                        "",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    raw = res.stdout.strip()
+                    if raw.isdigit():
+                        parsed = int(raw)
+                        if 1 <= parsed <= 9_999_999_999:
+                            next_id = parsed
+            except Exception:
+                next_id = 0
+
+            if next_id <= 0:
+                self._wake.wait(timeout=1.0)
+                with self._lock:
+                    if self._gen == gen:
+                        self._wake.clear()
+                continue
+
+            stale = False
+            with self._lock:
+                if not self._active or self._shutdown or self._gen != gen:
+                    stale = True
+                    if self._notif_id == cur_id:
+                        self._notif_id = 0
+                else:
+                    self._notif_id = next_id
+            if stale:
+                self._close_notif(next_id)
+                continue
+
+            symbol = " " if symbol == "" else ""
+            self._wake.wait(timeout=1.0)
+            with self._lock:
+                if self._gen == gen:
+                    self._wake.clear()
+
+
 class VoicePipeline:
     """Active voice conversation session connecting PipeWire, VAD/PTT, Granite STT, llama-server, and Phonon TTS."""
 
@@ -137,6 +296,7 @@ class VoicePipeline:
         self._paused_event = threading.Event()
         self._response_playing = threading.Event()
         self._ptt_active = threading.Event()
+        self._ptt_indicator = _PttIndicator(enabled=cfg.audio.ptt_indicator)
         self._cancel_scope = CancelScope()
         self._speculative_turns = SpeculativeTurnTracker(
             unanswered_reopen_ms=max(cfg.vad.speculative_reopen_ms, 2000)
@@ -269,6 +429,7 @@ class VoicePipeline:
 
     def _handle_ptt_auto_stop(self) -> None:
         self._ptt_active.clear()
+        self._ptt_indicator.stop()
         self.touch_activity()
 
     def ptt_start(self) -> bool:
@@ -294,6 +455,7 @@ class VoicePipeline:
         # Ordering invariant: enqueue AudioControl("ptt_start") BEFORE opening capture gate.
         self._audio_ch.put_control(AudioControl("ptt_start", cancel_generation=gen))
         self._ptt_active.set()
+        self._ptt_indicator.start()
         return True
 
     def ptt_stop(self) -> bool:
@@ -302,6 +464,7 @@ class VoicePipeline:
             return False
         # Ordering invariant: close capture gate BEFORE enqueueing AudioControl("ptt_stop").
         self._ptt_active.clear()
+        self._ptt_indicator.stop()
         self._audio_ch.put_control(AudioControl("ptt_stop"))
         self.touch_activity()
         return True
@@ -331,6 +494,7 @@ class VoicePipeline:
             logger.info("Voice session resumed")
             return False
         self._ptt_active.clear()
+        self._ptt_indicator.stop()
         self._paused_event.set()
         self._audio_ch.put_control(AudioControl("mute"))
         logger.info("Voice session paused")
@@ -338,6 +502,7 @@ class VoicePipeline:
 
     def reset_conversation(self) -> None:
         self._ptt_active.clear()
+        self._ptt_indicator.stop()
         self._cancel_scope.cancel()
         self._llm.abort_active()
         self._tts.stop_playback()
@@ -350,8 +515,10 @@ class VoicePipeline:
         logger.info("Conversation history and session turn state reset")
 
     def update_config(self, cfg: DuskyConfig) -> None:
+        self._ptt_indicator.set_enabled(cfg.audio.ptt_indicator)
         if cfg.audio.listen_mode != "ptt":
             self._ptt_active.clear()
+            self._ptt_indicator.stop()
         self._cfg = cfg
         self._capture.update_config(cfg)
         self._audio_ch.put_control(AudioControl("config", cfg))
@@ -364,6 +531,7 @@ class VoicePipeline:
             return
         logger.info("Stopping voice pipeline...")
         self._ptt_active.clear()
+        self._ptt_indicator.shutdown()
         self._stop_event.set()
         self._cancel_scope.cancel()
         self._llm.abort_active()
