@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Configuration schema, validation, atomic TOML updates, XDG paths, and passive hardware discovery.
+"""Configuration schema, validation, atomic TOML updates, XDG paths, OFD locks, and passive hardware discovery.
 
 Python 3.15+ stdlib only. Zero hardcoded usernames, home directories, or machine identifiers.
 """
@@ -7,10 +7,13 @@ Python 3.15+ stdlib only. Zero hardcoded usernames, home directories, or machine
 from __future__ import annotations
 
 import argparse
+import errno
+import fcntl
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
@@ -35,15 +38,20 @@ _VENDOR_NAMES = {
 }
 
 _SW_VULKAN_ICDS = ("lvp", "lavapipe", "swiftshader", "virtio")
+_VULKAN_ICD_DIRS = (Path("/etc/vulkan/icd.d"), Path("/usr/share/vulkan/icd.d"))
 
 _VALID_BACKENDS = frozenset({"auto", "gpu", "cpu"})
 _VALID_FLASH_ATTN = frozenset({"auto", "on", "off"})
 _VALID_KV_TYPES = frozenset({"f16", "q8_0", "q4_0"})
-_VALID_LOAD_MODES = frozenset({"auto", "none", "mmap", "mlock", "dio"})
+_VALID_LOAD_MODES = frozenset({"auto", "none", "mmap", "mlock", "mmap+mlock", "dio"})
 _VALID_REASONING = frozenset({"none", "low", "medium", "high"})
 _VALID_DUPLEX = frozenset({"auto", "full", "half"})
 _VALID_VAD_ENGINES = frozenset({"auto", "silero", "energy"})
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
+
+# Linux LP64 (x86_64 / aarch64) struct flock:
+# short l_type, short l_whence, [4B pad], int64 l_start, int64 l_len, int32 l_pid, [4B tail pad] = 32 bytes.
+_FLOCK_FMT = "hhqqi0q"
 
 
 # === Runtime XDG & Application Path Discovery ===
@@ -128,6 +136,10 @@ def llama_server_bin() -> Path:
     return data_dir() / "bin" / "llama-server"
 
 
+def llama_build_stamp_path() -> Path:
+    return data_dir() / ".llama_build_stamp"
+
+
 def silero_model_path() -> Path:
     return data_dir() / "models" / "silero_vad.onnx"
 
@@ -162,6 +174,72 @@ def granite_state_dir() -> Path:
 
 def phonon_socket_path() -> Path:
     return xdg_runtime_dir() / "dusky_phonon" / "control.sock"
+
+
+# === Linux Open File Description (OFD) Daemon Lock & Lock-Free Probe ===
+
+
+def acquire_daemon_lock(lock_file: Path | None = None) -> int:
+    """Acquire an exclusive F_OFD_SETLK write lock on daemon.lock and record our PID."""
+    target = daemon_lock_path() if lock_file is None else lock_file
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(target, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    flock_req = struct.pack(_FLOCK_FMT, fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+    try:
+        fcntl.fcntl(fd, fcntl.F_OFD_SETLK, flock_req)
+    except OSError as exc:
+        os.close(fd)
+        if exc.errno in (errno.EAGAIN, errno.EACCES):
+            raise RuntimeError(f"Another dusky_model daemon already holds {target}") from None
+        raise
+    try:
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def release_daemon_lock(fd: int | None) -> None:
+    """Release and close the OFD lock fd without unlinking daemon.lock (avoids inode races)."""
+    if fd is None:
+        return
+    try:
+        unlock_req = struct.pack(_FLOCK_FMT, fcntl.F_UNLCK, os.SEEK_SET, 0, 0, 0)
+        fcntl.fcntl(fd, fcntl.F_OFD_SETLK, unlock_req)
+    except OSError:
+        pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def probe_daemon_lock(lock_file: Path | None = None) -> tuple[bool, int | None]:
+    """Query daemon liveness via lock-free F_OFD_GETLK (never acquires a lock or wakes control.sock)."""
+    target = daemon_lock_path() if lock_file is None else lock_file
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False, None
+    try:
+        query = struct.pack(_FLOCK_FMT, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+        res = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, query)
+        l_type, _, _, _, _ = struct.unpack(_FLOCK_FMT, res)
+        if l_type == fcntl.F_UNLCK:
+            return False, None
+        try:
+            raw = os.pread(fd, 32, 0).decode("ascii", errors="replace").strip()
+            pid = int(raw) if raw.isdigit() else None
+        except OSError:
+            pid = None
+        return True, pid
+    except OSError:
+        return False, None
+    finally:
+        os.close(fd)
 
 
 # === File Utilities & GGUF Verification ===
@@ -564,6 +642,12 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
         raise ValueError("audio.sample_rate must be 16000 to match Silero VAD and dusky_granite")
     if cfg.tts.first_chunk_min_chars > cfg.tts.max_chunk_chars:
         raise ValueError("tts.first_chunk_min_chars cannot exceed tts.max_chunk_chars")
+    if cfg.llama.ubatch_size > cfg.llama.batch_size:
+        raise ValueError("llama.ubatch_size cannot exceed llama.batch_size")
+    if cfg.llama.batch_size > cfg.llama.ctx_size:
+        raise ValueError("llama.batch_size cannot exceed llama.ctx_size")
+    if cfg.vad.threshold > cfg.vad.confident_threshold:
+        raise ValueError("vad.threshold cannot exceed vad.confident_threshold")
     return cfg
 
 
@@ -627,7 +711,7 @@ ubatch_size = 256
 flash_attn = "auto"
 # "f16" | "q8_0" | "q4_0"
 kv_cache_type = "q8_0"
-# "auto" | "none" | "mmap" | "mlock" | "dio"
+# "auto" | "none" | "mmap" | "mlock" | "mmap+mlock" | "dio"
 load_mode = "auto"
 host = "127.0.0.1"
 # 0 selects an ephemeral loopback port automatically
@@ -659,7 +743,7 @@ duplex_mode = "auto"
 post_playback_guard_ms = 350
 
 [vad]
-# "auto" (Silero ONNX via python-onnxruntime or libdusky_vad.so, falling back to stdlib DSP)
+# "auto" (Silero ONNX via libdusky_vad.so or python-onnxruntime, falling back to stdlib DSP)
 engine = "auto"
 model_path = ""
 threshold = 0.55
@@ -701,7 +785,7 @@ def _find_toml_value_end(lines: list[str], start_idx: int, limit_idx: int) -> in
     _, _, rhs = lines[start_idx].partition("=")
     rhs = rhs.lstrip()
 
-    # Multiline basic (\"\"\") or literal (''') string
+    # Multiline basic (""") or literal (''') string
     for delim in ('"""', "'''"):
         if rhs.startswith(delim):
             cur = rhs[3:]
@@ -765,26 +849,43 @@ def update_config_values(
     lines = text.splitlines()
 
     sec_re = re.compile(r"^\s*\[([A-Za-z0-9_.-]+)\]\s*(?:#.*)?$")
+    any_key_re = re.compile(r"^\s*[A-Za-z0-9_.-]+\s*=")
+
     for (section, key), value in updates.items():
         rendered = f"{key} = {_toml_literal(value)}"
-        key_re = re.compile(rf"^(\s*){re.escape(key)}\s*=.*$")
-        in_section = False
+        key_re = re.compile(rf"^\s*{re.escape(key)}\s*=")
+
         sec_start = -1
         sec_end = len(lines)
-        match_idx = -1
-
-        for idx, line in enumerate(lines):
+        idx = 0
+        while idx < len(lines):
+            line = lines[idx]
             m_sec = sec_re.match(line)
             if m_sec:
-                if in_section:
+                if sec_start >= 0:
                     sec_end = idx
                     break
                 if m_sec.group(1) == section:
-                    in_section = True
                     sec_start = idx
+                idx += 1
                 continue
-            if in_section and match_idx < 0 and key_re.match(line):
-                match_idx = idx
+            if any_key_re.match(line):
+                idx = _find_toml_value_end(lines, idx, len(lines)) + 1
+                continue
+            idx += 1
+
+        match_idx = -1
+        if sec_start >= 0:
+            idx = sec_start + 1
+            while idx < sec_end:
+                line = lines[idx]
+                if key_re.match(line):
+                    match_idx = idx
+                    break
+                if any_key_re.match(line):
+                    idx = _find_toml_value_end(lines, idx, sec_end) + 1
+                    continue
+                idx += 1
 
         if match_idx >= 0:
             end_idx = _find_toml_value_end(lines, match_idx, sec_end)
@@ -922,7 +1023,7 @@ def _read_sysfs_text(path: Path) -> str:
 
 
 def _read_active_nvidia_vram_mib(pci_id: str) -> int | None:
-    """Query nvidia-smi ONLY when the GPU is already awake (runtime_status == 'active')."""
+    """Query nvidia-smi ONLY when explicitly requested and the GPU is already awake."""
     if not shutil.which("nvidia-smi"):
         return None
     try:
@@ -943,7 +1044,42 @@ def _read_active_nvidia_vram_mib(pci_id: str) -> int | None:
         return None
 
 
-def detect_gpus() -> list[dict[str, Any]]:
+def _discover_hardware_vulkan_icds() -> list[Path]:
+    """Return 64-bit hardware Vulkan ICD JSON files, honoring /etc over /usr/share precedence."""
+    by_name: dict[str, Path] = {}
+    for directory in _VULKAN_ICD_DIRS:
+        if not directory.is_dir():
+            continue
+        for entry in sorted(directory.glob("*.json")):
+            low = entry.name.lower()
+            if any(sw in low for sw in _SW_VULKAN_ICDS):
+                continue
+            # Exclude 32-bit multilib ICD manifests on 64-bit Arch Linux.
+            if ".i686." in low or low.endswith("i686.json"):
+                continue
+            by_name.setdefault(low, entry)
+    return [by_name[k] for k in sorted(by_name)]
+
+
+def _match_vulkan_icds(vendor: str, driver: str, icds: Sequence[Path]) -> list[str]:
+    if not driver or driver == "vfio-pci":
+        return []
+    if vendor == "nvidia":
+        if driver != "nvidia":
+            return []
+        return [str(p) for p in icds if "nvidia" in p.name.lower()]
+    if vendor == "intel":
+        if driver not in {"i915", "xe"}:
+            return []
+        return [str(p) for p in icds if "intel" in p.name.lower()]
+    if vendor == "amd":
+        if driver not in {"amdgpu", "radeon"}:
+            return []
+        return [str(p) for p in icds if "radeon" in p.name.lower() or "amd" in p.name.lower()]
+    return [str(p) for p in icds if vendor in p.name.lower()]
+
+
+def detect_gpus(*, query_vram: bool = False) -> list[dict[str, Any]]:
     """Passively enumerate PCI GPUs from sysfs without waking suspended dGPUs."""
     pci_root = Path("/sys/bus/pci/devices")
     if not pci_root.is_dir():
@@ -953,16 +1089,7 @@ def detect_gpus() -> list[dict[str, Any]]:
         Path(p).is_file()
         for p in ("/usr/lib/libcuda.so.1", "/usr/lib64/libcuda.so.1")
     )
-    vk_icd_dir = Path("/usr/share/vulkan/icd.d")
-    vk_icds = (
-        sorted(
-            p.name.lower()
-            for p in vk_icd_dir.glob("*.json")
-            if not any(sw in p.name.lower() for sw in _SW_VULKAN_ICDS)
-        )
-        if vk_icd_dir.is_dir()
-        else []
-    )
+    vk_icds = _discover_hardware_vulkan_icds()
 
     gpus: list[dict[str, Any]] = []
     for dev in sorted(pci_root.iterdir()):
@@ -981,24 +1108,26 @@ def detect_gpus() -> list[dict[str, Any]]:
         pci_full = dev.name
         pci_short = pci_full[5:] if pci_full.startswith("0000:") else pci_full
 
-        # Discrete vs integrated heuristic: 3D controller (0x0302) or NVIDIA/non-boot PCIe VGA.
-        is_dgpu = cls.startswith("0x0302") or (vendor == "nvidia") or (not boot_vga and vendor == "amd")
         vram_mib: int | None = None
         vram_sysfs = _read_sysfs_text(dev / "mem_info_vram_total")
         if vram_sysfs.isdigit():
             vram_mib = int(vram_sysfs) // (1024 * 1024)
-        elif vendor == "nvidia" and rt_status == "active":
+        elif query_vram and vendor == "nvidia" and rt_status == "active":
             vram_mib = _read_active_nvidia_vram_mib(pci_full)
 
+        # Discrete vs integrated classification:
+        # - 3D controllers (0x0302) and NVIDIA GPUs are discrete.
+        # - Intel iGPUs always reside on bus 00 (00:02.0); Arc dGPUs sit behind a PCIe bridge.
+        # - AMD dGPUs are either non-boot VGA or expose >= 4 GiB dedicated VRAM in sysfs.
+        is_dgpu = (
+            cls.startswith("0x0302")
+            or vendor == "nvidia"
+            or (vendor == "intel" and (not boot_vga or not pci_short.startswith("00:")))
+            or (vendor == "amd" and (not boot_vga or (vram_mib is not None and vram_mib >= 4096)))
+        )
+
         cuda_capable = vendor == "nvidia" and driver == "nvidia" and has_cuda_runtime
-        if vendor == "nvidia":
-            vulkan_capable = driver == "nvidia" and any("nvidia" in name for name in vk_icds)
-        elif vendor == "intel":
-            vulkan_capable = any("intel" in name for name in vk_icds)
-        elif vendor == "amd":
-            vulkan_capable = any("radeon" in name or "amd" in name for name in vk_icds)
-        else:
-            vulkan_capable = any(vendor in name for name in vk_icds)
+        matched_vk_icds = _match_vulkan_icds(vendor, driver, vk_icds)
 
         gpus.append(
             {
@@ -1012,14 +1141,37 @@ def detect_gpus() -> list[dict[str, Any]]:
                 "runtime_status": rt_status,
                 "vram_mib": vram_mib,
                 "cuda_capable": cuda_capable,
-                "vulkan_capable": vulkan_capable,
+                "vulkan_capable": bool(matched_vk_icds),
+                "vulkan_icd_files": matched_vk_icds,
             }
         )
     return gpus
 
 
+def read_llama_build_capabilities() -> tuple[bool | None, bool | None]:
+    """Passively inspect setup.sh's .llama_build_stamp for compiled (cuda, vulkan) support."""
+    if os.environ.get("DUSKY_LLAMA_SERVER_BIN"):
+        return None, None
+    stamp = llama_build_stamp_path()
+    try:
+        text = stamp.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, None
+    has_cuda: bool | None = None
+    has_vulkan: bool | None = None
+    for part in text.split("|"):
+        k, sep, v = part.partition("=")
+        if not sep:
+            continue
+        if k == "cuda" and v in {"0", "1"}:
+            has_cuda = v == "1"
+        elif k == "vulkan" and v in {"0", "1"}:
+            has_vulkan = v == "1"
+    return has_cuda, has_vulkan
+
+
 def gpu_runtime_status(gpus: list[dict[str, Any]] | None = None) -> str:
-    items = detect_gpus() if gpus is None else gpus
+    items = detect_gpus(query_vram=False) if gpus is None else gpus
     dgpus = [g for g in items if g["device_type"] == "dGPU"]
     if not dgpus:
         return "no_dgpu"
@@ -1048,7 +1200,7 @@ def resolve_llama_backend(
     gpus: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Resolve effective llama-server hardware target passively without waking dGPUs."""
-    detected = detect_gpus() if gpus is None else gpus
+    detected = detect_gpus(query_vram=False) if gpus is None else gpus
     pref = cfg.llama.backend
     gpu_pref = cfg.llama.gpu_device
 
@@ -1059,6 +1211,14 @@ def resolve_llama_backend(
             "gpu": None,
             "reason": "configured for CPU-only execution (zero-wake dGPU isolation)",
         }
+
+    built_cuda, built_vulkan = read_llama_build_capabilities()
+
+    def can_cuda(g: dict[str, Any]) -> bool:
+        return bool(g["cuda_capable"]) and built_cuda is not False
+
+    def can_vulkan(g: dict[str, Any]) -> bool:
+        return bool(g["vulkan_capable"]) and built_vulkan is not False
 
     target = match_gpu(detected, gpu_pref)
     if gpu_pref != "auto" and target is None:
@@ -1072,15 +1232,22 @@ def resolve_llama_backend(
     if target is None:
         # Prefer CUDA dGPU, then Vulkan dGPU, then Vulkan iGPU.
         for pred in (
-            lambda g: g["device_type"] == "dGPU" and g["cuda_capable"],
-            lambda g: g["device_type"] == "dGPU" and g["vulkan_capable"],
-            lambda g: g["vulkan_capable"],
+            lambda g: g["device_type"] == "dGPU" and can_cuda(g),
+            lambda g: g["device_type"] == "dGPU" and can_vulkan(g),
+            lambda g: can_vulkan(g),
         ):
             target = next((g for g in detected if pred(g)), None)
             if target is not None:
                 break
 
     if target is None:
+        if detected and (built_cuda is False or built_vulkan is False):
+            return {
+                "backend": "cpu",
+                "accelerator": "cpu",
+                "gpu": None,
+                "reason": "no GPU matches compiled llama-server backend(s); using CPU",
+            }
         return {
             "backend": "cpu",
             "accelerator": "cpu",
@@ -1088,13 +1255,13 @@ def resolve_llama_backend(
             "reason": "no CUDA or Vulkan-capable GPU detected; using CPU",
         }
 
-    accel = "cuda" if target["cuda_capable"] else ("vulkan" if target["vulkan_capable"] else "cpu")
+    accel = "cuda" if can_cuda(target) else ("vulkan" if can_vulkan(target) else "cpu")
     if accel == "cpu":
         return {
             "backend": "cpu",
             "accelerator": "cpu",
             "gpu": None,
-            "reason": f"GPU {target['pci_id']} lacks CUDA/Vulkan runtime; using CPU",
+            "reason": f"GPU {target['pci_id']} lacks matching CUDA/Vulkan runtime or build support; using CPU",
         }
 
     return {

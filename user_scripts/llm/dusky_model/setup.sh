@@ -153,17 +153,17 @@ verify_gguf_file() {
         mount_hint=" (${candidate} appears unmounted)"
       fi
     fi
-    die "${label} not found or not readable${mount_hint}:${path}"
+    die "${label} not found or not readable${mount_hint}: ${path}"
   fi
 
   if [[ ! -s "$path" ]]; then
-    die "${label} is empty (0 bytes):${path}"
+    die "${label} is empty (0 bytes): ${path}"
   fi
 
   local magic
   magic="$(LC_ALL=C od -An -tx1 -N4 -- "$path" | tr -d '[:space:]')"
   if [[ "$magic" != "47475546" ]]; then
-    die "${label} does not have a valid GGUF header (got 0x${magic:-empty}):${path}"
+    die "${label} does not have a valid GGUF header (got 0x${magic:-empty}): ${path}"
   fi
 }
 
@@ -236,7 +236,7 @@ find_ort_include_dir() {
 
 find_ort_lib() {
   local ort_lib=""
-  ort_lib="$(ldconfig -p 2>/dev/null | awk '/libonnxruntime\.so(\.[0-9]+)?[[:space:]]/ && !found { out =$NF; found = 1 } END { if (found) print out }')"
+  ort_lib="$(ldconfig -p 2>/dev/null | awk '/libonnxruntime\.so(\.[0-9]+)?[[:space:]]/ && !found { out = $NF; found = 1 } END { if (found) print out }')"
   if [[ -z "$ort_lib" && -r /usr/lib/libonnxruntime.so ]]; then
     ort_lib="/usr/lib/libonnxruntime.so"
   fi
@@ -304,13 +304,35 @@ detect_nvcc() {
   fi
 }
 
+detect_cuda_host_cxx() {
+  if [[ -n "${NVCC_CCBIN:-}" ]]; then
+    if [[ "$NVCC_CCBIN" == */* ]]; then
+      [[ -x "$NVCC_CCBIN" ]] && printf '%s\n' "$NVCC_CCBIN"
+    else
+      command -v "$NVCC_CCBIN" 2>/dev/null || true
+    fi
+    return 0
+  fi
+  # On rolling Arch Linux, /opt/cuda/bin/g++ tracks the GCC version supported by nvcc.
+  if [[ -x /opt/cuda/bin/g++ ]]; then
+    printf '%s\n' "/opt/cuda/bin/g++"
+  elif [[ -x /usr/bin/g++ ]]; then
+    printf '%s\n' "/usr/bin/g++"
+  else
+    command -v g++ 2>/dev/null || true
+  fi
+}
+
 has_vulkan_toolchain() {
   command -v glslc >/dev/null 2>&1 \
     && [[ -r /usr/include/vulkan/vulkan.h ]] \
-    && compgen -G "/usr/share/vulkan/icd.d/*.json" >/dev/null 2>&1
+    && (compgen -G "/etc/vulkan/icd.d/*.json" >/dev/null 2>&1 \
+        || compgen -G "/usr/share/vulkan/icd.d/*.json" >/dev/null 2>&1)
 }
 
 check_dependencies() {
+  source_cuda_env
+
   local missing_pkgs=()
   command -v git >/dev/null 2>&1 || missing_pkgs+=(git)
   command -v cmake >/dev/null 2>&1 || missing_pkgs+=(cmake)
@@ -332,15 +354,28 @@ check_dependencies() {
     missing_pkgs+=(openmp)
   fi
 
+  # CUDA builds require a GCC host compiler for nvcc (Arch uses /opt/cuda/bin/g++ or /usr/bin/g++).
+  local want_cuda_host=0
+  if [[ "$BUILD_BACKEND" == "cuda" || "$BUILD_BACKEND" == "both" ]]; then
+    [[ -n "$(detect_nvcc || true)" ]] && want_cuda_host=1
+  elif [[ "$BUILD_BACKEND" == "auto" ]]; then
+    if [[ -n "$(detect_nvcc || true)" ]] && detect_nvidia_pci; then
+      want_cuda_host=1
+    fi
+  fi
+  if [[ $want_cuda_host -eq 1 && -z "$(detect_cuda_host_cxx || true)" ]]; then
+    missing_pkgs+=(gcc)
+  fi
+
   # Offer/install onnxruntime-cpu only when no onnxruntime variant (cpu/cuda/rocm) is installed.
   local need_ort=0
   if ! find_ort_include_dir >/dev/null 2>&1 || ! find_ort_lib >/dev/null 2>&1; then
     need_ort=1
   fi
 
-  if (( ${#missing_pkgs[@]} > 0 )) || [[ $INSTALL_DEPS -eq 1 &&$need_ort -eq 1 ]]; then
+  if (( ${#missing_pkgs[@]} > 0 )) || [[ $INSTALL_DEPS -eq 1 && $need_ort -eq 1 ]]; then
     local to_install=("${missing_pkgs[@]}")
-    if [[ $INSTALL_DEPS -eq 1 &&$need_ort -eq 1 ]]; then
+    if [[ $INSTALL_DEPS -eq 1 && $need_ort -eq 1 ]]; then
       to_install+=(onnxruntime-cpu)
     fi
     if (( ${#to_install[@]} > 0 )); then
@@ -375,7 +410,7 @@ sync_llama_repo() {
       cur_head="$(git -C "$SRC_DIR" rev-parse HEAD 2>/dev/null || true)"
       fetch_head="$(git -C "$SRC_DIR" rev-parse FETCH_HEAD)"
       if [[ "$cur_head" != "$fetch_head" ]]; then
-        log "Updating llama.cpp: ${cur_head:0:9} ->${fetch_head:0:9}"
+        log "Updating llama.cpp: ${cur_head:0:9} -> ${fetch_head:0:9}"
         git -C "$SRC_DIR" checkout -B master FETCH_HEAD
         git -C "$SRC_DIR" reset --hard FETCH_HEAD
         git -C "$SRC_DIR" clean -fdx
@@ -397,22 +432,35 @@ sync_llama_repo() {
 }
 
 select_llama_build_dir() {
-  local mem_total_kib=0
+  local use_cuda="$1"
+  local portable="$2"
+
+  local need_kib=2097152 # 2 GiB for native CPU/Vulkan
+  if [[ $use_cuda -eq 1 && $portable -eq 1 ]]; then
+    need_kib=7340032 # 7 GiB for multi-arch portable CUDA
+  elif [[ $use_cuda -eq 1 || $portable -eq 1 ]]; then
+    need_kib=4194304 # 4 GiB for single-arch CUDA or portable CPU/Vulkan
+  fi
+  local min_mem_avail_kib=$(( need_kib + 4194304 ))
+
+  local mem_avail_kib=0
   local tmp_fstype=""
   local tmp_avail_kib=0
 
   if [[ -r /proc/meminfo ]]; then
-    mem_total_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+    mem_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
+    if [[ -z "$mem_avail_kib" ]]; then
+      mem_avail_kib="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+    fi
   fi
   if [[ -d /tmp && -w /tmp ]]; then
     tmp_fstype="$(stat -f -c '%T' /tmp 2>/dev/null || true)"
     tmp_avail_kib="$(df -Pk /tmp 2>/dev/null | awk 'NR==2 { print $4 }')"
   fi
 
-  # Use RAM tmpfs build dir when host has >16 GiB RAM (16777216 KiB) and /tmp is tmpfs with >=4 GiB (4194304 KiB) free.
   if [[ "$tmp_fstype" == "tmpfs" ]] \
-    && (( mem_total_kib > 16777216 )) \
-    && (( tmp_avail_kib >= 4194304 )); then
+    && (( ${mem_avail_kib:-0} >= min_mem_avail_kib )) \
+    && (( ${tmp_avail_kib:-0} >= need_kib )); then
     mktemp -d /tmp/dusky_model_llama_build.XXXXXX
     return 0
   fi
@@ -459,12 +507,9 @@ build_llama_cpp() {
   esac
 
   if [[ $use_cuda -eq 1 ]]; then
-    cuda_host_cxx="${NVCC_CCBIN:-/usr/bin/g++}"
-    if [[ "$cuda_host_cxx" != */* ]]; then
-      cuda_host_cxx="$(command -v "$cuda_host_cxx" || true)"
-    fi
+    cuda_host_cxx="$(detect_cuda_host_cxx || true)"
     if [[ -z "$cuda_host_cxx" || ! -x "$cuda_host_cxx" ]]; then
-      die "Resolved CUDA host compiler is not executable: ${cuda_host_cxx:-empty}"
+      die "Resolved CUDA host compiler is not executable: ${cuda_host_cxx:-empty} (install gcc or set NVCC_CCBIN)"
     fi
     if [[ $PORTABLE -eq 1 ]]; then
       # Portable builds always emit multi-arch CUDA targets rather than pinning to the build host's SM.
@@ -501,7 +546,7 @@ build_llama_cpp() {
   fi
 
   local build_dir using_tmpfs=0
-  build_dir="$(select_llama_build_dir)"
+  build_dir="$(select_llama_build_dir "$use_cuda" "$PORTABLE")"
   if [[ "$build_dir" == /tmp/* ]]; then
     using_tmpfs=1
     TMP_FILES+=("$build_dir")
@@ -650,47 +695,10 @@ ensure_silero_model() {
   log "Verified and cached Silero VAD ONNX model at ${dest}"
 }
 
-build_vad_shim() {
-  local src="${SCRIPT_DIR}/dusky_vad.c"
-  [[ -r "$src" ]] || { warn "dusky_vad.c not found; skipping C ONNX VAD shim."; return 0; }
-
-  local inc_dir="" ort_lib=""
-  inc_dir="$(find_ort_include_dir || true)"
-  ort_lib="$(find_ort_lib || true)"
-
-  if [[ -z "$inc_dir" || -z "$ort_lib" ]]; then
-    log "ONNX Runtime C headers/library not found (install onnxruntime-cpu or rerun with --install-deps for Silero VAD); skipping libdusky_vad.so."
-    return 0
-  fi
-
-  mkdir -p "$LIB_DIR"
-  local out_so="${LIB_DIR}/libdusky_vad.so"
-  local stamp_file="${LIB_DIR}/.dusky_vad.stamp"
-  local src_hash desired_stamp current_stamp
-  src_hash="$(sha256sum "$src" | awk '{print $1}')"
-  desired_stamp="src=${src_hash}|inc=${inc_dir}|lib=${ort_lib}|portable=${PORTABLE}"
-  current_stamp=""
-  [[ -r "$stamp_file" ]] && current_stamp="$(< "$stamp_file")"
-
-  if [[ $FORCE_REBUILD -eq 0 && "$current_stamp" == "$desired_stamp" && -r "$out_so" ]]; then
-    log "libdusky_vad.so is already up to date."
-    return 0
-  fi
-
-  log "Compiling libdusky_vad.so against ${inc_dir}/onnxruntime_c_api.h..."
-  local tmp_so="${LIB_DIR}/.libdusky_vad.so.tmp.$$"
-  TMP_FILES+=("$tmp_so")
-  local march_flag=()
-  [[ $PORTABLE -eq 0 ]] && march_flag=(-march=native)
-
-  clang -std=c11 -O3 "${march_flag[@]}" -Wall -Wextra -shared -fPIC \
-    -I"$inc_dir" \
-    "$src" \
-    -L"$(dirname "$ort_lib")" -Wl,-rpath,"$(dirname "$ort_lib")" -lonnxruntime \
-    -o "$tmp_so"
-
-  # Smoke-test ABI symbols and optional Silero session creation before installing.
-  python3 - "$tmp_so" "${MODELS_DIR}/silero_vad.onnx" <<'PY'
+smoke_test_vad_shim() {
+  local so_path="$1"
+  local model_path="$2"
+  python3 - "$so_path" "$model_path" <<'PY'
 import ctypes, os, sys
 so_path, model_path = sys.argv[1], sys.argv[2]
 lib = ctypes.CDLL(so_path)
@@ -710,6 +718,52 @@ if os.path.isfile(model_path):
     if p < 0.0:
         raise SystemExit(f"vad_step smoke test returned invalid probability {p}")
 PY
+}
+
+build_vad_shim() {
+  local src="${SCRIPT_DIR}/dusky_vad.c"
+  [[ -r "$src" ]] || { warn "dusky_vad.c not found; skipping C ONNX VAD shim."; return 0; }
+
+  local inc_dir="" ort_lib="" ort_lib_real=""
+  inc_dir="$(find_ort_include_dir || true)"
+  ort_lib="$(find_ort_lib || true)"
+
+  if [[ -z "$inc_dir" || -z "$ort_lib" ]]; then
+    log "ONNX Runtime C headers/library not found (install onnxruntime-cpu or rerun with --install-deps for Silero VAD); skipping libdusky_vad.so."
+    return 0
+  fi
+
+  ort_lib_real="$(readlink -f "$ort_lib" 2>/dev/null || printf '%s' "$ort_lib")"
+  mkdir -p "$LIB_DIR"
+  local out_so="${LIB_DIR}/libdusky_vad.so"
+  local stamp_file="${LIB_DIR}/.dusky_vad.stamp"
+  local src_hash desired_stamp current_stamp
+  src_hash="$(sha256sum "$src" | awk '{print $1}')"
+  desired_stamp="src=${src_hash}|inc=${inc_dir}|lib=${ort_lib_real}|portable=${PORTABLE}"
+  current_stamp=""
+  [[ -r "$stamp_file" ]] && current_stamp="$(< "$stamp_file")"
+
+  if [[ $FORCE_REBUILD -eq 0 && "$current_stamp" == "$desired_stamp" && -r "$out_so" ]]; then
+    if smoke_test_vad_shim "$out_so" "${MODELS_DIR}/silero_vad.onnx" >/dev/null 2>&1; then
+      log "libdusky_vad.so is already up to date."
+      return 0
+    fi
+    warn "Existing libdusky_vad.so failed ABI smoke test; rebuilding."
+  fi
+
+  log "Compiling libdusky_vad.so against ${inc_dir}/onnxruntime_c_api.h..."
+  local tmp_so="${LIB_DIR}/.libdusky_vad.so.tmp.$$"
+  TMP_FILES+=("$tmp_so")
+  local march_flag=()
+  [[ $PORTABLE -eq 0 ]] && march_flag=(-march=native)
+
+  clang -std=c11 -O3 "${march_flag[@]}" -Wall -Wextra -shared -fPIC \
+    -I"$inc_dir" \
+    "$src" \
+    -L"$(dirname "$ort_lib")" -Wl,-rpath,"$(dirname "$ort_lib")" -lonnxruntime \
+    -o "$tmp_so"
+
+  smoke_test_vad_shim "$tmp_so" "${MODELS_DIR}/silero_vad.onnx"
 
   mv -f "$tmp_so" "$out_so"
   printf '%s\n' "$desired_stamp" > "$stamp_file"

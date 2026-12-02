@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Lifecycle supervisor for hardware-tuned llama-server subprocesses.
 
-Builds host-specific launch arguments (VRAM-aware --fit, zero-wake CPU/GPU isolation,
-P-core/physical-core affinity masks, flash attention, KV cache quantization, clean
-reasoning control), polls /health for readiness, enforces PR_SET_PDEATHSIG(SIGTERM)
-via a dedicated daemon-lifetime launcher thread, and supports idle VRAM eviction
-for dGPU D3 sleep etiquette.
+Builds host-specific launch arguments (VRAM-aware --fit, zero-wake CPU/GPU/Vulkan ICD isolation,
+P-core/physical-core affinity masks, flash attention, KV cache quantization, offline/no-webui,
+clean reasoning control), polls /health without holding state locks, enforces PR_SET_PDEATHSIG
+via a daemon-lifetime spawner thread, and supports idle VRAM eviction for dGPU D3 sleep etiquette.
 """
 
 from __future__ import annotations
@@ -54,6 +53,7 @@ class LlamaLaunchPlan:
     accelerator: str
     gpu_pci_id: str | None
     model_path: str
+    reason: str
     fingerprint: tuple[Any, ...]
 
 
@@ -83,32 +83,37 @@ def _tail_log_excerpt(path: Path, max_lines: int = 12) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+def validate_launch_prereqs(cfg: DuskyConfig) -> tuple[Path, Path, Path | None]:
+    """Validate llama-server binary and configured GGUF files without probing hardware or ports."""
+    server_bin = llama_server_bin()
+    if not server_bin.is_file() or not os.access(server_bin, os.X_OK):
+        raise LlamaServerError(
+            f"llama-server binary not found or not executable: {server_bin}. Run setup.sh first."
+        )
+    if not cfg.model.path:
+        raise LlamaServerError(
+            "No GGUF model configured. Set one with: dusky_model model /path/to/model.gguf"
+        )
+    model_resolved = verify_gguf_file(cfg.model.path, "GGUF model")
+    lora_resolved: Path | None = None
+    if cfg.model.lora_path:
+        lora_resolved = verify_gguf_file(cfg.model.lora_path, "LoRA adapter")
+    return server_bin, model_resolved, lora_resolved
+
+
 def build_launch_plan(
     cfg: DuskyConfig,
     *,
     gpus: list[dict[str, Any]] | None = None,
 ) -> LlamaLaunchPlan:
     """Resolve host hardware, validate GGUF files, and construct the llama-server command."""
-    server_bin = llama_server_bin()
-    if not server_bin.is_file() or not os.access(server_bin, os.X_OK):
-        raise LlamaServerError(
-            f"llama-server binary not found or not executable: {server_bin}. Run setup.sh first."
-        )
+    server_bin, model_resolved, lora_resolved = validate_launch_prereqs(cfg)
 
-    if not cfg.model.path:
-        raise LlamaServerError(
-            "No GGUF model configured. Set one with: dusky_model model /path/to/model.gguf"
-        )
-    model_resolved = verify_gguf_file(cfg.model.path, "GGUF model")
-
-    lora_resolved: Path | None = None
-    if cfg.model.lora_path:
-        lora_resolved = verify_gguf_file(cfg.model.lora_path, "LoRA adapter")
-
-    detected_gpus = detect_gpus() if gpus is None else gpus
+    detected_gpus = detect_gpus(query_vram=False) if gpus is None else gpus
     target = resolve_llama_backend(cfg, gpus=detected_gpus)
     resolved_backend = str(target["backend"])
     accelerator = str(target.get("accelerator", "cpu")) if resolved_backend != "cpu" else "cpu"
+    reason = str(target.get("reason", ""))
     gpu_info = target.get("gpu")
     gpu_pci_id = str(gpu_info["pci_id"]) if isinstance(gpu_info, dict) else None
     gpu_pci_full = str(gpu_info["pci_full"]) if isinstance(gpu_info, dict) else None
@@ -126,17 +131,23 @@ def build_launch_plan(
 
     env = dict(os.environ)
 
-    # Hardware backend, multi-GPU pinning, and zero-wake dGPU isolation
+    # Hardware backend, strict Vulkan ICD pinning, and zero-wake dGPU isolation
     if resolved_backend == "cpu":
         env["CUDA_VISIBLE_DEVICES"] = ""
         env["GGML_VK_VISIBLE_DEVICES"] = ""
+        env["VK_LOADER_DRIVERS_DISABLE"] = "*"
+        env.pop("VK_DRIVER_FILES", None)
+        env.pop("VK_ICD_FILENAMES", None)
         env["HIP_VISIBLE_DEVICES"] = ""
         env["ROCR_VISIBLE_DEVICES"] = ""
         args.extend(["--device", "none", "-ngl", "0", "--fit", "off"])
     else:
         if accelerator == "cuda":
-            # Prevent redundant Vulkan probing when running CUDA.
+            # Disable Vulkan loader entirely so CUDA sessions never enumerate/probe other ICDs.
             env["GGML_VK_VISIBLE_DEVICES"] = ""
+            env["VK_LOADER_DRIVERS_DISABLE"] = "*"
+            env.pop("VK_DRIVER_FILES", None)
+            env.pop("VK_ICD_FILENAMES", None)
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
             cuda_gpus = sorted(
                 (g for g in detected_gpus if g["cuda_capable"]),
@@ -148,17 +159,36 @@ def build_launch_plan(
                         env["CUDA_VISIBLE_DEVICES"] = str(idx)
                         break
         elif accelerator == "vulkan":
-            # Never wake or probe a suspended NVIDIA dGPU from a dual-backend binary.
+            # Isolate CUDA and restrict Vulkan loader strictly to the target vendor's ICD(s)
+            # so a suspended NVIDIA dGPU is never woken during vkEnumeratePhysicalDevices.
             env["CUDA_VISIBLE_DEVICES"] = ""
-            vk_gpus = sorted(
-                (g for g in detected_gpus if g["vulkan_capable"]),
-                key=lambda g: g["pci_full"],
+            env.pop("VK_LOADER_DRIVERS_DISABLE", None)
+            env.pop("VK_ICD_FILENAMES", None)
+            icd_files = gpu_info.get("vulkan_icd_files") if isinstance(gpu_info, dict) else None
+            if isinstance(icd_files, list) and icd_files:
+                env["VK_DRIVER_FILES"] = os.pathsep.join(str(p) for p in icd_files)
+            else:
+                env.pop("VK_DRIVER_FILES", None)
+
+            same_vendor_vk = (
+                sorted(
+                    (
+                        g
+                        for g in detected_gpus
+                        if g["vulkan_capable"] and g["vendor"] == gpu_info["vendor"]
+                    ),
+                    key=lambda g: g["pci_full"],
+                )
+                if isinstance(gpu_info, dict)
+                else []
             )
-            if gpu_pci_full is not None and (cfg.llama.gpu_device != "auto" or len(vk_gpus) > 1):
-                for idx, item in enumerate(vk_gpus):
+            if gpu_pci_full is not None and len(same_vendor_vk) > 1:
+                for idx, item in enumerate(same_vendor_vk):
                     if item["pci_full"] == gpu_pci_full:
                         env["GGML_VK_VISIBLE_DEVICES"] = str(idx)
                         break
+            else:
+                env.pop("GGML_VK_VISIBLE_DEVICES", None)
 
         has_custom_ot = bool(cfg.llama.override_tensors)
         if cfg.llama.n_gpu_layers == "auto" and not has_custom_ot:
@@ -178,7 +208,7 @@ def build_launch_plan(
         fa_mode = "on"
     args.extend(["-fa", fa_mode, "-ctk", kv_type, "-ctv", kv_type])
 
-    # Context, batching, single-slot voice memory economy, and mmap loading
+    # Context, batching, single-slot voice memory economy, mmap loading, and offline/headless mode
     args.extend(
         [
             "-c",
@@ -191,6 +221,8 @@ def build_launch_plan(
             "1",
             "--load-mode",
             cfg.llama.load_mode,
+            "--no-webui",
+            "--offline",
         ]
     )
 
@@ -234,6 +266,7 @@ def build_launch_plan(
         accelerator=accelerator,
         gpu_pci_id=gpu_pci_id,
         model_path=str(model_resolved),
+        reason=reason,
         fingerprint=cfg.llama_restart_fingerprint(),
     )
 
@@ -242,8 +275,9 @@ class LlamaServerManager:
     """Thread-safe supervisor owning a single local llama-server child process."""
 
     def __init__(self, cfg: DuskyConfig) -> None:
-        self._lock = threading.RLock()
+        self._lock = threading.Lock()
         self._start_lock = threading.Lock()
+        self._shutdown_event = threading.Event()
         self._cfg = cfg
         self._proc: subprocess.Popen[bytes] | None = None
         self._plan: LlamaLaunchPlan | None = None
@@ -313,6 +347,8 @@ class LlamaServerManager:
         log_file: Path,
     ) -> subprocess.Popen[bytes]:
         with self._launcher_lock:
+            if self._shutdown_event.is_set():
+                raise LlamaServerError("LlamaServerManager is shutting down")
             if self._launcher_thread is None or not self._launcher_thread.is_alive():
                 self._launcher_thread = threading.Thread(
                     target=self._launcher_loop,
@@ -320,55 +356,81 @@ class LlamaServerManager:
                     daemon=True,
                 )
                 self._launcher_thread.start()
-        reply_q: Queue[Any] = Queue(maxsize=1)
-        self._launcher_q.put((list(cmd), env, log_file, reply_q))
+            reply_q: Queue[Any] = Queue(maxsize=1)
+            self._launcher_q.put((list(cmd), env, log_file, reply_q))
         result = reply_q.get()
         if isinstance(result, BaseException):
             raise LlamaServerError(f"Failed to launch llama-server: {result}") from result
         return result
 
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes], *, reason: str, grace_s: float = 5.0) -> bool:
+        if proc.poll() is not None:
+            return True
+        logger.info("Stopping llama-server (pid=%d, reason=%s)", proc.pid, reason)
+        try:
+            proc.terminate()
+        except OSError:
+            return True
+        try:
+            proc.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            logger.warning("llama-server pid=%d ignored SIGTERM; sending SIGKILL", proc.pid)
+            try:
+                proc.kill()
+                proc.wait(timeout=2.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        return True
+
     def update_config(self, cfg: DuskyConfig) -> bool:
-        """Apply updated config; evict running llama-server if launch parameters changed."""
+        """Apply updated config; evict running llama-server outside _lock if launch parameters changed."""
         with self._lock:
             old_fp = self._plan.fingerprint if self._plan is not None else self._cfg.llama_restart_fingerprint()
             self._cfg = cfg
             new_fp = cfg.llama_restart_fingerprint()
-            if old_fp != new_fp and self.is_running:
-                logger.info("llama-server config fingerprint changed; evicting running instance")
-                self.stop(reason="config_changed")
-                return True
-            return False
+            should_stop = old_fp != new_fp and self._proc is not None and self._proc.poll() is None
+
+        if should_stop:
+            logger.info("llama-server config fingerprint changed; evicting running instance")
+            self.stop(reason="config_changed")
+            return True
+        return False
 
     def mark_activity(self) -> None:
         with self._lock:
             self._last_activity_at = time.monotonic()
 
+    def _idle_remaining_locked(self, *, session_active: bool) -> float | None:
+        if self._proc is None or self._proc.poll() is not None:
+            return None
+        timeout_s = self._cfg.timeouts.llm_idle_timeout_s
+        if timeout_s <= 0 or session_active:
+            return float(timeout_s) if timeout_s > 0 else None
+        elapsed = time.monotonic() - self._last_activity_at
+        return max(0.0, timeout_s - elapsed)
+
     def idle_remaining_s(self, *, session_active: bool = False) -> float | None:
         with self._lock:
-            if not self.is_running:
-                return None
-            timeout_s = self._cfg.timeouts.llm_idle_timeout_s
-            if timeout_s <= 0 or session_active:
-                return float(timeout_s) if timeout_s > 0 else None
-            elapsed = time.monotonic() - self._last_activity_at
-            return max(0.0, timeout_s - elapsed)
+            return self._idle_remaining_locked(session_active=session_active)
 
     def check_idle(self, *, session_active: bool = False) -> bool:
         """Evict llama-server when idle timeout has elapsed and no session is active."""
+        timeout_s = 0
+        should_evict = False
         with self._lock:
-            if session_active or not self.is_running:
-                return False
-            timeout_s = self._cfg.timeouts.llm_idle_timeout_s
-            if timeout_s <= 0:
-                return False
-            if (time.monotonic() - self._last_activity_at) >= timeout_s:
-                logger.info(
-                    "llama-server idle for %ds; evicting to release VRAM and allow dGPU D3 sleep",
-                    timeout_s,
-                )
-                self.stop(reason="idle_timeout")
-                return True
-            return False
+            if not session_active and self._proc is not None and self._proc.poll() is None:
+                timeout_s = self._cfg.timeouts.llm_idle_timeout_s
+                if timeout_s > 0 and (time.monotonic() - self._last_activity_at) >= timeout_s:
+                    should_evict = True
+
+        if should_evict:
+            logger.info(
+                "llama-server idle for %ds; evicting to release VRAM and allow dGPU D3 sleep",
+                timeout_s,
+            )
+            return self.stop(reason="idle_timeout")
+        return False
 
     def ensure_running(
         self,
@@ -377,43 +439,71 @@ class LlamaServerManager:
         stop_event: threading.Event | None = None,
     ) -> tuple[str, int]:
         """Ensure llama-server is running and passing /health, returning (host, port)."""
+        def _is_aborted() -> bool:
+            return self._shutdown_event.is_set() or (stop_event is not None and stop_event.is_set())
+
         with self._start_lock:
+            if _is_aborted():
+                raise LlamaServerError("llama-server startup aborted by daemon shutdown")
+
             with self._lock:
-                if self._proc is not None and self._proc.poll() is None and self._plan is not None:
-                    if self._check_health_once(self._plan.host, self._plan.port, timeout=1.0):
-                        self._ready = True
-                        self._last_activity_at = time.monotonic()
-                        return self._plan.host, self._plan.port
+                existing_proc = self._proc if (self._proc is not None and self._proc.poll() is None) else None
+                existing_plan = self._plan if existing_proc is not None else None
+
+            if existing_proc is not None and existing_plan is not None:
+                if self._check_health_once(existing_plan.host, existing_plan.port, timeout=1.0):
+                    with self._lock:
+                        if self._proc is existing_proc and existing_proc.poll() is None:
+                            self._ready = True
+                            self._last_activity_at = time.monotonic()
+                            return existing_plan.host, existing_plan.port
+                else:
                     logger.warning("Existing llama-server failed health check; restarting")
                     self.stop(reason="unhealthy")
 
-                plan = build_launch_plan(self._cfg)
-                log_file = llama_log_path()
-                log_file.parent.mkdir(parents=True, exist_ok=True)
-                _rotate_log(log_file)
+            if _is_aborted():
+                raise LlamaServerError("llama-server startup aborted by daemon shutdown")
 
-                logger.info(
-                    "Launching llama-server (%s/%s, model=%s, bind=%s:%d)",
-                    plan.resolved_backend,
-                    plan.accelerator,
-                    Path(plan.model_path).name,
-                    plan.host,
-                    plan.port,
-                )
-                logger.debug("llama-server cmd: %s", " ".join(plan.cmd))
+            with self._lock:
+                cfg_snap = self._cfg
 
-                proc = self._spawn_process(plan.cmd, plan.env, log_file)
-                self._proc = proc
-                self._plan = plan
-                self._ready = False
-                self._started_at = time.monotonic()
-                self._last_activity_at = self._started_at
+            plan = build_launch_plan(cfg_snap)
+            log_file = llama_log_path()
+            log_file.parent.mkdir(parents=True, exist_ok=True)
+            _rotate_log(log_file)
 
-            # Poll /health while holding _start_lock (so concurrent callers wait cleanly)
+            logger.info(
+                "Launching llama-server (%s/%s, model=%s, bind=%s:%d): %s",
+                plan.resolved_backend,
+                plan.accelerator,
+                Path(plan.model_path).name,
+                plan.host,
+                plan.port,
+                plan.reason,
+            )
+            logger.debug("llama-server cmd: %s", " ".join(plan.cmd))
+
+            proc = self._spawn_process(plan.cmd, plan.env, log_file)
+            aborted_post_spawn = False
+            with self._lock:
+                if _is_aborted():
+                    aborted_post_spawn = True
+                else:
+                    self._proc = proc
+                    self._plan = plan
+                    self._ready = False
+                    self._started_at = time.monotonic()
+                    self._last_activity_at = self._started_at
+
+            if aborted_post_spawn:
+                self._terminate_proc(proc, reason="aborted_startup")
+                raise LlamaServerError("llama-server startup aborted by daemon shutdown")
+
+            # Poll /health while holding _start_lock (serializing concurrent callers)
             # but releasing _lock (so status/stop commands never block during model load).
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
-                if stop_event is not None and stop_event.is_set():
+                if _is_aborted():
                     self.stop(reason="aborted_startup")
                     raise LlamaServerError("llama-server startup aborted by daemon shutdown")
 
@@ -493,7 +583,7 @@ class LlamaServerManager:
                     pass
 
     def stop(self, reason: str = "evict", *, grace_s: float = 5.0) -> bool:
-        """Gracefully stop llama-server (SIGTERM -> SIGKILL) to release VRAM immediately."""
+        """Gracefully stop llama-server (SIGTERM -> SIGKILL) outside _lock to release VRAM immediately."""
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -503,35 +593,18 @@ class LlamaServerManager:
 
         if proc is None:
             return False
-
-        if proc.poll() is not None:
-            return True
-
-        logger.info("Stopping llama-server (pid=%d, reason=%s)", proc.pid, reason)
-        try:
-            proc.terminate()
-        except OSError:
-            return True
-
-        try:
-            proc.wait(timeout=grace_s)
-        except subprocess.TimeoutExpired:
-            logger.warning("llama-server pid=%d ignored SIGTERM; sending SIGKILL", proc.pid)
-            try:
-                proc.kill()
-                proc.wait(timeout=2.0)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        return True
+        return self._terminate_proc(proc, reason=reason, grace_s=grace_s)
 
     def shutdown(self) -> None:
         """Stop llama-server and cleanly shut down the daemon-lifetime spawner thread."""
+        self._shutdown_event.set()
         self.stop(reason="daemon_shutdown")
         with self._launcher_lock:
             thread = self._launcher_thread
             self._launcher_thread = None
+            if thread is not None and thread.is_alive():
+                self._launcher_q.put(None)
         if thread is not None and thread.is_alive():
-            self._launcher_q.put(None)
             thread.join(timeout=2.0)
 
     def status(
@@ -540,7 +613,7 @@ class LlamaServerManager:
         session_active: bool = False,
         gpus: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        detected = detect_gpus() if gpus is None else gpus
+        detected = detect_gpus(query_vram=False) if gpus is None else gpus
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
             ready = self._ready and running
@@ -551,16 +624,17 @@ class LlamaServerManager:
                 if running and self._started_at is not None
                 else 0.0
             )
-            idle_rem = self.idle_remaining_s(session_active=session_active)
-            target = resolve_llama_backend(self._cfg, gpus=detected)
+            idle_rem = self._idle_remaining_locked(session_active=session_active)
+            cfg_snap = self._cfg
 
+        target = resolve_llama_backend(cfg_snap, gpus=detected)
         return {
             "running": running,
             "ready": ready,
             "pid": pid,
             "url": f"http://{plan.host}:{plan.port}" if plan is not None else None,
-            "model_path": plan.model_path if plan is not None else self._cfg.model.path,
-            "configured_backend": self._cfg.llama.backend,
+            "model_path": plan.model_path if plan is not None else cfg_snap.model.path,
+            "configured_backend": cfg_snap.llama.backend,
             "resolved_backend": plan.resolved_backend if plan is not None else target["backend"],
             "accelerator": plan.accelerator if plan is not None else target.get("accelerator", "cpu"),
             "gpu_pci_id": plan.gpu_pci_id if plan is not None else (

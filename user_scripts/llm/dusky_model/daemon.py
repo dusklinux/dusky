@@ -3,16 +3,15 @@
 
 Owns:
   - systemd Type=notify readiness + SD_LISTEN_FDS Unix SOCK_STREAM JSON control plane
-  - Exclusive daemon.lock (enabling zero-wake CLI probes without triggering socket activation)
+  - Exclusive Linux OFD daemon.lock (acquired before logging; enables lock-free F_OFD_GETLK CLI probes)
   - Queue-coupled 5-thread voice pipeline: PipeWireCapture -> VAD -> GraniteSTT -> LlamaLLM -> PhononTTS
-  - Single-owner VAD thread safety via in-band AudioControl messages on _audio_q
+  - Single-owner VAD thread safety via unified AudioChannel
   - Session lifecycle (idle / active / paused), barge-in cancellation, and VRAM/D3 idle eviction
 """
 
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import logging
 import os
@@ -26,11 +25,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from queue import Empty, Full, Queue
+from queue import Empty, Queue
 from types import FrameType
 from typing import Any
 
 from audio_vad import (
+    AudioChannel,
     AudioControl,
     CancelScope,
     PipeWireCapture,
@@ -40,7 +40,6 @@ from audio_vad import (
 )
 from backends import (
     PIPELINE_END,
-    SESSION_END,
     ConversationHistory,
     EndOfResponse,
     GraniteSTTClient,
@@ -49,26 +48,28 @@ from backends import (
     Transcription,
     TTSChunk,
     drain_latest_vad_audio,
+    sweep_stale_turns_dir,
 )
 from config import (
     DuskyConfig,
+    acquire_daemon_lock,
     config_path,
     control_socket_path,
-    daemon_lock_path,
     detect_gpus,
     gpu_runtime_status,
     load_config,
-    runtime_dir,
+    release_daemon_lock,
     runtime_log_path,
     sessions_dir,
     update_config_values,
     verify_gguf_file,
 )
-from llama_server import LlamaServerError, LlamaServerManager, build_launch_plan
+from llama_server import LlamaServerError, LlamaServerManager, validate_launch_prereqs
 
 logger = logging.getLogger("dusky_model.daemon")
 
 _MAX_LOG_BYTES = 2 * 1024 * 1024
+_WAV_SWEEP_INTERVAL_S = 60.0
 
 
 # === Systemd Notification & Logging Setup ===
@@ -140,7 +141,7 @@ class VoicePipeline:
         )
         self._history = ConversationHistory(max_history_turns=cfg.generation.max_history_turns)
 
-        self._audio_q: Queue[bytes | AudioControl | None] = Queue(maxsize=128)
+        self._audio_ch = AudioChannel(max_pcm=128)
         self._vad_q: Queue[Any] = Queue()
         self._stt_q: Queue[Any] = Queue()
         self._tts_q: Queue[Any] = Queue()
@@ -151,14 +152,16 @@ class VoicePipeline:
             speculative_turns=self._speculative_turns,
             response_playing=self._response_playing,
             on_barge_in=self._handle_barge_in,
+            on_abort_llm=self._handle_abort_llm,
             on_event=on_event,
         )
         self._capture = PipeWireCapture(
             cfg,
-            out_queue=self._audio_q,
+            out_channel=self._audio_ch,
             stop_event=self._stop_event,
             paused_event=self._paused_event,
             response_playing=self._response_playing,
+            on_event=on_event,
         )
         self._stt = GraniteSTTClient(cfg)
         self._llm = LlamaLLMClient(cfg, llama_mgr, self._history)
@@ -199,31 +202,9 @@ class VoicePipeline:
     def last_activity_at(self) -> float:
         return self._last_activity_at
 
-    def _send_audio_control(self, item: AudioControl | None) -> None:
-        """Deliver an AudioControl or shutdown sentinel to vad-worker without dropping other controls."""
-        for _ in range(16):
-            try:
-                self._audio_q.put_nowait(item)
-                return
-            except Full:
-                try:
-                    dropped = self._audio_q.get_nowait()
-                except Empty:
-                    continue
-                if not isinstance(dropped, bytes):
-                    try:
-                        self._audio_q.put_nowait(dropped)
-                    except Full:
-                        pass
-                    time.sleep(0.005)
-        try:
-            self._audio_q.put(item, timeout=0.5)
-        except Full:
-            logger.warning("Timed out enqueueing audio control item: %r", item)
-
     def start(self) -> None:
         # Warm up llama-server immediately in the background so it is ready by the first utterance.
-        threading.Thread(target=self._warmup_llama, name="llama-warmup", daemon=True).start()
+        self.rewarm_llama()
 
         workers = [
             ("pw-capture", self._capture.run),
@@ -242,6 +223,10 @@ class VoicePipeline:
             self._cfg.audio.duplex_mode,
             self.effective_duplex_mode,
         )
+
+    def rewarm_llama(self) -> None:
+        """Asynchronously start or re-warm llama-server in the background."""
+        threading.Thread(target=self._warmup_llama, name="llama-warmup", daemon=True).start()
 
     def _emit(self, event: str, **fields: Any) -> None:
         if self._on_event is not None:
@@ -263,6 +248,12 @@ class VoicePipeline:
         self._emit("barge_in", cancel_generation=new_gen, manual=False)
         self._llm.abort_active()
         self._tts.stop_playback()
+        self._drain_queue(self._stt_q)
+        self._drain_queue(self._tts_q)
+
+    def _handle_abort_llm(self, _new_gen: int) -> None:
+        self._touch_activity()
+        self._llm.abort_active()
         self._drain_queue(self._stt_q)
         self._drain_queue(self._tts_q)
 
@@ -291,7 +282,7 @@ class VoicePipeline:
             logger.info("Voice session resumed")
             return False
         self._paused_event.set()
-        self._send_audio_control(AudioControl("mute"))
+        self._audio_ch.put_control(AudioControl("mute"))
         logger.info("Voice session paused")
         return True
 
@@ -302,8 +293,7 @@ class VoicePipeline:
         self._drain_queue(self._vad_q)
         self._drain_queue(self._stt_q)
         self._drain_queue(self._tts_q)
-        self._vad_q.put(SESSION_END)
-        self._send_audio_control(AudioControl("reset"))
+        self._audio_ch.put_control(AudioControl("reset"))
         self._history.reset()
         self._touch_activity()
         logger.info("Conversation history and session turn state reset")
@@ -311,7 +301,7 @@ class VoicePipeline:
     def update_config(self, cfg: DuskyConfig) -> None:
         self._cfg = cfg
         self._capture.update_config(cfg)
-        self._send_audio_control(AudioControl("config", cfg))
+        self._audio_ch.put_control(AudioControl("config", cfg))
         self._stt.update_config(cfg)
         self._llm.update_config(cfg)
         self._tts.update_config(cfg)
@@ -325,10 +315,10 @@ class VoicePipeline:
         self._llm.abort_active()
         self._tts.stop_playback()
 
-        # Unblock queues with sentinels to avoid shutdown deadlocks.
+        # Close AudioChannel and unblock downstream queues to avoid shutdown deadlocks.
+        self._audio_ch.close()
         for q in (self._vad_q, self._stt_q, self._tts_q):
             q.put(PIPELINE_END)
-        self._send_audio_control(None)
 
         for t in self._threads:
             if t.is_alive():
@@ -336,6 +326,14 @@ class VoicePipeline:
                 if t.is_alive():
                     logger.warning("Worker thread %s did not exit within timeout", t.name)
 
+        reaped = self._history.abort_all_staged(
+            keep_interrupted_prefix=self._cfg.generation.keep_interrupted_prefix
+        )
+        now_ts = time.time()
+        for u_text, a_text in reaped:
+            self._log_completed_turn(u_text, a_text, now_ts)
+
+        self._tts.close()
         self._stt.cleanup_pending_wavs()
         self._vad.close()
         self._threads.clear()
@@ -343,14 +341,16 @@ class VoicePipeline:
 
     @staticmethod
     def _drain_queue(q: Queue[Any]) -> None:
+        saw_end = False
         while True:
             try:
                 item = q.get_nowait()
-                if item is SESSION_END or item == PIPELINE_END:
-                    q.put(item)
-                    break
             except Empty:
                 break
+            if item == PIPELINE_END:
+                saw_end = True
+        if saw_end:
+            q.put(PIPELINE_END)
 
     def _log_completed_turn(self, user_text: str, assistant_text: str, ts: float) -> None:
         self._touch_activity()
@@ -373,7 +373,7 @@ class VoicePipeline:
         try:
             while not self._stop_event.is_set():
                 try:
-                    item = self._audio_q.get(timeout=0.1)
+                    item = self._audio_ch.get(timeout=0.1)
                 except Empty:
                     continue
                 if item is None:
@@ -399,9 +399,6 @@ class VoicePipeline:
                     continue
                 if item == PIPELINE_END:
                     break
-                if item is SESSION_END:
-                    self._stt_q.put(SESSION_END)
-                    continue
                 if not isinstance(item, VADAudio):
                     continue
 
@@ -409,9 +406,6 @@ class VoicePipeline:
                     self._vad_q, item, self._cancel_scope, self._speculative_turns
                 )
                 if deferred is not None:
-                    if deferred is SESSION_END:
-                        self._stt_q.put(SESSION_END)
-                        continue
                     break
                 if latest is None:
                     continue
@@ -519,9 +513,6 @@ class VoicePipeline:
                     continue
                 if item == PIPELINE_END:
                     break
-                if item is SESSION_END:
-                    self._tts_q.put(SESSION_END)
-                    continue
                 if not isinstance(item, Transcription):
                     continue
                 if self._cancel_scope.is_stale(item.cancel_generation) or not self._speculative_turns.is_latest(
@@ -572,9 +563,6 @@ class VoicePipeline:
 
                 if item == PIPELINE_END:
                     break
-                if item is SESSION_END:
-                    self._tts.stop_playback()
-                    continue
                 if not isinstance(item, (TTSChunk, EndOfResponse)):
                     continue
 
@@ -615,13 +603,13 @@ class DuskyModelDaemon:
         self._cfg_file = cfg_file
         self._sock_path = sock_path
         self._cfg: DuskyConfig = load_config(cfg_file)
-        setup_logging(self._cfg.logging.level)
 
         self._llama_mgr = LlamaServerManager(self._cfg)
         self._pipeline: VoicePipeline | None = None
         self._shutdown_requested = False
         self._shutdown_signal: int | None = None
         self._last_busy_at = time.monotonic()
+        self._last_wav_sweep_at = self._last_busy_at
         self._lock_fd: int | None = None
         self._listen_sock: socket.socket | None = None
         self._systemd_socket = False
@@ -714,30 +702,6 @@ class DuskyModelDaemon:
             return "idle"
         return "paused" if self._pipeline.is_paused else "active"
 
-    def _acquire_daemon_lock(self) -> None:
-        rdir = runtime_dir()
-        rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        lock_file = daemon_lock_path()
-        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            raise RuntimeError(f"Another dusky_model daemon already holds {lock_file}")
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
-        self._lock_fd = fd
-
-    def _release_daemon_lock(self) -> None:
-        if self._lock_fd is not None:
-            try:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-                os.close(self._lock_fd)
-            except OSError:
-                pass
-            self._lock_fd = None
-
     def _open_control_socket(self) -> socket.socket:
         listen_pid = os.environ.get("LISTEN_PID")
         listen_fds = os.environ.get("LISTEN_FDS")
@@ -765,11 +729,11 @@ class DuskyModelDaemon:
                 self._pipeline.toggle_pause()
             return self._status_payload(event="already_active")
 
-        # Validate llama-server binary and GGUF model upfront so config errors fail fast.
+        # Validate llama-server binary and GGUF model upfront without double hardware/port probing.
         try:
             self._cfg = load_config(self._cfg_file)
             self._llama_mgr.update_config(self._cfg)
-            build_launch_plan(self._cfg)
+            validate_launch_prereqs(self._cfg)
         except (LlamaServerError, OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc), "state": "idle"}
 
@@ -801,19 +765,19 @@ class DuskyModelDaemon:
         if self._pipeline is not None:
             self._pipeline.update_config(new_cfg)
             if evicted:
-                threading.Thread(
-                    target=self._pipeline._warmup_llama, name="llama-rewarm", daemon=True
-                ).start()
+                self._pipeline.rewarm_llama()
         resp = {**self._status_payload(event="reloaded"), "llama_evicted": evicted}
         self._publish_event({"event": "state", "ts": time.time(), **resp})
         return resp
 
     def _handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or req.get("command") or "").strip().lower()
-        self._last_busy_at = time.monotonic()
 
+        # Read-only status polling (e.g., Waybar) must NOT defeat daemon_idle_timeout_s.
         if cmd == "status":
             return self._status_payload()
+
+        self._last_busy_at = time.monotonic()
 
         if cmd == "toggle":
             return self._stop_session() if self._pipeline is not None else self._start_session()
@@ -857,7 +821,16 @@ class DuskyModelDaemon:
             elif backend == "auto":
                 updates[("llama", "gpu_device")] = "auto"
             update_config_values(updates, path=self._cfg_file)
-            return {**self._reload_config(), "event": "backend_updated"}
+            resp = {**self._reload_config(), "event": "backend_updated"}
+            env_backend = os.environ.get("DUSKY_MODEL_BACKEND")
+            if env_backend and env_backend.strip().lower() != backend:
+                msg = (
+                    f"Saved llama.backend={backend!r} to {self._cfg_file}, "
+                    f"but daemon environment DUSKY_MODEL_BACKEND={env_backend!r} overrides it"
+                )
+                logger.warning("%s", msg)
+                resp["warning"] = msg
+            return resp
 
         if cmd == "set_model":
             raw_path = str(req.get("path") or "").strip()
@@ -865,7 +838,16 @@ class DuskyModelDaemon:
                 return {"ok": False, "error": "Missing model path"}
             resolved = verify_gguf_file(raw_path, "GGUF model")
             update_config_values({("model", "path"): str(resolved)}, path=self._cfg_file)
-            return {**self._reload_config(), "event": "model_updated", "model_path": str(resolved)}
+            resp = {**self._reload_config(), "event": "model_updated", "model_path": str(resolved)}
+            env_model = os.environ.get("DUSKY_MODEL_PATH")
+            if env_model and env_model.strip() != str(resolved):
+                msg = (
+                    f"Saved model.path={resolved} to {self._cfg_file}, "
+                    f"but daemon environment DUSKY_MODEL_PATH={env_model!r} overrides it"
+                )
+                logger.warning("%s", msg)
+                resp["warning"] = msg
+            return resp
 
         if cmd == "unload":
             self._stop_session()
@@ -881,7 +863,7 @@ class DuskyModelDaemon:
 
     def _status_payload(self, *, event: str | None = None) -> dict[str, Any]:
         session_active = self._pipeline is not None
-        gpus = detect_gpus()
+        gpus = detect_gpus(query_vram=False)
         payload: dict[str, Any] = {
             "ok": True,
             "running": True,
@@ -943,6 +925,11 @@ class DuskyModelDaemon:
     def _check_idle_timers(self) -> None:
         now = time.monotonic()
 
+        # 0. Periodically sweep orphan tmpfs WAV files from $XDG_RUNTIME_DIR/dusky_model/turns.
+        if (now - self._last_wav_sweep_at) >= _WAV_SWEEP_INTERVAL_S:
+            self._last_wav_sweep_at = now
+            sweep_stale_turns_dir()
+
         # 1. Optional prolonged-silence auto-stop for an active session.
         if self._pipeline is not None:
             self._last_busy_at = max(self._last_busy_at, self._pipeline.last_activity_at)
@@ -964,7 +951,10 @@ class DuskyModelDaemon:
                 self._shutdown_requested = True
 
     def run(self) -> int:
-        self._acquire_daemon_lock()
+        # Acquire exclusive OFD daemon lock BEFORE rotating/opening runtime.log so a duplicate
+        # invocation can never disturb a live daemon's log file.
+        self._lock_fd = acquire_daemon_lock()
+        setup_logging(self._cfg.logging.level)
         sel = selectors.DefaultSelector()
 
         def _on_signal(signum: int, _frame: FrameType | None) -> None:
@@ -1027,7 +1017,8 @@ class DuskyModelDaemon:
                         self._sock_path.unlink(missing_ok=True)
                     except OSError:
                         pass
-            self._release_daemon_lock()
+            release_daemon_lock(self._lock_fd)
+            self._lock_fd = None
             logger.info("dusky_model daemon exited cleanly")
         return 0
 

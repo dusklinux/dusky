@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Lightweight stdlib-only CLI trigger & controller for dusky_model (Python 3.15+).
 
-Uses a non-blocking O_RDONLY flock probe on daemon.lock so read-only/stop/config commands
-never wake a socket-activated idle daemon or dGPU.
+Uses a lock-free Linux F_OFD_GETLK probe on daemon.lock so read-only/stop/config commands
+never contend with concurrent probes or daemon startup and never wake a socket-activated
+idle daemon or dGPU.
 """
 
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 import shutil
@@ -28,7 +28,6 @@ from backends import unload_granite, unload_phonon
 from config import (
     config_path,
     control_socket_path,
-    daemon_lock_path,
     detect_cpu_topology,
     detect_gpus,
     detect_pipewire_sources,
@@ -36,6 +35,7 @@ from config import (
     llama_log_path,
     load_config,
     match_gpu,
+    probe_daemon_lock,
     resolve_llama_backend,
     runtime_log_path,
     update_config_values,
@@ -47,28 +47,8 @@ from config import (
 
 
 def probe_running_daemon() -> tuple[bool, int | None]:
-    """Check if daemon.py is live WITHOUT touching control.sock (never triggers socket activation)."""
-    lock_file = daemon_lock_path()
-    if not lock_file.exists():
-        return False, None
-    try:
-        fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return False, None
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            try:
-                raw = os.pread(fd, 32, 0).decode("ascii", errors="replace").strip()
-                pid = int(raw) if raw.isdigit() else None
-            except OSError:
-                pid = None
-            return True, pid
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False, None
-    finally:
-        os.close(fd)
+    """Check if daemon.py is live via lock-free F_OFD_GETLK without touching control.sock."""
+    return probe_daemon_lock()
 
 
 def _spawn_standalone_daemon(cfg_file: Path) -> None:
@@ -161,9 +141,25 @@ def send_rpc(
         return _connect_and_exchange()
 
 
+def _warn_if_config_mismatch(resp: dict[str, Any], cfg_file: Path, *, explicit_config: bool) -> None:
+    if not explicit_config:
+        return
+    daemon_cfg = resp.get("config_path")
+    if not isinstance(daemon_cfg, str) or not daemon_cfg:
+        return
+    try:
+        if Path(daemon_cfg).expanduser().resolve() != cfg_file.expanduser().resolve():
+            print(
+                f"dusky_model: warning: running daemon uses {daemon_cfg}, ignoring --config {cfg_file}",
+                file=sys.stderr,
+            )
+    except OSError:
+        pass
+
+
 def _offline_status(cfg_file: Path) -> dict[str, Any]:
     cfg = load_config(cfg_file)
-    gpus = detect_gpus()
+    gpus = detect_gpus(query_vram=False)
     target = resolve_llama_backend(cfg, gpus=gpus)
     gpu_info = target.get("gpu")
     return {
@@ -223,7 +219,7 @@ def _print_result(resp: dict[str, Any], *, as_json: bool) -> int:
 
 def _cmd_devices(cfg_file: Path, *, as_json: bool) -> int:
     cfg = load_config(cfg_file)
-    gpus = detect_gpus()
+    gpus = detect_gpus(query_vram=True)
     target = resolve_llama_backend(cfg, gpus=gpus)
     topo = detect_cpu_topology()
     pw = detect_pipewire_sources()
@@ -306,7 +302,6 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
             status_visible = False
             streaming_llm = False
             tts_playing = False
-            seen_active = False
             cur_state = "active"
             cur_phase = "listening"
             buf = bytearray()
@@ -354,12 +349,8 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                             if stop_on_exit:
                                 try:
                                     ev_j = json.loads(text_line)
-                                    if ev_j.get("event") == "state":
-                                        st = str(ev_j.get("state") or "idle")
-                                        if st in {"active", "paused"}:
-                                            seen_active = True
-                                        elif seen_active and st == "idle":
-                                            return 0
+                                    if ev_j.get("event") == "state" and str(ev_j.get("state") or "idle") == "idle":
+                                        return 0
                                 except ValueError:
                                     pass
                             continue
@@ -372,8 +363,6 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                         if kind == "state":
                             cur_state = str(ev.get("state") or "idle")
                             tts_playing = bool(ev.get("playing", False))
-                            if cur_state in {"active", "paused"}:
-                                seen_active = True
                             cur_phase = idle_phase()
                             clear_status()
                             vad_name = ev.get("vad_engine", "auto")
@@ -384,7 +373,7 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                                 f"(Ctrl+C to {'stop' if stop_on_exit else 'detach'})",
                                 flush=True,
                             )
-                            if stop_on_exit and seen_active and cur_state == "idle":
+                            if stop_on_exit and cur_state == "idle":
                                 return 0
                         elif kind == "mic_level":
                             db = float(ev.get("db", -70.0))
@@ -564,6 +553,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = _build_parser()
     args = ap.parse_args(argv)
     cmd = args.command or "toggle"
+    explicit_config = args.config is not None
     cfg_file = config_path(args.config)
     as_json = bool(args.json)
 
@@ -579,8 +569,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "update":
         setup_script = _APP_DIR / "setup.sh"
         if not setup_script.is_file():
-            print(f"setup.sh not found at {setup_script}", file=sys.stderr)
-            return 1
+            return _print_result({"ok": False, "error": f"setup.sh not found at {setup_script}"}, as_json=as_json)
         os.execv(str(setup_script), [str(setup_script), *args.setup_args])
 
     running, _pid = probe_running_daemon()
@@ -588,19 +577,23 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "status":
         if not running:
             return _print_result(_offline_status(cfg_file), as_json=as_json)
-        return _print_result(send_rpc({"cmd": "status"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+        resp = send_rpc({"cmd": "status"}, cfg_file=cfg_file, wake=False)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        return _print_result(resp, as_json=as_json)
 
     if cmd == "watch":
         return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=False)
 
     if cmd == "chat":
         resp = send_rpc({"cmd": "start"}, cfg_file=cfg_file, wake=True)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
         if not resp.get("ok"):
             return _print_result(resp, as_json=as_json)
         return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=True)
 
     if cmd in {"toggle", "start"}:
         resp = send_rpc({"cmd": cmd}, cfg_file=cfg_file, wake=True)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
         if not resp.get("ok"):
             return _print_result(resp, as_json=as_json)
         if getattr(args, "watch", False) and resp.get("state") in {"active", "paused"}:
@@ -613,28 +606,36 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "stop":
         if not running:
             return _print_result({**_offline_status(cfg_file), "event": "already_stopped"}, as_json=as_json)
-        return _print_result(send_rpc({"cmd": "stop"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+        resp = send_rpc({"cmd": "stop"}, cfg_file=cfg_file, wake=False)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        return _print_result(resp, as_json=as_json)
 
     if cmd == "pause":
         if not running:
             return _print_result({"ok": False, "error": "No active voice session", "state": "idle"}, as_json=as_json)
-        return _print_result(send_rpc({"cmd": "pause"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+        resp = send_rpc({"cmd": "pause"}, cfg_file=cfg_file, wake=False)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        return _print_result(resp, as_json=as_json)
 
     if cmd in {"interrupt", "reset"}:
         if not running:
             return _print_result({**_offline_status(cfg_file), "event": "not_running"}, as_json=as_json)
-        return _print_result(send_rpc({"cmd": cmd}, cfg_file=cfg_file, wake=False), as_json=as_json)
+        resp = send_rpc({"cmd": cmd}, cfg_file=cfg_file, wake=False)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        return _print_result(resp, as_json=as_json)
 
     if cmd == "reload":
         load_config(cfg_file)
         if not running:
             return _print_result({**_offline_status(cfg_file), "event": "config_validated_idle"}, as_json=as_json)
-        return _print_result(send_rpc({"cmd": "reload"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+        resp = send_rpc({"cmd": "reload"}, cfg_file=cfg_file, wake=False)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        return _print_result(resp, as_json=as_json)
 
     if cmd == "backend":
         gpu_dev = args.gpu_device
         if gpu_dev is not None and gpu_dev.lower() != "auto":
-            gpus = detect_gpus()
+            gpus = detect_gpus(query_vram=False)
             matched = match_gpu(gpus, gpu_dev)
             if matched is None:
                 return _print_result(
@@ -651,7 +652,9 @@ def main(argv: list[str] | None = None) -> int:
             payload: dict[str, Any] = {"cmd": "set_backend", "backend": args.mode}
             if gpu_dev is not None:
                 payload["gpu_device"] = gpu_dev
-            return _print_result(send_rpc(payload, cfg_file=cfg_file, wake=False), as_json=as_json)
+            resp = send_rpc(payload, cfg_file=cfg_file, wake=False)
+            _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+            return _print_result(resp, as_json=as_json)
 
         updates: dict[tuple[str, str], Any] = {("llama", "backend"): args.mode}
         if gpu_dev is not None:
@@ -664,10 +667,9 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "model":
         resolved = verify_gguf_file(args.path, "GGUF model")
         if running:
-            return _print_result(
-                send_rpc({"cmd": "set_model", "path": str(resolved)}, cfg_file=cfg_file, wake=False),
-                as_json=as_json,
-            )
+            resp = send_rpc({"cmd": "set_model", "path": str(resolved)}, cfg_file=cfg_file, wake=False)
+            _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+            return _print_result(resp, as_json=as_json)
         update_config_values({("model", "path"): str(resolved)}, path=cfg_file)
         return _print_result(
             {**_offline_status(cfg_file), "event": "model_updated_offline", "model_path": str(resolved)},
@@ -677,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "unload":
         if running:
             resp = send_rpc({"cmd": "unload"}, cfg_file=cfg_file, wake=False)
+            _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
         else:
             resp = {**_offline_status(cfg_file), "event": "already_unloaded", "llama_evicted": False}
         if args.all:
@@ -693,5 +696,8 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
-        print(f"dusky_model: {exc}", file=sys.stderr)
+        if "--json" in sys.argv[1:]:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"dusky_model: {exc}", file=sys.stderr)
         sys.exit(1)

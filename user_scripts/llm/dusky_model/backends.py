@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """External engine adapters for dusky_model:
-  - GraniteSTTClient: dusky_granite SOCK_SEQPACKET IPC + interruptible dusky_trigger cold-start +
-                      deterministic job-verified deferred WAV cleanup + typed STTOutcome
-  - LlamaLLMClient: stdlib http.client SSE streaming + socket-shutdown barge-in + 503 retry +
-                    <think>/reasoning stripper + deterministic sentence chunker + provisional history
-  - PhononTTSClient: dusky_phonon SOCK_STREAM bounded lookahead multiplexer + TOCTOU-free barge-in +
-                     cross-turn preservation + strict response_playing invariant
+  - GraniteSTTClient: dusky_granite SOCK_SEQPACKET IPC (selectors + abortable) + deadlock-free
+                      dusky_trigger cold-start + deterministic deferred WAV cleanup + typed STTOutcome
+  - LlamaLLMClient: stdlib http.client SSE streaming + race-free SHUT_RDWR barge-in + interruptible
+                    503 retry + <think>/reasoning stripper + deterministic sentence chunker + provisional history
+  - PhononTTSClient: dusky_phonon SOCK_STREAM bounded lookahead multiplexer + fenced async stop RPC +
+                     strict _active_lock/response_playing invariant + cross-turn preservation
 """
 
 from __future__ import annotations
@@ -47,16 +47,6 @@ logger = logging.getLogger("dusky_model.backends")
 # === Pipeline Sentinels & Typed Messages ===
 
 PIPELINE_END: bytes = b"END"
-
-
-class _SessionEndType:
-    """Soft control sentinel resetting per-session worker state without stopping threads."""
-
-    def __repr__(self) -> str:
-        return "SESSION_END"
-
-
-SESSION_END = _SessionEndType()
 
 
 @dataclass(slots=True, frozen=True)
@@ -244,6 +234,43 @@ class ConversationHistory:
 
 _MAX_SEQPACKET = 65536
 _STALE_WAV_SWEEP_AGE_S = 300.0
+_MAX_TRIGGER_CAPTURE_BYTES = 256 * 1024
+
+
+class _STTAborted(Exception):
+    def __init__(self, *, handed: bool, detail: str = "aborted") -> None:
+        super().__init__(detail)
+        self.handed = handed
+        self.detail = detail
+
+
+class _STTTimeout(TimeoutError):
+    def __init__(self, message: str, *, handed: bool) -> None:
+        super().__init__(message)
+        self.handed = handed
+
+
+def sweep_stale_turns_dir(max_age_s: float = _STALE_WAV_SWEEP_AGE_S) -> int:
+    """Unlink aged orphan WAV files from $XDG_RUNTIME_DIR/dusky_model/turns."""
+    try:
+        tdir = turns_dir()
+    except RuntimeError:
+        return 0
+    if not tdir.is_dir():
+        return 0
+    cutoff = time.time() - max(30.0, max_age_s)
+    removed = 0
+    try:
+        for wav in tdir.glob("*.wav"):
+            try:
+                if wav.stat().st_mtime < cutoff:
+                    wav.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return removed
 
 
 def _resolve_trigger_executable(trigger_bin: str) -> str:
@@ -262,7 +289,7 @@ def drain_latest_vad_audio(
     cancel_scope: CancelScope,
     speculative_turns: SpeculativeTurnTracker,
 ) -> tuple[VADAudio | None, Any | None]:
-    """Coalesce queued VADAudio items to the latest non-stale turn, preserving control sentinels."""
+    """Coalesce queued VADAudio items to the latest non-stale turn, preserving PIPELINE_END."""
     latest: VADAudio | None = (
         first_item
         if not cancel_scope.is_stale(first_item.cancel_generation)
@@ -276,7 +303,7 @@ def drain_latest_vad_audio(
             nxt = queue_in.get_nowait()
         except Empty:
             break
-        if nxt is SESSION_END or nxt == PIPELINE_END:
+        if nxt == PIPELINE_END:
             deferred_control = nxt
             latest = None
             break
@@ -302,28 +329,18 @@ class GraniteSTTClient:
         # Entries: (wav_path, job_file_or_none, created_monotonic)
         self._pending_wavs: list[tuple[Path, Path | None, float]] = []
         self._swept_stale_dir = False
+        self._state_dir: Path = granite_state_dir()
 
     def update_config(self, cfg: DuskyConfig) -> None:
         self._cfg = cfg
+        self._state_dir = granite_state_dir()
 
     def _sweep_aged_turns_dir_once(self) -> None:
         with self._wav_lock:
             if self._swept_stale_dir:
                 return
             self._swept_stale_dir = True
-        tdir = turns_dir()
-        if not tdir.is_dir():
-            return
-        cutoff = time.time() - _STALE_WAV_SWEEP_AGE_S
-        try:
-            for wav in tdir.glob("*.wav"):
-                try:
-                    if wav.stat().st_mtime < cutoff:
-                        wav.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        except OSError:
-            pass
+        sweep_stale_turns_dir()
 
     def _defer_wav_cleanup(self, wav_path: Path, job_file: Path | None) -> None:
         with self._wav_lock:
@@ -371,16 +388,79 @@ class GraniteSTTClient:
         return wav_path
 
     @staticmethod
-    def _send_seqpacket(payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+    def _wait_socket_event(
+        sock: socket.socket,
+        event_mask: int,
+        deadline: float,
+        *,
+        is_aborted: Callable[[], bool],
+        handed: bool,
+    ) -> None:
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(sock, event_mask)
+            while True:
+                if is_aborted():
+                    raise _STTAborted(handed=handed, detail="aborted_during_ipc")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise _STTTimeout("dusky_granite control socket timed out", handed=handed)
+                if sel.select(timeout=min(0.025, remaining)):
+                    return
+        finally:
+            sel.close()
+
+    @classmethod
+    def _send_seqpacket(
+        cls,
+        payload: dict[str, Any],
+        *,
+        timeout: float,
+        is_aborted: Callable[[], bool],
+    ) -> dict[str, Any]:
         sock_path = granite_socket_path()
         blob = json.dumps(payload).encode("utf-8")
         if len(blob) > _MAX_SEQPACKET:
             raise ValueError("STT request exceeds SEQPACKET limit")
+
+        deadline = time.monotonic() + timeout
+        sent = False
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC) as sock:
-            sock.settimeout(timeout)
-            sock.connect(str(sock_path))
-            sock.sendmsg([blob])
-            data, _, flags, _ = sock.recvmsg(_MAX_SEQPACKET)
+            sock.setblocking(False)
+            try:
+                sock.connect(str(sock_path))
+            except BlockingIOError:
+                cls._wait_socket_event(sock, selectors.EVENT_WRITE, deadline, is_aborted=is_aborted, handed=False)
+                err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if err != 0:
+                    raise OSError(err, os.strerror(err))
+            except OSError as exc:
+                if exc.errno == errno.EINPROGRESS:
+                    cls._wait_socket_event(sock, selectors.EVENT_WRITE, deadline, is_aborted=is_aborted, handed=False)
+                    err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if err != 0:
+                        raise OSError(err, os.strerror(err))
+                else:
+                    raise
+
+            while True:
+                if is_aborted():
+                    raise _STTAborted(handed=False, detail="aborted_before_send")
+                try:
+                    sock.sendmsg([blob])
+                    sent = True
+                    break
+                except BlockingIOError:
+                    cls._wait_socket_event(sock, selectors.EVENT_WRITE, deadline, is_aborted=is_aborted, handed=False)
+
+            while True:
+                cls._wait_socket_event(sock, selectors.EVENT_READ, deadline, is_aborted=is_aborted, handed=sent)
+                try:
+                    data, _, flags, _ = sock.recvmsg(_MAX_SEQPACKET)
+                    break
+                except BlockingIOError:
+                    continue
+
         if flags & getattr(socket, "MSG_TRUNC", 0x20):
             raise RuntimeError("dusky_granite response truncated")
         if not data:
@@ -398,7 +478,7 @@ class GraniteSTTClient:
         stop_event: threading.Event,
         timeout: float = 30.0,
     ) -> tuple[str, dict[str, Any]]:
-        """Wake cold-stopped dusky_granite via dusky_trigger without killing mid-bootstrap on turn reopen."""
+        """Wake cold-stopped dusky_granite via dusky_trigger with non-blocking pipe draining."""
         trigger = _resolve_trigger_executable(self._cfg.stt.trigger_bin)
         try:
             proc = subprocess.Popen(
@@ -406,66 +486,124 @@ class GraniteSTTClient:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True,
                 close_fds=True,
             )
         except OSError as exc:
             return "error", {"ok": False, "error": str(exc)}
 
+        assert proc.stdout is not None and proc.stderr is not None
+        out_fd = proc.stdout.fileno()
+        err_fd = proc.stderr.fileno()
+        os.set_blocking(out_fd, False)
+        os.set_blocking(err_fd, False)
+
+        sel = selectors.DefaultSelector()
+        sel.register(out_fd, selectors.EVENT_READ, data="stdout")
+        sel.register(err_fd, selectors.EVENT_READ, data="stderr")
+
+        out_buf = bytearray()
+        err_buf = bytearray()
         deadline = time.monotonic() + timeout
-        while True:
-            if proc.poll() is not None:
-                stdout, stderr = proc.communicate()
-                out_str = (stdout or "").strip()
-                if out_str:
-                    try:
-                        parsed = json.loads(out_str)
-                        if isinstance(parsed, dict):
-                            return "ok", parsed
-                    except ValueError:
-                        pass
-                err_str = (stderr or "").strip()
-                return "ok", {
-                    "ok": False,
-                    "error": err_str or out_str or f"dusky_trigger exited with code {proc.returncode}",
-                }
+        handed_to_reaper = False
 
-            if stop_event.is_set():
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.5)
-                except (OSError, subprocess.TimeoutExpired):
+        def _close_pipes() -> None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
                     try:
-                        proc.kill()
-                        proc.wait(timeout=1.0)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-                return "aborted", {"ok": False, "error": "shutdown"}
-
-            if is_aborted():
-                # Do NOT kill dusky_trigger on a turn reopen (could leave dusky_granite half-started);
-                # reap it quietly in a tiny daemon thread and defer WAV cleanup.
-                def _reap(p: subprocess.Popen[str]) -> None:
-                    try:
-                        p.communicate(timeout=timeout)
-                    except Exception:
-                        pass
-
-                threading.Thread(target=_reap, args=(proc,), name="stt-trigger-reap", daemon=True).start()
-                return "aborted", {"ok": False, "error": "turn_aborted"}
-
-            if time.monotonic() >= deadline:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=1.0)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        proc.kill()
+                        stream.close()
                     except OSError:
                         pass
-                return "error", {"ok": False, "error": f"{self._cfg.stt.trigger_bin} timed out after {timeout:.0f}s"}
 
-            time.sleep(0.025)
+        try:
+            while True:
+                if stop_event.is_set():
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    return "aborted", {"ok": False, "error": "shutdown"}
+
+                if is_aborted():
+                    # Do NOT kill dusky_trigger on a turn reopen (could leave dusky_granite half-started);
+                    # hand off pipe draining + reaping to a tiny daemon thread and defer WAV cleanup.
+                    handed_to_reaper = True
+                    rem_timeout = max(5.0, deadline - time.monotonic())
+
+                    def _reap(p: subprocess.Popen[bytes], wait_s: float) -> None:
+                        try:
+                            p.communicate(timeout=wait_s)
+                        except Exception:
+                            try:
+                                p.kill()
+                                p.wait(timeout=1.0)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+
+                    threading.Thread(
+                        target=_reap, args=(proc, rem_timeout), name="stt-trigger-reap", daemon=True
+                    ).start()
+                    return "aborted", {"ok": False, "error": "turn_aborted"}
+
+                if time.monotonic() >= deadline:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=1.0)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+                    return "error", {"ok": False, "error": f"{self._cfg.stt.trigger_bin} timed out after {timeout:.0f}s"}
+
+                if sel.get_map():
+                    for key, _ in sel.select(timeout=0.025):
+                        fd = int(key.fd)
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except BlockingIOError:
+                            continue
+                        except OSError:
+                            chunk = b""
+                        if not chunk:
+                            try:
+                                sel.unregister(fd)
+                            except (KeyError, ValueError):
+                                pass
+                            continue
+                        target_buf = out_buf if key.data == "stdout" else err_buf
+                        if len(target_buf) < _MAX_TRIGGER_CAPTURE_BYTES:
+                            target_buf.extend(chunk[: _MAX_TRIGGER_CAPTURE_BYTES - len(target_buf)])
+                else:
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.025)
+
+                if proc.poll() is not None and not sel.get_map():
+                    break
+        finally:
+            sel.close()
+            if not handed_to_reaper:
+                _close_pipes()
+
+        out_str = out_buf.decode("utf-8", errors="replace").strip()
+        if out_str:
+            try:
+                parsed = json.loads(out_str)
+                if isinstance(parsed, dict):
+                    return "ok", parsed
+            except ValueError:
+                pass
+        err_str = err_buf.decode("utf-8", errors="replace").strip()
+        return "ok", {
+            "ok": False,
+            "error": err_str or out_str or f"dusky_trigger exited with code {proc.returncode}",
+        }
 
     @staticmethod
     def _is_transient_busy(resp: dict[str, Any]) -> bool:
@@ -492,10 +630,16 @@ class GraniteSTTClient:
 
         while not is_aborted():
             try:
-                resp = self._send_seqpacket(payload, timeout=min(10.0, self._cfg.stt.timeout_s))
-            except TimeoutError as exc:
+                resp = self._send_seqpacket(
+                    payload,
+                    timeout=min(10.0, self._cfg.stt.timeout_s),
+                    is_aborted=is_aborted,
+                )
+            except _STTAborted as exc:
+                return "aborted", None, (handed or exc.handed), exc.detail
+            except _STTTimeout as exc:
                 # Never fall back to dusky_trigger on socket timeout (risks duplicate submission).
-                return "error", None, True, f"dusky_granite control socket timed out: {exc}"
+                return "error", None, (handed or exc.handed), str(exc)
             except OSError as exc:
                 if exc.errno not in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK):
                     return "error", None, handed, f"dusky_granite socket error: {exc}"
@@ -567,7 +711,7 @@ class GraniteSTTClient:
             if sub_status != "ok" or not job_id:
                 return STTOutcome("error", detail=detail or "submit_failed")
 
-            job_file = granite_state_dir() / "jobs" / f"{job_id}.json"
+            job_file = self._state_dir / "jobs" / f"{job_id}.json"
             deadline = time.monotonic() + self._cfg.stt.timeout_s
             poll_s = 0.015
 
@@ -682,7 +826,7 @@ _WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
 
 
 def clean_for_speech(text: str) -> str:
-    """Strip markdown and stray reasoning tags while keeping natural punctuation for TTS cadence."""
+    """Strip markdown and stray reasoning tags while skipping empty/punctuation-only chunks."""
     s = _THINK_TAG_RE.sub(" ", text)
     s = _MD_LINK_RE.sub(r"\1", s)
     s = _MD_CODEFENCE_RE.sub(" ", s)
@@ -691,8 +835,10 @@ def clean_for_speech(text: str) -> str:
     s = _MD_INLINE_RE.sub("", s)
     s = _MD_EMPH_RE.sub(r"\1", s)
     s = s.replace("\n", " ")
-    s = _WHITESPACE_RE.sub(" ", s)
-    return s.strip()
+    s = _WHITESPACE_RE.sub(" ", s).strip()
+    if not any(ch.isalnum() for ch in s):
+        return ""
+    return s
 
 
 class ThinkStripper:
@@ -845,7 +991,7 @@ class SpokenSentenceChunker:
             return nl + 1
 
         # 2. Sentence boundary (. ! ? …) followed by whitespace (guarding abbreviations, decimals,
-        #    and merging short 1-word openers like "Sure." into the following sentence on chunk 0).
+        #    ordinals, and merging short 1-word openers like "Sure." into the following sentence on chunk 0).
         for idx in range(n - 1):
             ch = buf[idx]
             if ch not in ".!?…":
@@ -895,16 +1041,19 @@ class SpokenSentenceChunker:
             return False
         if token in _ABBREVIATIONS:
             return True
-        if len(token) == 1 and (token.isalpha() or token.isdigit()):
+        if len(token) == 1 and token.isalpha():
+            return True
+        # Guard single- and multi-digit list ordinals ("1. ", "10. ", "12. ") without blocking 4-digit years.
+        if token.isdigit() and len(token) <= 3:
             return True
         return False
 
 
-# === Llama LLM Client (Stdlib HTTP SSE + Instant Socket-Shutdown Barge-In) ===
+# === Llama LLM Client (Stdlib HTTP SSE + Race-Free SHUT_RDWR Barge-In) ===
 
 
 class LlamaLLMClient:
-    """Streams /v1/chat/completions from local llama-server with instant barge-in socket abort."""
+    """Streams /v1/chat/completions from local llama-server with race-free barge-in socket abort."""
 
     def __init__(
         self,
@@ -923,30 +1072,32 @@ class LlamaLLMClient:
         self._history.set_max_turns(cfg.generation.max_history_turns)
 
     def abort_active(self) -> None:
-        """Forcibly shut down the active SSE TCP socket so llama-server cancels slot 0 decoding immediately."""
+        """Shut down the active SSE TCP socket under _conn_lock without closing the fd cross-thread.
+
+        stream_turn() remains the sole closer of conn/sock after clearing _active_conn under
+        _conn_lock, eliminating kernel fd-reuse races during rapid barge-in cancellation.
+        """
         with self._conn_lock:
             conn = self._active_conn
-            self._active_conn = None
+            if conn is None:
+                return
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def _release_active_conn(self, conn: http.client.HTTPConnection | None) -> None:
         if conn is None:
             return
-        sock = getattr(conn, "sock", None)
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+        with self._conn_lock:
+            if self._active_conn is conn:
+                self._active_conn = None
         try:
             conn.close()
         except OSError:
             pass
-
-    def _set_active_conn(self, conn: http.client.HTTPConnection | None) -> None:
-        with self._conn_lock:
-            self._active_conn = conn
 
     def stream_turn(
         self,
@@ -1027,23 +1178,27 @@ class LlamaLLMClient:
         retry_deadline = time.monotonic() + 3.5
         backoff_s = 0.03
 
-        # Open SSE stream with brief 503 retry (slot 0 may still be draining after a barge-in abort).
+        # Open SSE stream with interruptible 503 retry (slot 0 may still be draining after a barge-in abort).
         while True:
             if is_aborted():
                 yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True)
                 return
+            conn = http.client.HTTPConnection(host, port, timeout=60.0)
             try:
-                conn = http.client.HTTPConnection(host, port, timeout=60.0)
-                self._set_active_conn(conn)
+                # Connect first so conn.sock is live before publishing to _active_conn.
+                conn.connect()
+                with self._conn_lock:
+                    if is_aborted():
+                        raise _STTAborted(handed=False, detail="aborted_on_connect")
+                    self._active_conn = conn
                 conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
                 resp = conn.getresponse()
+            except _STTAborted:
+                self._release_active_conn(conn)
+                yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True)
+                return
             except (OSError, http.client.HTTPException) as exc:
-                self._set_active_conn(None)
-                if conn is not None:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
+                self._release_active_conn(conn)
                 if is_aborted():
                     yield EndOfResponse(
                         turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True
@@ -1058,13 +1213,16 @@ class LlamaLLMClient:
                     resp.read()
                 except OSError:
                     pass
-                self._set_active_conn(None)
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                self._release_active_conn(conn)
                 logger.debug("llama-server returned 503 (slot busy); retrying in %.0fms", backoff_s * 1000)
-                time.sleep(backoff_s)
+                sleep_end = min(retry_deadline, time.monotonic() + backoff_s)
+                while time.monotonic() < sleep_end:
+                    if is_aborted():
+                        yield EndOfResponse(
+                            turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True
+                        )
+                        return
+                    time.sleep(0.015)
                 backoff_s = min(0.12, backoff_s * 1.5)
                 continue
 
@@ -1074,11 +1232,7 @@ class LlamaLLMClient:
                     err_body = resp.read(2048).decode("utf-8", errors="replace").strip()
                 except OSError:
                     pass
-                self._set_active_conn(None)
-                try:
-                    conn.close()
-                except OSError:
-                    pass
+                self._release_active_conn(conn)
                 msg = f"llama-server HTTP {resp.status}: {err_body}"
                 logger.error("%s", msg)
                 yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, error=msg)
@@ -1190,11 +1344,7 @@ class LlamaLLMClient:
                     )
                     chunk_idx += 1
         finally:
-            self._set_active_conn(None)
-            try:
-                conn.close()
-            except OSError:
-                pass
+            self._release_active_conn(conn)
             self._llama_mgr.mark_activity()
             full_text = " ".join(full_spoken_parts).strip()
             logger.debug(
@@ -1219,7 +1369,7 @@ class LlamaLLMClient:
         )
 
 
-# === Phonon TTS Client (SOCK_STREAM Multiplexer + Strict response_playing Invariant) ===
+# === Phonon TTS Client (SOCK_STREAM Multiplexer + Fenced Async Stop + Strict response_playing) ===
 
 
 _TERMINAL_TTS_EVENTS = frozenset(
@@ -1264,6 +1414,15 @@ class PhononTTSClient:
         self._active_lock = threading.Lock()
         self._active_reqs: dict[int, _ActiveSpeakReq] = {}
 
+        # Dedicated non-blocking stop-RPC dispatcher with fence so barge-in never blocks
+        # vad-worker or daemon loop while preventing a delayed stop from killing a newer speak.
+        self._stop_cond = threading.Condition()
+        self._stop_gen: int = 0
+        self._stop_done_gen: int = 0
+        self._stop_unconditional: bool = False
+        self._stop_closed: bool = False
+        self._stop_thread: threading.Thread | None = None
+
     def update_config(self, cfg: DuskyConfig) -> None:
         self._cfg = cfg
 
@@ -1289,39 +1448,97 @@ class PhononTTSClient:
         parsed = json.loads(line)
         return parsed if isinstance(parsed, dict) else {"ok": True, "raw": parsed}
 
-    def stop_playback(self, *, force: bool = False) -> None:
-        """Immediately halt dusky_phonon playback without waking an idle socket-activated service."""
-        with self._active_lock:
-            active_reqs = list(self._active_reqs.values())
-        was_active = self.response_playing.is_set() or bool(active_reqs)
+    def _stop_rpc_loop(self) -> None:
+        while True:
+            with self._stop_cond:
+                while not self._stop_closed and self._stop_gen == self._stop_done_gen:
+                    self._stop_cond.wait()
+                if self._stop_gen == self._stop_done_gen and self._stop_closed:
+                    return
+                target_gen = self._stop_gen
+                unconditional = self._stop_unconditional
+                self._stop_unconditional = False
 
-        # Shut down active sockets without closing fds so TTSWorker's selector unregisters safely.
-        for req in active_reqs:
-            try:
-                req.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        self.response_playing.clear()
+            do_rpc = unconditional
+            if not do_rpc:
+                if shutil.which("systemctl"):
+                    try:
+                        res = subprocess.run(
+                            ["systemctl", "--user", "is-active", "--quiet", "dusky_phonon.service"],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=1.0,
+                            check=False,
+                        )
+                        do_rpc = res.returncode == 0
+                    except (OSError, subprocess.SubprocessError):
+                        do_rpc = False
+                else:
+                    do_rpc = True
 
-        if not was_active:
-            if not force:
-                return
-            if shutil.which("systemctl"):
-                res = subprocess.run(
-                    ["systemctl", "--user", "is-active", "--quiet", "dusky_phonon.service"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=2.0,
-                    check=False,
-                )
-                if res.returncode != 0:
+            if do_rpc:
+                try:
+                    self._send_oneshot({"cmd": "stop"}, timeout=0.5)
+                except (OSError, ValueError) as exc:
+                    logger.debug("dusky_phonon stop RPC skipped/failed: %s", exc)
+
+            with self._stop_cond:
+                if target_gen > self._stop_done_gen:
+                    self._stop_done_gen = target_gen
+                self._stop_cond.notify_all()
+                if self._stop_closed and self._stop_gen == self._stop_done_gen:
                     return
 
-        try:
-            self._send_oneshot({"cmd": "stop"}, timeout=2.0)
-        except (OSError, ValueError) as exc:
-            logger.debug("dusky_phonon stop RPC skipped/failed: %s", exc)
+    def _wait_for_stop_fence(self, timeout_s: float = 0.6) -> None:
+        deadline = time.monotonic() + timeout_s
+        with self._stop_cond:
+            while self._stop_done_gen < self._stop_gen:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                self._stop_cond.wait(remaining)
+
+    def stop_playback(self, *, force: bool = False) -> None:
+        """Immediately halt local TTS state and asynchronously flush dusky_phonon without blocking callers."""
+        with self._active_lock:
+            was_active = self.response_playing.is_set() or bool(self._active_reqs)
+            # Shut down active sockets under _active_lock (never closing fds cross-thread).
+            for req in self._active_reqs.values():
+                try:
+                    req.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            self.response_playing.clear()
+
+        if not was_active and not force:
+            return
+
+        with self._stop_cond:
+            if self._stop_closed:
+                return
+            self._stop_gen += 1
+            if was_active:
+                self._stop_unconditional = True
+            if self._stop_thread is None or not self._stop_thread.is_alive():
+                self._stop_thread = threading.Thread(
+                    target=self._stop_rpc_loop,
+                    name="phonon-stop",
+                    daemon=True,
+                )
+                self._stop_thread.start()
+            self._stop_cond.notify_all()
+
+    def close(self) -> None:
+        """Wait briefly for any in-flight stop RPC, then cleanly shut down the phonon-stop thread."""
+        self._wait_for_stop_fence(0.6)
+        with self._stop_cond:
+            self._stop_closed = True
+            thread = self._stop_thread
+            self._stop_thread = None
+            self._stop_cond.notify_all()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
 
     def _close_all_active(self) -> None:
         """Close all tracked speak sockets (called exclusively by TTSWorker's finally block)."""
@@ -1334,7 +1551,7 @@ class PhononTTSClient:
             except OSError:
                 pass
 
-    def _open_speak_request(self, chunk: TTSChunk, queued_chars_ahead: int) -> _ActiveSpeakReq | None:
+    def _open_speak_request(self, chunk: TTSChunk, queued_chars_ahead: int) -> tuple[_ActiveSpeakReq | None, str | None]:
         sock_path = phonon_socket_path()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
         try:
@@ -1350,18 +1567,25 @@ class PhononTTSClient:
             sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
             sock.setblocking(False)
         except OSError as exc:
-            logger.error("Failed to send speak chunk to dusky_phonon: %s", exc)
+            err = f"Failed to send speak chunk to dusky_phonon: {exc}"
+            logger.error("%s", err)
             try:
                 sock.close()
             except OSError:
                 pass
-            return None
+            return None, err
 
         # Conservative per-chunk watchdog accounts for audio queued ahead in lookahead.
         watchdog_s = max(20.0, len(chunk.text) * 0.25 + queued_chars_ahead * 0.14)
-        return _ActiveSpeakReq(sock=sock, chunk=chunk, deadline=time.monotonic() + watchdog_s)
+        return _ActiveSpeakReq(sock=sock, chunk=chunk, deadline=time.monotonic() + watchdog_s), None
 
-    def _handle_json_line(self, req: _ActiveSpeakReq, line: str) -> bool:
+    def _handle_json_line(
+        self,
+        req: _ActiveSpeakReq,
+        line: str,
+        *,
+        is_aborted: Callable[[], bool],
+    ) -> bool:
         """Process one newline-delimited JSON event from dusky_phonon. Returns True if terminal."""
         if not line:
             return False
@@ -1386,25 +1610,32 @@ class PhononTTSClient:
             return True
 
         if event in _ACTIVE_TTS_EVENTS or (ok is True and event not in _TERMINAL_TTS_EVENTS):
-            if not req.acknowledged_playing:
-                req.acknowledged_playing = True
-                self.response_playing.set()
-                self._history.record_spoken_chunk(
-                    req.chunk.turn_id,
-                    req.chunk.turn_revision,
-                    req.chunk.cancel_generation,
-                    req.chunk.text,
-                )
+            # Extend watchdog on live progress (guards slow cold-start or CPU-only TTS).
+            req.deadline = max(req.deadline, time.monotonic() + max(20.0, len(req.chunk.text) * 0.25))
+            with self._active_lock:
+                if is_aborted():
+                    return True
+                if not req.acknowledged_playing:
+                    req.acknowledged_playing = True
+                    self.response_playing.set()
+                    self._history.record_spoken_chunk(
+                        req.chunk.turn_id,
+                        req.chunk.turn_revision,
+                        req.chunk.cancel_generation,
+                        req.chunk.text,
+                    )
 
         if event in _TERMINAL_TTS_EVENTS:
-            if event in {"done", "finished", "completed"} and not req.acknowledged_playing:
-                req.acknowledged_playing = True
-                self._history.record_spoken_chunk(
-                    req.chunk.turn_id,
-                    req.chunk.turn_revision,
-                    req.chunk.cancel_generation,
-                    req.chunk.text,
-                )
+            if event in {"done", "finished", "completed"}:
+                with self._active_lock:
+                    if not is_aborted() and not req.acknowledged_playing:
+                        req.acknowledged_playing = True
+                        self._history.record_spoken_chunk(
+                            req.chunk.turn_id,
+                            req.chunk.turn_revision,
+                            req.chunk.cancel_generation,
+                            req.chunk.text,
+                        )
             return True
 
         return False
@@ -1422,9 +1653,9 @@ class PhononTTSClient:
     ) -> Any | None:
         """Consume one full LLM response (TTSChunks + EndOfResponse), multiplexing up to lookahead_chunks.
 
-        Returns any deferred control sentinel (SESSION_END / PIPELINE_END) OR any non-stale
-        item belonging to a newer turn encountered while reading/draining, so newer turns are
-        never dropped. Guarantees response_playing is cleared in finally on every exit path.
+        Returns PIPELINE_END OR any non-stale item belonging to a newer turn encountered while
+        reading/draining, so newer turns are never dropped. Guarantees response_playing is cleared
+        in finally on every exit path.
         """
         turn_id = first_item.turn_id
         turn_rev = first_item.turn_revision
@@ -1463,6 +1694,9 @@ class PhononTTSClient:
         committed = False
         first_audio_logged = False
         aborted = False
+        dispatched_count = 0
+        dispatch_failures = 0
+        tts_error_emitted = False
         sel = selectors.DefaultSelector()
 
         def unregister_and_close(fd: int) -> None:
@@ -1507,7 +1741,7 @@ class PhononTTSClient:
                     except Empty:
                         break
 
-                    if nxt is SESSION_END or nxt == PIPELINE_END:
+                    if nxt == PIPELINE_END:
                         deferred_item = nxt
                         aborted = True
                         break
@@ -1538,9 +1772,27 @@ class PhononTTSClient:
                         queued_chars = sum(len(r.chunk.text) for r in self._active_reqs.values())
                     if active_count >= lookahead:
                         break
+
+                    # Fence against any prior async stop RPC before opening a new speak socket.
+                    self._wait_for_stop_fence(0.6)
+                    if is_aborted():
+                        aborted = True
+                        break
+
                     chunk = pending_chunks.popleft()
-                    req = self._open_speak_request(chunk, queued_chars)
+                    req, err_msg = self._open_speak_request(chunk, queued_chars)
                     if req is None:
+                        dispatch_failures += 1
+                        if not tts_error_emitted and on_event is not None:
+                            tts_error_emitted = True
+                            on_event(
+                                {
+                                    "event": "error",
+                                    "ts": time.time(),
+                                    "stage": "tts",
+                                    "message": err_msg or "Failed to dispatch TTS chunk",
+                                }
+                            )
                         continue
 
                     # Close TOCTOU window: re-check abort under _active_lock before registering.
@@ -1563,6 +1815,7 @@ class PhononTTSClient:
                         aborted = True
                         break
 
+                    dispatched_count += 1
                     if not first_audio_logged:
                         first_audio_logged = True
                         ttfa_ms = (time.perf_counter() - chunk.speech_end_at_s) * 1000.0
@@ -1623,13 +1876,17 @@ class PhononTTSClient:
                         while b"\n" in req.buf:
                             raw_line, _, rest = req.buf.partition(b"\n")
                             req.buf = bytearray(rest)
-                            if self._handle_json_line(req, raw_line.decode("utf-8", errors="replace").strip()):
+                            if self._handle_json_line(
+                                req,
+                                raw_line.decode("utf-8", errors="replace").strip(),
+                                is_aborted=is_aborted,
+                            ):
                                 done = True
                                 break
                     elif not done:
                         tail = req.buf.decode("utf-8", errors="replace").strip()
                         if tail:
-                            self._handle_json_line(req, tail)
+                            self._handle_json_line(req, tail, is_aborted=is_aborted)
                         done = True
 
                     if done:
@@ -1648,7 +1905,7 @@ class PhononTTSClient:
                     nxt = queue_in.get_nowait()
                 except Empty:
                     break
-                if nxt is SESSION_END or nxt == PIPELINE_END:
+                if nxt == PIPELINE_END:
                     deferred_item = nxt
                     break
                 if isinstance(nxt, (TTSChunk, EndOfResponse)):
@@ -1675,7 +1932,8 @@ class PhononTTSClient:
                     }
                 )
 
-            if aborted or (end_item is not None and (end_item.cancelled or end_item.error)):
+            all_tts_failed = dispatch_failures > 0 and dispatched_count == 0
+            if aborted or all_tts_failed or (end_item is not None and (end_item.cancelled or end_item.error)):
                 pair = self._history.abort_turn(
                     turn_id,
                     turn_rev,

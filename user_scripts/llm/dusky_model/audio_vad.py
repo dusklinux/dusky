@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""PipeWire audio capture, 3-tier Silero/DSP VAD, CancelScope, and speculative turn tracker.
+"""PipeWire audio capture, AudioChannel, 3-tier Silero/DSP VAD, CancelScope, and speculative turn tracker.
 
 Audio framing is fixed to 16 kHz mono s16le in 512-sample (32 ms / 1024 byte) chunks.
 Zero heavy ML frameworks required:
-  - Tier 1: system python-onnxruntime + Silero ONNX (if already installed)
-  - Tier 2: libdusky_vad.so C11 shim compiled against host onnxruntime_c_api.h
+  - Tier 1: libdusky_vad.so C11 shim compiled against host onnxruntime_c_api.h
+  - Tier 2: system python-onnxruntime + Silero ONNX (if already installed)
   - Tier 3: pure-stdlib DC-blocked speech-band adaptive noise-floor VAD
 
 Thread ownership invariant:
   vad-worker is the sole owner/caller of VADProcessor, VADIterator, and VADEngine.
-  Mute, reset, and config updates arrive in-band as AudioControl messages on _audio_q.
+  Mute, reset, and config updates arrive in-band as AudioControl messages over AudioChannel.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from queue import Empty, Full, Queue
+from queue import Empty
 from typing import Any, NamedTuple, Protocol
 
 from config import (
@@ -49,15 +49,101 @@ _MODEL_RESET_IDLE_MS = 500
 _SHORT_SEGMENT_MIN_FRAGMENT_MS = 100.0
 
 
-# === In-Band Audio Queue Control Message ===
+# === In-Band Audio Control & Unified Single-Deque AudioChannel ===
 
 
 @dataclass(slots=True, frozen=True)
 class AudioControl:
-    """In-band control message delivered over _audio_q to keep vad-worker single-owner."""
+    """In-band control message delivered over AudioChannel to keep vad-worker single-owner."""
 
     kind: str  # "mute" | "reset" | "config"
     cfg: DuskyConfig | None = None
+
+
+class AudioChannel:
+    """Ordered, lock-safe audio/control channel with bounded PCM shedding and clean shutdown.
+
+    Guarantees:
+      - AudioControl messages are never dropped and never reordered relative to surviving frames.
+      - Overflow drops only the oldest PCM bytes frame while preserving control order.
+      - "mute" and "reset" atomically purge stale queued PCM frames before appending the control.
+      - close() is idempotent, clears stale PCM, and unblocks readers immediately with None.
+    """
+
+    def __init__(self, max_pcm: int = 128) -> None:
+        self._cond = threading.Condition()
+        self._items: deque[bytes | AudioControl] = deque()
+        self._pcm_count: int = 0
+        self._max_pcm: int = max(1, max_pcm)
+        self._closed: bool = False
+
+    def put_pcm(self, frame: bytes) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            if self._pcm_count >= self._max_pcm:
+                if self._items and isinstance(self._items[0], bytes):
+                    self._items.popleft()
+                    self._pcm_count -= 1
+                else:
+                    # Preserve any leading AudioControl items in exact FIFO order while dropping oldest PCM.
+                    rebuilt: deque[bytes | AudioControl] = deque()
+                    dropped = False
+                    for existing in self._items:
+                        if not dropped and isinstance(existing, bytes):
+                            dropped = True
+                            self._pcm_count -= 1
+                            continue
+                        rebuilt.append(existing)
+                    self._items = rebuilt
+            self._items.append(frame)
+            self._pcm_count += 1
+            self._cond.notify()
+
+    def put_control(self, ctrl: AudioControl) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            if ctrl.kind in ("mute", "reset"):
+                if self._pcm_count > 0:
+                    self._items = deque(item for item in self._items if not isinstance(item, bytes))
+                    self._pcm_count = 0
+                if (
+                    ctrl.kind == "mute"
+                    and self._items
+                    and isinstance(self._items[-1], AudioControl)
+                    and self._items[-1].kind == "mute"
+                ):
+                    return
+            self._items.append(ctrl)
+            self._cond.notify()
+
+    def get(self, timeout: float | None = None) -> bytes | AudioControl | None:
+        deadline = None if timeout is None else (time.monotonic() + timeout)
+        with self._cond:
+            while not self._items and not self._closed:
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise Empty
+                    self._cond.wait(remaining)
+            if self._closed:
+                return None
+            item = self._items.popleft()
+            if isinstance(item, bytes):
+                self._pcm_count -= 1
+            return item
+
+    def close(self) -> None:
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._items.clear()
+            self._pcm_count = 0
+            self._cond.notify_all()
 
 
 # === CancelScope (Lock-Protected Monotonic 32-bit Generation Counter) ===
@@ -134,7 +220,6 @@ class SpeculativeTurnTracker:
         self._condition = threading.Condition()
         self._sequence = 0
         self._current: _TurnReference | None = None
-        self._committed: set[_TurnReference] = set()
         self._pending_reopen_active: bool = False
         self._pending_reopen_deadline: float | None = None
         self._reopen_grace: float | None = None
@@ -142,7 +227,6 @@ class SpeculativeTurnTracker:
         self._last_final_at: float | None = None
         self._expedited_turn_id: str | None = None
         self._unanswered_reopen_s: float = max(0, unanswered_reopen_ms) / 1000.0
-        self._last_response_closed_at: float | None = None
 
     @property
     def phase(self) -> TurnPhase | None:
@@ -214,11 +298,13 @@ class SpeculativeTurnTracker:
         with self._condition:
             return self._pending_reopen_active
 
-    def speech_started(self, now: float | None = None) -> tuple[str, int, bool]:
+    def speech_started(self, now: float | None = None) -> tuple[str, int, bool, TurnPhase | None]:
+        """Start or reopen a turn. Returns (turn_id, revision, reopened, previous_phase)."""
         t = time.monotonic() if now is None else now
         with self._condition:
+            prev_phase = self._phase
             if self._current is not None and self._phase == TurnPhase.LISTENING:
-                return self._current.turn_id, self._current.revision, False
+                return self._current.turn_id, self._current.revision, False, prev_phase
             if (
                 self._current is not None
                 and self._phase == TurnPhase.SOFT_ENDED
@@ -231,9 +317,9 @@ class SpeculativeTurnTracker:
                 self._pending_reopen_deadline = None
                 self._reopen_grace = None
                 self._condition.notify_all()
-                return turn_id, revision + 1, True
+                return turn_id, revision + 1, True, prev_phase
             turn_id, revision = self._start_turn_locked()
-            return turn_id, revision, False
+            return turn_id, revision, False, prev_phase
 
     def _start_turn_locked(self) -> tuple[str, int]:
         self._sequence += 1
@@ -309,35 +395,9 @@ class SpeculativeTurnTracker:
         if turn_id is None or revision is None:
             return True
         with self._condition:
-            key = _TurnReference(turn_id, revision)
-            if key in self._committed:
-                return True
             if self._phase == TurnPhase.ABANDONED:
                 return False
-            return self._current == key
-
-    def is_committed(self, turn_id: str | None, revision: int | None = None) -> bool:
-        if turn_id is None:
-            return False
-        with self._condition:
-            if self._phase is TurnPhase.CLOSED and self._current is not None and self._current.turn_id == turn_id:
-                return revision is None or self._current.revision == revision
-            if revision is not None:
-                return _TurnReference(turn_id, revision) in self._committed
-            return any(ref.turn_id == turn_id for ref in self._committed)
-
-    def gate(
-        self,
-        turn_id: str | None,
-        revision: int | None,
-        *,
-        hold_for_grace: bool = True,
-        commit: bool = False,
-    ) -> TurnGate:
-        if turn_id is None or revision is None:
-            return _ACCEPT
-        with self._condition:
-            return self._gate_locked(turn_id, revision, hold_for_grace, commit)
+            return self._current == _TurnReference(turn_id, revision)
 
     def wait_for_gate(
         self,
@@ -364,22 +424,12 @@ class SpeculativeTurnTracker:
 
     def close(self, turn_id: str | None, revision: int | None) -> None:
         with self._condition:
-            self._last_response_closed_at = time.monotonic()
             if turn_id is None or revision is None:
                 return
             key = _TurnReference(turn_id, revision)
-            if key not in self._committed:
-                return
-            self._committed.remove(key)
-            if self._current == key:
+            if self._current == key and self._phase == TurnPhase.ANSWERING:
                 self._phase = TurnPhase.CLOSED
-            self._condition.notify_all()
-
-    def seconds_since_response_closed(self) -> float | None:
-        with self._condition:
-            if self._last_response_closed_at is None:
-                return None
-            return max(0.0, time.monotonic() - self._last_response_closed_at)
+                self._condition.notify_all()
 
     def _gate_locked(
         self,
@@ -389,10 +439,11 @@ class SpeculativeTurnTracker:
         commit: bool,
     ) -> TurnGate:
         key = _TurnReference(turn_id, revision)
-        if key in self._committed:
-            return _ACCEPT
         if self._phase == TurnPhase.ABANDONED or key != self._current:
             return _DROP
+        if self._phase == TurnPhase.ANSWERING:
+            return _ACCEPT
+
         now = time.monotonic()
         pending_deadline: float | None = None
         if self._pending_reopen_active:
@@ -407,7 +458,6 @@ class SpeculativeTurnTracker:
         if deadline is not None:
             return TurnGate(TurnGateAction.HOLD, deadline)
         if commit:
-            self._committed.add(key)
             self._phase = TurnPhase.ANSWERING
             self._reopen_grace = None
             self._condition.notify_all()
@@ -420,8 +470,6 @@ class SpeculativeTurnTracker:
             self._phase = None
             self._last_final_at = None
             self._expedited_turn_id = None
-            self._last_response_closed_at = None
-            self._committed.clear()
             self._pending_reopen_active = False
             self._pending_reopen_deadline = None
             self._reopen_grace = None
@@ -440,8 +488,47 @@ class VADEngine(Protocol):
     def close(self) -> None: ...
 
 
+class CShimVADEngine:
+    """Tier 1: Silero VAD v5/v6 via compiled libdusky_vad.so (zero Python ML deps, lowest RSS)."""
+
+    name = "silero-c-shim"
+    supports_confidence = True
+
+    def __init__(self, shim_path: Path, model_path: Path, intra_threads: int = 1) -> None:
+        lib = ctypes.CDLL(str(shim_path))
+        lib.vad_create.argtypes = (ctypes.c_char_p, ctypes.c_int)
+        lib.vad_create.restype = ctypes.c_void_p
+        lib.vad_reset.argtypes = (ctypes.c_void_p,)
+        lib.vad_reset.restype = None
+        lib.vad_step.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int)
+        lib.vad_step.restype = ctypes.c_float
+        lib.vad_destroy.argtypes = (ctypes.c_void_p,)
+        lib.vad_destroy.restype = None
+
+        handle = lib.vad_create(os.fsencode(model_path), max(1, intra_threads))
+        if not handle:
+            raise RuntimeError(f"vad_create failed for {model_path}")
+        self._lib = lib
+        self._handle: int | None = int(handle)
+
+    def reset(self) -> None:
+        if self._handle is not None:
+            self._lib.vad_reset(self._handle)
+
+    def step(self, pcm_frame: bytes) -> float:
+        if self._handle is None:
+            return 0.0
+        prob = float(self._lib.vad_step(self._handle, pcm_frame, FRAME_SAMPLES))
+        return 0.0 if prob < 0.0 or not math.isfinite(prob) else min(1.0, prob)
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._lib.vad_destroy(self._handle)
+            self._handle = None
+
+
 class OnnxPythonVADEngine:
-    """Tier 1: Silero VAD v5/v6 via system python-onnxruntime + numpy."""
+    """Tier 2: Silero VAD v5/v6 via system python-onnxruntime + numpy."""
 
     name = "silero-ort-python"
     supports_confidence = True
@@ -484,45 +571,6 @@ class OnnxPythonVADEngine:
 
     def close(self) -> None:
         self._session = None
-
-
-class CShimVADEngine:
-    """Tier 2: Silero VAD v5/v6 via compiled libdusky_vad.so (zero Python ML deps)."""
-
-    name = "silero-c-shim"
-    supports_confidence = True
-
-    def __init__(self, shim_path: Path, model_path: Path, intra_threads: int = 1) -> None:
-        lib = ctypes.CDLL(str(shim_path))
-        lib.vad_create.argtypes = (ctypes.c_char_p, ctypes.c_int)
-        lib.vad_create.restype = ctypes.c_void_p
-        lib.vad_reset.argtypes = (ctypes.c_void_p,)
-        lib.vad_reset.restype = None
-        lib.vad_step.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int)
-        lib.vad_step.restype = ctypes.c_float
-        lib.vad_destroy.argtypes = (ctypes.c_void_p,)
-        lib.vad_destroy.restype = None
-
-        handle = lib.vad_create(os.fsencode(model_path), max(1, intra_threads))
-        if not handle:
-            raise RuntimeError(f"vad_create failed for {model_path}")
-        self._lib = lib
-        self._handle: int | None = int(handle)
-
-    def reset(self) -> None:
-        if self._handle is not None:
-            self._lib.vad_reset(self._handle)
-
-    def step(self, pcm_frame: bytes) -> float:
-        if self._handle is None:
-            return 0.0
-        prob = float(self._lib.vad_step(self._handle, pcm_frame, FRAME_SAMPLES))
-        return 0.0 if prob < 0.0 or not math.isfinite(prob) else min(1.0, prob)
-
-    def close(self) -> None:
-        if self._handle is not None:
-            self._lib.vad_destroy(self._handle)
-            self._handle = None
 
 
 class EnergyVADEngine:
@@ -650,7 +698,7 @@ class EnergyVADEngine:
 
 
 def create_vad_engine(cfg: DuskyConfig) -> VADEngine:
-    """Resolve VAD engine in strict priority: python-onnxruntime -> libdusky_vad.so -> stdlib DSP."""
+    """Resolve VAD engine in strict priority: libdusky_vad.so -> python-onnxruntime -> stdlib DSP."""
     pref = cfg.vad.engine
     if pref == "energy":
         logger.info("Using pure-stdlib adaptive energy VAD (configured)")
@@ -660,15 +708,7 @@ def create_vad_engine(cfg: DuskyConfig) -> VADEngine:
     errors: list[str] = []
 
     if onnx_file.is_file():
-        # Tier 1: system python-onnxruntime + numpy
-        try:
-            eng = OnnxPythonVADEngine(onnx_file)
-            logger.info("Loaded VAD engine: %s (%s)", eng.name, onnx_file)
-            return eng
-        except Exception as exc:
-            errors.append(f"python-onnxruntime: {exc}")
-
-        # Tier 2: compiled C11 shim libdusky_vad.so
+        # Tier 1: compiled C11 shim libdusky_vad.so (fast startup, minimal RSS, zero Python ML deps)
         shim = vad_shim_path()
         if shim.is_file():
             try:
@@ -679,6 +719,14 @@ def create_vad_engine(cfg: DuskyConfig) -> VADEngine:
                 errors.append(f"libdusky_vad.so: {exc}")
         else:
             errors.append(f"libdusky_vad.so missing at {shim}")
+
+        # Tier 2: system python-onnxruntime + numpy
+        try:
+            eng = OnnxPythonVADEngine(onnx_file)
+            logger.info("Loaded VAD engine: %s (%s)", eng.name, onnx_file)
+            return eng
+        except Exception as exc:
+            errors.append(f"python-onnxruntime: {exc}")
     else:
         errors.append(f"silero_vad.onnx missing at {onnx_file}")
 
@@ -862,7 +910,7 @@ def _passes_pre_stt_sanity_gate(
     noise_rms: float | None,
     is_neural_vad: bool,
 ) -> tuple[bool, str]:
-    """Reject quiet noise drift and 1-frame clicks while preserving short words and moderate mics."""
+    """Reject quiet noise drift and 1-frame clicks while short-circuiting as soon as speech passes."""
     samples = array.array("h")
     samples.frombytes(pcm)
     total = len(samples)
@@ -898,12 +946,14 @@ def _passes_pre_stt_sanity_gate(
         rms = math.sqrt(energy / FRAME_SAMPLES)
         if rms > max_rms:
             max_rms = rms
-        zcr = zero_crossings / FRAME_SAMPLES
 
         if is_neural_vad:
             if rms >= speech_floor:
                 voiced_frames += 1
+            if clip_peak >= 0.008 and max_rms >= 0.0025 and voiced_frames >= 2:
+                return True, "ok"
         else:
+            zcr = zero_crossings / FRAME_SAMPLES
             if rms >= speech_floor and 0.008 <= zcr <= 0.55:
                 voiced_frames += 1
             if rms >= (speech_floor * 0.85) and 0.006 <= zcr <= 0.58:
@@ -912,17 +962,14 @@ def _passes_pre_stt_sanity_gate(
                     max_run = cur_run
             else:
                 cur_run = 0
+            if clip_peak >= 0.012 and max_rms >= speech_floor and voiced_frames >= 3 and max_run >= 2:
+                return True, "ok"
 
     if is_neural_vad:
-        if clip_peak < 0.008 or max_rms < 0.0025 or voiced_frames < 2:
-            return False, f"quiet_clip(peak={clip_peak:.4f},rms={max_rms:.4f},frames={voiced_frames})"
-        return True, "ok"
-
+        return False, f"quiet_clip(peak={clip_peak:.4f},rms={max_rms:.4f},frames={voiced_frames})"
     if clip_peak < 0.012 or max_rms < speech_floor:
         return False, f"below_floor(peak={clip_peak:.4f},rms={max_rms:.4f},floor={speech_floor:.4f})"
-    if voiced_frames < 3 or max_run < 2:
-        return False, f"impulsive_noise(voiced={voiced_frames},run={max_run},rms={max_rms:.4f})"
-    return True, "ok"
+    return False, f"impulsive_noise(voiced={voiced_frames},run={max_run},rms={max_rms:.4f})"
 
 
 class VADProcessor:
@@ -936,6 +983,7 @@ class VADProcessor:
         speculative_turns: SpeculativeTurnTracker,
         response_playing: threading.Event,
         on_barge_in: Callable[[int], None] | None = None,
+        on_abort_llm: Callable[[int], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._cfg = cfg
@@ -943,6 +991,7 @@ class VADProcessor:
         self.speculative_turns = speculative_turns
         self.response_playing = response_playing
         self._on_barge_in = on_barge_in
+        self._on_abort_llm = on_abort_llm
         self._on_event = on_event
 
         self.engine = create_vad_engine(cfg)
@@ -1159,6 +1208,51 @@ class VADProcessor:
         if was_started:
             self._emit("vad_speech_cancelled", reason=reason)
 
+    def _trigger_barge_in(
+        self,
+        turn_id: str,
+        turn_rev: int,
+        *,
+        reopened: bool,
+        active_ms: float,
+        confident_ms: float,
+        emit_start: bool,
+    ) -> None:
+        new_gen = self.cancel_scope.cancel()
+        self._turn_cancel_gen = new_gen
+        self.speculative_turns.expedite(turn_id)
+        if emit_start:
+            self._emit(
+                "vad_speech_start",
+                turn_id=turn_id,
+                turn_revision=turn_rev,
+                reopened=reopened,
+                barge_in=True,
+            )
+        logger.info(
+            "Barge-in confirmed (active=%.0fms, conf=%.0fms, turn=%s rev=%d, gen=%d)",
+            active_ms,
+            confident_ms,
+            turn_id,
+            turn_rev,
+            new_gen,
+        )
+        if self._on_barge_in is not None:
+            self._on_barge_in(new_gen)
+
+    def _trigger_llm_supersede(self, turn_id: str, turn_rev: int, *, reopened: bool) -> None:
+        new_gen = self.cancel_scope.cancel()
+        self._turn_cancel_gen = new_gen
+        logger.info(
+            "%s; aborting in-flight single-slot LLM decode (turn=%s rev=%d, gen=%d)",
+            "Turn reopened after validation" if reopened else "New turn superseded unfinished prefill",
+            turn_id,
+            turn_rev,
+            new_gen,
+        )
+        if self._on_abort_llm is not None:
+            self._on_abort_llm(new_gen)
+
     def process_frame(self, pcm_frame: bytes) -> VADAudio | None:
         """Feed one 1024-byte s16le frame; returns finalized VADAudio when an utterance completes."""
         self._total_samples += FRAME_SAMPLES
@@ -1168,7 +1262,7 @@ class VADProcessor:
         is_triggered = self.iterator.triggered
         self._maybe_emit_mic_level(pcm_frame, triggered=is_triggered)
 
-        # Deferred speech_started confirmation + synchronous barge-in trigger
+        # Deferred speech_started confirmation + synchronous barge-in / prefill-supersede trigger
         if is_triggered and not self._speech_started_emitted:
             buf_s = self.iterator.buffer_samples / SAMPLE_RATE
             active_ms = self.iterator.active_speech_samples / SAMPLE_RATE * 1000.0
@@ -1192,31 +1286,19 @@ class VADProcessor:
 
             if accepted:
                 if playing_now:
-                    turn_id, turn_rev, reopened = self.speculative_turns.speech_started(eff_start_at)
+                    turn_id, turn_rev, reopened, _ = self.speculative_turns.speech_started(eff_start_at)
                     if not reopened and turn_rev == 0:
                         self._clear_prefix()
                     self._speech_started_emitted = True
                     self._reopen_pending_confirm = False
-                    new_gen = self.cancel_scope.cancel()
-                    self._turn_cancel_gen = new_gen
-                    self.speculative_turns.expedite(turn_id)
-                    self._emit(
-                        "vad_speech_start",
-                        turn_id=turn_id,
-                        turn_revision=turn_rev,
-                        reopened=reopened,
-                        barge_in=True,
-                    )
-                    logger.info(
-                        "Barge-in confirmed (active=%.0fms, conf=%.0fms, turn=%s rev=%d, gen=%d)",
-                        eff_active_ms,
-                        confident_ms,
+                    self._trigger_barge_in(
                         turn_id,
                         turn_rev,
-                        new_gen,
+                        reopened=reopened,
+                        active_ms=eff_active_ms,
+                        confident_ms=confident_ms,
+                        emit_start=True,
                     )
-                    if self._on_barge_in is not None:
-                        self._on_barge_in(new_gen)
                 elif self.speculative_turns.has_speech_candidate():
                     # Hold rev=0 TTS output while user speaks, but defer cancelling rev=0
                     # until this continuation passes pre-STT sanity validation.
@@ -1237,26 +1319,46 @@ class VADProcessor:
                         cur_rev,
                     )
                 else:
-                    turn_id, turn_rev, reopened = self.speculative_turns.speech_started(eff_start_at)
+                    turn_id, turn_rev, reopened, prev_phase = self.speculative_turns.speech_started(eff_start_at)
                     if not reopened and turn_rev == 0:
                         self._clear_prefix()
                     self._speech_started_emitted = True
                     self._reopen_pending_confirm = False
-                    self._turn_cancel_gen = self.cancel_scope.generation
-                    self._emit(
-                        "vad_speech_start",
-                        turn_id=turn_id,
-                        turn_revision=turn_rev,
-                        reopened=reopened,
-                        barge_in=False,
-                    )
-                    logger.debug(
-                        "Speech started (active=%.0fms, turn=%s rev=%d, gen=%d)",
-                        eff_active_ms,
-                        turn_id,
-                        turn_rev,
-                        self._turn_cancel_gen,
-                    )
+                    if prev_phase is TurnPhase.ANSWERING:
+                        # Closed commit-to-playback window: TTSWorker committed prior turn just before connect.
+                        self._trigger_barge_in(
+                            turn_id,
+                            turn_rev,
+                            reopened=reopened,
+                            active_ms=eff_active_ms,
+                            confident_ms=confident_ms,
+                            emit_start=True,
+                        )
+                    elif prev_phase is TurnPhase.SOFT_ENDED:
+                        self._trigger_llm_supersede(turn_id, turn_rev, reopened=reopened)
+                        self._emit(
+                            "vad_speech_start",
+                            turn_id=turn_id,
+                            turn_revision=turn_rev,
+                            reopened=reopened,
+                            barge_in=False,
+                        )
+                    else:
+                        self._turn_cancel_gen = self.cancel_scope.generation
+                        self._emit(
+                            "vad_speech_start",
+                            turn_id=turn_id,
+                            turn_revision=turn_rev,
+                            reopened=reopened,
+                            barge_in=False,
+                        )
+                        logger.debug(
+                            "Speech started (active=%.0fms, turn=%s rev=%d, gen=%d)",
+                            eff_active_ms,
+                            turn_id,
+                            turn_rev,
+                            self._turn_cancel_gen,
+                        )
         elif not is_triggered and utterance is None:
             self._expire_short(now_mono)
 
@@ -1314,39 +1416,57 @@ class VADProcessor:
         reopened = False
         if self._reopen_pending_confirm:
             self._reopen_pending_confirm = False
-            turn_id, turn_rev, reopened = self.speculative_turns.speech_started(start_at)
-            if reopened:
-                new_gen = self.cancel_scope.cancel()
-                self._turn_cancel_gen = new_gen
-                logger.info("Turn reopened after validation (turn=%s rev=%d, gen=%d)", turn_id, turn_rev, new_gen)
-            else:
-                self._clear_prefix()
-                self._turn_cancel_gen = self.cancel_scope.generation
-        elif not self._speech_started_emitted:
-            turn_id, turn_rev, reopened = self.speculative_turns.speech_started(start_at)
-            self._emit(
-                "vad_speech_start",
-                turn_id=turn_id,
-                turn_revision=turn_rev,
-                reopened=reopened,
-                barge_in=playing_now,
-            )
+            turn_id, turn_rev, reopened, prev_phase = self.speculative_turns.speech_started(start_at)
             if not reopened and turn_rev == 0:
                 self._clear_prefix()
-            if playing_now:
-                new_gen = self.cancel_scope.cancel()
-                self._turn_cancel_gen = new_gen
-                self.speculative_turns.expedite(turn_id)
-                if self._on_barge_in is not None:
-                    self._on_barge_in(new_gen)
-            elif reopened:
-                self._turn_cancel_gen = self.cancel_scope.cancel()
+            if prev_phase is TurnPhase.ANSWERING:
+                self._trigger_barge_in(
+                    turn_id,
+                    turn_rev,
+                    reopened=reopened,
+                    active_ms=active_ms,
+                    confident_ms=raw_conf_ms,
+                    emit_start=False,
+                )
+            elif reopened or prev_phase is TurnPhase.SOFT_ENDED:
+                self._trigger_llm_supersede(turn_id, turn_rev, reopened=reopened)
             else:
                 self._turn_cancel_gen = self.cancel_scope.generation
+        elif not self._speech_started_emitted:
+            turn_id, turn_rev, reopened, prev_phase = self.speculative_turns.speech_started(start_at)
+            if not reopened and turn_rev == 0:
+                self._clear_prefix()
+            if playing_now or prev_phase is TurnPhase.ANSWERING:
+                self._trigger_barge_in(
+                    turn_id,
+                    turn_rev,
+                    reopened=reopened,
+                    active_ms=active_ms,
+                    confident_ms=raw_conf_ms,
+                    emit_start=True,
+                )
+            elif reopened or prev_phase is TurnPhase.SOFT_ENDED:
+                self._trigger_llm_supersede(turn_id, turn_rev, reopened=reopened)
+                self._emit(
+                    "vad_speech_start",
+                    turn_id=turn_id,
+                    turn_revision=turn_rev,
+                    reopened=reopened,
+                    barge_in=False,
+                )
+            else:
+                self._turn_cancel_gen = self.cancel_scope.generation
+                self._emit(
+                    "vad_speech_start",
+                    turn_id=turn_id,
+                    turn_revision=turn_rev,
+                    reopened=reopened,
+                    barge_in=False,
+                )
         else:
             cur_id, cur_rev = self.speculative_turns.current_turn()
             if cur_id is None or cur_rev is None:
-                turn_id, turn_rev, reopened = self.speculative_turns.speech_started(start_at)
+                turn_id, turn_rev, reopened, _ = self.speculative_turns.speech_started(start_at)
                 if not reopened and turn_rev == 0:
                     self._clear_prefix()
                 self._turn_cancel_gen = self.cancel_scope.generation
@@ -1411,24 +1531,27 @@ class PipeWireCapture:
         self,
         cfg: DuskyConfig,
         *,
-        out_queue: Queue[bytes | AudioControl | None],
+        out_channel: AudioChannel,
         stop_event: threading.Event,
         paused_event: threading.Event,
         response_playing: threading.Event,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._cfg_lock = threading.Lock()
         self._cfg = cfg
-        self._out_queue = out_queue
+        self._out_channel = out_channel
         self._stop_event = stop_event
         self._paused_event = paused_event
         self._response_playing = response_playing
+        self._on_event = on_event
         self._reload_event = threading.Event()
         self._proc: subprocess.Popen[bytes] | None = None
         self._proc_lock = threading.Lock()
         self._was_playing = False
         self._mute_until = 0.0
         self._was_muted = False
-        _, self._effective_duplex = self._resolve_audio_routing(cfg, allow_explicit=True)
+
+        _, self._effective_duplex, self._aec_active = self._resolve_audio_routing(cfg, allow_explicit=True)
 
     @property
     def effective_duplex_mode(self) -> str:
@@ -1436,6 +1559,7 @@ class PipeWireCapture:
             return self._effective_duplex
 
     def update_config(self, cfg: DuskyConfig) -> None:
+        """Apply updated audio config without running blocking pw-dump on the daemon main loop."""
         with self._cfg_lock:
             old = self._cfg.audio
             new = cfg.audio
@@ -1445,13 +1569,18 @@ class PipeWireCapture:
                 or old.latency_ms != new.latency_ms
             )
             self._cfg = cfg
-            _, self._effective_duplex = self._resolve_audio_routing(cfg, allow_explicit=True)
+            if not restart_needed and old.duplex_mode != new.duplex_mode:
+                # Recompute effective duplex using the active stream's actual AEC status
+                # so a fallback to default source is never clobbered by a non-audio reload.
+                self._effective_duplex = (
+                    ("full" if self._aec_active else "half") if new.duplex_mode == "auto" else new.duplex_mode
+                )
         if restart_needed:
             self._reload_event.set()
 
     @staticmethod
-    def _resolve_audio_routing(cfg: DuskyConfig, *, allow_explicit: bool) -> tuple[str | None, str]:
-        """Resolve (pw_target, effective_duplex_mode). In 'auto', require active AEC for full-duplex."""
+    def _resolve_audio_routing(cfg: DuskyConfig, *, allow_explicit: bool) -> tuple[str | None, str, bool]:
+        """Resolve (pw_target, effective_duplex_mode, aec_active). In 'auto', require active AEC for full-duplex."""
         src = cfg.audio.capture_source
         target: str | None = None
         aec_active = False
@@ -1469,7 +1598,7 @@ class PipeWireCapture:
 
         mode = cfg.audio.duplex_mode
         effective = ("full" if aec_active else "half") if mode == "auto" else mode
-        return target, effective
+        return target, effective, aec_active
 
     @staticmethod
     def _build_cmd(cfg: DuskyConfig, target: str | None) -> list[str]:
@@ -1515,6 +1644,9 @@ class PipeWireCapture:
 
     def _should_drop_frame(self) -> bool:
         if self._paused_event.is_set():
+            # Reset half-duplex guard state so unpausing never inherits a stale playback tail.
+            self._was_playing = False
+            self._mute_until = 0.0
             return True
         with self._cfg_lock:
             effective_duplex = self._effective_duplex
@@ -1532,46 +1664,25 @@ class PipeWireCapture:
                 return True
         return False
 
-    def _enqueue_item(self, item: bytes | AudioControl | None) -> None:
-        """Enqueue audio frames or control items without ever dropping AudioControl or None."""
-        is_pcm = isinstance(item, bytes)
-        while not self._stop_event.is_set() or not is_pcm:
-            try:
-                self._out_queue.put_nowait(item)
-                return
-            except Full:
-                try:
-                    dropped = self._out_queue.get_nowait()
-                except Empty:
-                    continue
-                if not isinstance(dropped, bytes):
-                    # Preserve control/sentinel item already queued.
-                    try:
-                        self._out_queue.put_nowait(dropped)
-                    except Full:
-                        pass
-                    if is_pcm:
-                        return
-                    time.sleep(0.005)
-                    continue
-                if not is_pcm:
-                    try:
-                        self._out_queue.put_nowait(item)
-                        return
-                    except Full:
-                        continue
+    def _emit_error(self, message: str) -> None:
+        if self._on_event is not None:
+            self._on_event({"event": "error", "ts": time.time(), "stage": "audio", "message": message})
 
     def run(self) -> None:
         backoff_s = 0.25
         allow_explicit = True
+        consecutive_launch_errors = 0
 
         try:
             while not self._stop_event.is_set():
                 with self._cfg_lock:
                     cfg_snap = self._cfg
-                target, effective_duplex = self._resolve_audio_routing(cfg_snap, allow_explicit=allow_explicit)
+                target, effective_duplex, aec_active = self._resolve_audio_routing(
+                    cfg_snap, allow_explicit=allow_explicit
+                )
                 with self._cfg_lock:
                     self._effective_duplex = effective_duplex
+                    self._aec_active = aec_active
                 cmd = self._build_cmd(cfg_snap, target)
                 logger.info("Starting PipeWire capture: %s", " ".join(cmd))
 
@@ -1585,11 +1696,15 @@ class PipeWireCapture:
                         close_fds=True,
                     )
                 except OSError as exc:
+                    consecutive_launch_errors += 1
                     logger.error("Failed to launch pw-record: %s", exc)
+                    if consecutive_launch_errors in (1, 5) or consecutive_launch_errors % 20 == 0:
+                        self._emit_error(f"Failed to launch pw-record: {exc}")
                     self._stop_event.wait(backoff_s)
                     backoff_s = min(2.0, backoff_s * 2.0)
                     continue
 
+                consecutive_launch_errors = 0
                 with self._proc_lock:
                     self._proc = proc
 
@@ -1648,10 +1763,10 @@ class PipeWireCapture:
                             if muted:
                                 if not self._was_muted:
                                     self._was_muted = True
-                                    self._enqueue_item(AudioControl("mute"))
+                                    self._out_channel.put_control(AudioControl("mute"))
                                 continue
                             self._was_muted = False
-                            self._enqueue_item(frame)
+                            self._out_channel.put_pcm(frame)
                 finally:
                     sel.close()
                     self._terminate_proc()
@@ -1679,4 +1794,4 @@ class PipeWireCapture:
                 backoff_s = min(2.0, backoff_s * 1.5)
         finally:
             self._terminate_proc()
-            self._enqueue_item(None)
+            self._out_channel.close()
