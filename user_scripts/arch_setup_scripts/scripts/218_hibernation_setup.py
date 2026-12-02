@@ -17,7 +17,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import errno
-import math
 import os
 from pathlib import Path
 import platform
@@ -608,10 +607,12 @@ def parse_size_bytes(spec: str) -> int:
 
 
 def compute_recommended_swap_bytes(mem_total_bytes: int) -> int:
-    """Compute RAM rounded up to whole GiB + 2 GiB safety headroom."""
-    gib = 1024**3
-    ram_gib = math.ceil(mem_total_bytes / gib)
-    return (ram_gib + 2) * gib
+    """Compute recommended hibernation swapfile size (100% of system RAM, page-aligned)."""
+    try:
+        page_size = max(4096, os.sysconf("SC_PAGE_SIZE"))
+    except (OSError, ValueError):
+        page_size = 4096
+    return ((mem_total_bytes + page_size - 1) // page_size) * page_size
 
 
 def format_gib(size_bytes: int) -> str:
@@ -730,7 +731,12 @@ def _map_btrfs_swapfile_offset(path: Path) -> str | None:
     return offset if offset.isdigit() and int(offset) > 0 else None
 
 
-def provision_btrfs_swapfile(size_bytes: int, *, dry_run: bool) -> bool:
+def provision_btrfs_swapfile(
+    size_bytes: int,
+    *,
+    explicit_size: bool = False,
+    dry_run: bool,
+) -> bool:
     """
     Allocate and format /swap/swapfile exclusively via `btrfs filesystem mkswapfile`,
     then activate at priority 0.
@@ -762,7 +768,12 @@ def provision_btrfs_swapfile(size_bytes: int, *, dry_run: bool) -> bool:
             raise
 
     if existing_present and lst is not None:
-        if abs(existing_size - size_bytes) < 16 * 1024**2:
+        size_acceptable = (
+            abs(existing_size - size_bytes) < 16 * 1024**2
+            if explicit_size
+            else existing_size >= int(size_bytes * 0.95)
+        )
+        if size_acceptable:
             # Validate swap header, NOCOW, compression, and physical extent mapping in one call.
             valid_swapfile = True
             if not (dry_run and os.geteuid() != 0):
@@ -1634,7 +1645,11 @@ def setup_hibernation(args: argparse.Namespace) -> int:
 
     ui.header("1. Btrfs Swap Subvolume & Swapfile")
     ensure_swap_subvolume(dry_run=args.dry_run)
-    reprovisioned = provision_btrfs_swapfile(target_bytes, dry_run=args.dry_run)
+    reprovisioned = provision_btrfs_swapfile(
+        target_bytes,
+        explicit_size=(custom_size_bytes is not None),
+        dry_run=args.dry_run,
+    )
 
     ui.header("2. /etc/fstab Persistence")
     update_fstab_enable(dry_run=args.dry_run)
@@ -2018,7 +2033,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--size",
         type=str,
         default=None,
-        help="Custom swapfile size (e.g., 32G, 16G, 24576M). Defaults to RAM + 2 GiB.",
+        help="Custom swapfile size (e.g., 32G, 16G, 24576M). Defaults to system RAM.",
     )
     parser.add_argument(
         "--no-rebuild",
