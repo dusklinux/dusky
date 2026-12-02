@@ -8,6 +8,18 @@ Run with the distro Python 3.14+; /usr/bin/python* is never modified.
 
 By default, installation shadows python and python3 in /usr/local/bin. That directory
 must precede /usr/bin in users' PATH for /usr/bin/env python3 shebangs.
+To keep pacman-installed /usr/* scripts using /usr/bin/env python3 working against
+Arch's Python 3.14 site-packages (e.g. lutris, waydroid, cameractrls, hp-*,
+g-ir-scanner, glib-mkenums, gdbus-codegen), installation places a managed site-packages
+startup hook (_dusky_distro_redirect.pth + _dusky_distro_redirect.py) that re-execs
+shadowed python/python3 invocations of resolved /usr/* scripts (excluding /usr/local/*)
+under /usr/bin/python3. Explicit python3.15 invocations, virtual environments, user
+scripts, and /usr/local/* scripts are never redirected.
+Remaining unmitigable edge cases while python3 shadows 3.14 globally: AUR makepkg
+builds running `python -m build`/`installer` outside a clean chroot, and bare
+`python3 -c`/`python3 -m` commands expecting Arch 3.14 site-packages. Run makepkg in
+a clean chroot or with /usr/bin ahead of /usr/local/bin in PATH until Arch ships 3.15.
+
 --no-default restores recorded prior links and leaves unrelated links alone.
 --reinstall replaces the recorded payload; --force also permits replacement of
 unrecorded payload files. On undo, --force removes known trees and implies --purge.
@@ -56,11 +68,15 @@ REPO = "dusklinux/dusky_python"
 TAG = f"v{VERSION}"
 BASE_URL = "https://github.com"
 ASSET = f"dusky-python-{VERSION}-{ARCH_TAG}-desktop.tar.gz"
+USER_AGENT = "dusky-python-installer"
 PREFIX = Path("/usr/local")
 MARKER = PREFIX / "lib/dusky-python.json"
 LOCKFILE = Path("/run/lock/dusky-python-install.lock")
 SYSTEM_PYTHON = Path("/usr/bin/python3")
 PY_XY = ".".join(VERSION.split(".")[:2])
+PYCACHE_TAG = f"cpython-{PY_XY.replace('.', '')}"
+VERSION_RE = re.compile(rf"^{re.escape(PY_XY)}\.(\d+)(?:rc(\d+))?$")
+FULL_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:rc(\d+))?$")
 WANT_BIN = PREFIX / f"bin/python{PY_XY}"
 SHADOW_LINKS = {"python": f"python{PY_XY}", "python3": f"python{PY_XY}"}
 OWNED_TREES = (Path(f"lib/python{PY_XY}"), Path(f"include/python{PY_XY}"))
@@ -71,6 +87,57 @@ OWNED_FILES = {
     f"share/man/man1/python{PY_XY}.1",
 }
 SHARED_DIRS = {"bin", "lib", "include", "lib/pkgconfig", "share", "share/man", "share/man/man1"}
+REDIRECT_SITE_DIR = Path(f"lib/python{PY_XY}/site-packages")
+REDIRECT_PTH_REL = f"lib/python{PY_XY}/site-packages/_dusky_distro_redirect.pth"
+REDIRECT_MOD_REL = f"lib/python{PY_XY}/site-packages/_dusky_distro_redirect.py"
+REDIRECT_PTH_CONTENT = (
+    "import os, sys; "
+    "sys.prefix == sys.base_prefix and sys.orig_argv and sys.argv "
+    "and os.path.basename(sys.orig_argv[0]) in ('python', 'python3') "
+    "and sys.argv[0] not in ('', '-c', '-m', '-') "
+    "and (not sys.argv[0].startswith('/') "
+    "or sys.argv[0].startswith(('/usr/', '/bin/', '/sbin/', '/lib/'))) "
+    "and __import__('_dusky_distro_redirect').maybe_redirect()\n"
+)
+REDIRECT_MOD_CONTENT = """\
+# Redirect shadowed python/python3 invocations of distro /usr scripts to distro Python.
+
+import os
+import sys
+
+SYSTEM_PYTHON = "/usr/bin/python3"
+SHADOW_NAMES = ("python", "python3")
+
+
+def maybe_redirect(system_python: str = SYSTEM_PYTHON) -> None:
+    if sys.prefix != sys.base_prefix:
+        return
+    if not sys.orig_argv or not sys.argv:
+        return
+    if os.path.basename(sys.orig_argv[0]) not in SHADOW_NAMES:
+        return
+    script = sys.argv[0]
+    if script in ("", "-c", "-m", "-"):
+        return
+    try:
+        resolved = os.path.realpath(script)
+    except OSError:
+        return
+    if not resolved.startswith("/usr/") or resolved == "/usr/local" or resolved.startswith("/usr/local/"):
+        return
+    try:
+        if not (os.path.isfile(system_python) and os.access(system_python, os.X_OK)):
+            return
+        if os.path.realpath(sys.executable) == os.path.realpath(system_python):
+            return
+        os.execv(system_python, [system_python, *sys.orig_argv[1:]])
+    except OSError:
+        return
+"""
+REDIRECT_FILES = {
+    REDIRECT_PTH_REL: REDIRECT_PTH_CONTENT,
+    REDIRECT_MOD_REL: REDIRECT_MOD_CONTENT,
+}
 STDLIB_PROBE = """\
 import ssl, sqlite3, lzma, bz2, zlib, ctypes, readline
 import decimal, multiprocessing, compression.zstd
@@ -88,10 +155,12 @@ DESKTOP_PROBE = (
     "print(gi.__version__)"
 )
 UPDATER_PROBE = (
-    "import rich, textual; from importlib.metadata import version; "
-    "v = tuple(map(int, version('textual').split('.')[:3])); "
+    "import re, rich, textual; from importlib.metadata import version; "
+    "m = re.match(r'(\\d+)\\.(\\d+)(?:\\.(\\d+))?', version('textual')); "
+    "v = tuple(int(x or 0) for x in m.groups()) if m else (); "
     "assert v >= (8, 2, 8), 'Textual 8.2.8 or newer is required'"
 )
+RUNTIME_EXTRAS_PROBE = "import pyudev; from PIL import Image"
 log = logging.getLogger("dusky-python")
 
 
@@ -101,6 +170,14 @@ def die(message: str) -> NoReturn:
 
 def exists(path: Path) -> bool:
     return path.exists() or path.is_symlink()
+
+
+def parse_version(version: str) -> tuple[int, int, int, int, int]:
+    match = FULL_VERSION_RE.fullmatch(version)
+    if not match:
+        die(f"Invalid version string: {version!r}")
+    major, minor, micro, rc = match.groups()
+    return (int(major), int(minor), int(micro), 1 if rc is None else 0, int(rc or 0))
 
 
 def owned(rel: str) -> bool:
@@ -131,7 +208,7 @@ def read_marker() -> dict | None:
     if not isinstance(data, dict) or not isinstance(data.get("files"), list):
         die(f"Invalid installation marker: {MARKER}")
     version = data.get("version")
-    if (not isinstance(version, str) or not re.fullmatch(r"3\.15\.\d+(?:rc\d+)?", version)
+    if (not isinstance(version, str) or not VERSION_RE.fullmatch(version)
             or data.get("arch") != ARCH_TAG):
         die(f"Installation marker belongs to a different build: {MARKER}")
     for rel in data["files"]:
@@ -173,21 +250,37 @@ def probe_bin(path: Path = WANT_BIN) -> str | None:
 
 
 def verify_runtime(path: Path) -> None:
-    """Verify the staged or installed runtime without changing its packages."""
-    if probe_bin(path) != VERSION:
-        die(f"{path} does not report {VERSION}.")
-    prefix = run_python(path, "import sys; print(sys.prefix)")
-    if Path(prefix).resolve() != path.parent.parent.resolve():
-        die(f"{path} loaded another installation's standard library: {prefix}")
-    run_python(path, STDLIB_PROBE)
-    run_python(path, DESKTOP_PROBE)
-    run_python(path, UPDATER_PROBE)
-    run_python(path, "import pyudev; from PIL import Image")
+    """Verify the staged or installed runtime in a single isolated invocation."""
+    expected_prefix = str(path.parent.parent.resolve())
+    checks = [
+        ("version", f"import platform; v = platform.python_version(); assert v == {VERSION!r}, f'got {{v}}, expected {VERSION}'"),
+        ("prefix", f"import pathlib, sys; p = str(pathlib.Path(sys.prefix).resolve()); assert p == {expected_prefix!r}, f'loaded stdlib from {{p}}'"),
+        ("stdlib", STDLIB_PROBE),
+        ("desktop", DESKTOP_PROBE),
+        ("updater", UPDATER_PROBE),
+        ("extras", RUNTIME_EXTRAS_PROBE),
+    ]
+    probe = (
+        "import sys\n"
+        f"for _name, _code in {checks!r}:\n"
+        "    try:\n"
+        "        exec(_code, {})\n"
+        "    except Exception as _exc:\n"
+        "        print(f'verify_runtime[{_name}] failed: {type(_exc).__name__}: {_exc}', file=sys.stderr)\n"
+        "        raise SystemExit(1)\n"
+    )
+    try:
+        run_python(path, probe)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        die(detail or f"{path} failed runtime verification.")
+    except (OSError, subprocess.SubprocessError) as exc:
+        die(f"{path} failed runtime verification: {exc}")
 
 
-def check_path() -> None:
+def check_path(search_path: str | None = None) -> None:
     for name in SHADOW_LINKS:
-        resolved = shutil.which(name)
+        resolved = shutil.which(name, path=search_path)
         if resolved is None or Path(resolved).resolve() != WANT_BIN.resolve():
             log.warning("PATH %s resolves to %s; put /usr/local/bin first in users' PATH.",
                         name, resolved or "nothing")
@@ -294,10 +387,55 @@ def write_marker(marker: dict, tx: Transaction) -> None:
     temporary = MARKER.with_suffix(".json.new")
     try:
         temporary.write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+        os.chmod(temporary, 0o644)
         tx.save(MARKER)
         temporary.replace(MARKER)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def stage_redirect_hook(src: Path) -> None:
+    site_dir = src / REDIRECT_SITE_DIR
+    site_dir.mkdir(parents=True, exist_ok=True)
+    for rel, content in REDIRECT_FILES.items():
+        target = src / rel
+        target.write_text(content, encoding="utf-8")
+        os.chmod(target, 0o644)
+
+
+def sync_redirect_hook(marker: dict, tx: Transaction) -> None:
+    recorded = set(marker.get("files", []))
+    updated = False
+    for rel, content in REDIRECT_FILES.items():
+        dest = managed_path(rel)
+        if dest.is_dir() and not dest.is_symlink():
+            die(f"File conflicts with directory: {dest}")
+        needs_write = True
+        if dest.is_file() and not dest.is_symlink():
+            try:
+                if dest.read_text(encoding="utf-8") == content and (dest.stat().st_mode & 0o777) == 0o644:
+                    needs_write = False
+            except OSError:
+                pass
+        if needs_write:
+            tx.mkdir(dest.parent)
+            temporary = dest.with_name(f".{dest.name}.new")
+            try:
+                temporary.write_text(content, encoding="utf-8")
+                os.chmod(temporary, 0o644)
+                tx.save(dest)
+                temporary.replace(dest)
+            finally:
+                temporary.unlink(missing_ok=True)
+        if rel not in recorded:
+            recorded.add(rel)
+            updated = True
+    site_rel = str(REDIRECT_SITE_DIR)
+    if site_rel not in recorded:
+        recorded.add(site_rel)
+        updated = True
+    if updated:
+        marker["files"] = sorted(recorded, key=lambda rel: (len(Path(rel).parts), rel), reverse=True)
 
 
 def set_shadow(marker: dict, enabled: bool, tx: Transaction) -> None:
@@ -336,7 +474,7 @@ def set_shadow(marker: dict, enabled: bool, tx: Transaction) -> None:
 
 def download(url: str, dest: Path) -> None:
     log.info("Downloading %s", url)
-    request = urllib.request.Request(url, headers={"User-Agent": "dusky-python-installer"})
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=60) as response, dest.open("wb") as output:
         shutil.copyfileobj(response, output, length=1 << 20)
         output.flush()
@@ -351,7 +489,7 @@ def sha256_of(path: Path) -> str:
 
 
 def fetch_checksum(url: str) -> str:
-    request = urllib.request.Request(url + ".sha256")
+    request = urllib.request.Request(url + ".sha256", headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(request, timeout=60) as response:
         fields = response.read(4096).decode("ascii").split()
     if not fields:
@@ -374,7 +512,7 @@ def extract_archive(tarball: Path, stage: Path) -> Path:
             path = Path(member.name)
             if path.is_absolute() or ".." in path.parts:
                 die(f"Invalid archive path: {member.name!r}")
-            if path in (Path("usr"), Path("usr/local")):
+            if path in (Path("."), Path("usr"), Path("usr/local")):
                 if not member.isdir():
                     die(f"Expected archive directory: {member.name}")
                 continue
@@ -399,6 +537,32 @@ def extract_archive(tarball: Path, stage: Path) -> Path:
     return src
 
 
+def prune_managed_pycache(files: list[str]) -> None:
+    """Remove Python 3.15 bytecode created for removed managed .py files only."""
+    touched_dirs: set[Path] = set()
+    for rel in files:
+        if not rel.endswith(".py"):
+            continue
+        py_path = managed_path(rel)
+        cache_dir = py_path.parent / "__pycache__"
+        if not cache_dir.is_dir() or cache_dir.is_symlink():
+            continue
+        pattern = f"{py_path.stem}.{PYCACHE_TAG}*.pyc"
+        for pyc in cache_dir.glob(pattern):
+            if pyc.is_file() or pyc.is_symlink():
+                try:
+                    pyc.unlink()
+                    touched_dirs.add(cache_dir)
+                except OSError as exc:
+                    log.warning("Could not remove bytecode %s: %s", pyc, exc)
+    for cache_dir in sorted(touched_dirs, key=lambda p: len(p.parts), reverse=True):
+        try:
+            cache_dir.rmdir()
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ENOTEMPTY, errno.EEXIST):
+                log.warning("Could not prune %s: %s", cache_dir, exc)
+
+
 def prune_dirs(paths: list[str]) -> None:
     for rel in sorted(set(paths), key=lambda rel: len(Path(rel).parts), reverse=True):
         path = managed_path(rel)
@@ -416,48 +580,59 @@ def cmd_install(args: argparse.Namespace) -> int:
         die("This build requires Arch Linux.")
     if os.uname().machine != "x86_64":
         die("This release asset supports x86-64 only.")
+    caller_path = getattr(args, "caller_path", None)
     marker = read_marker()
-    if marker and tuple(map(int, re.match(r"(\d+)\.(\d+)\.(\d+)", marker["version"]).groups())) > tuple(map(int, re.match(r"(\d+)\.(\d+)\.(\d+)", VERSION).groups())):
+    if marker and parse_version(marker["version"]) > parse_version(VERSION):
         die(f"Managed Python {marker['version']} is newer than {VERSION}; update this installer instead of downgrading.")
     if marker is None and not (args.reinstall or args.force or args.no_default or args.tarball):
         selected = shutil.which("python3")
         if selected:
-            info = run_python(Path(selected),
-                              "import sys; print(*sys.version_info[:3], sys.version_info.releaselevel, sys.version_info.serial)")
-            major, minor, micro, level, serial = info.split()
-            parts = (int(major), int(minor), int(micro))
-            compatible = parts > (3, 15, 0) or (
-                parts == (3, 15, 0) and
-                (level == "final" or (level == "candidate" and int(serial) >= 3))
-            )
-            if compatible:
-                try:
-                    run_python(Path(selected), STDLIB_PROBE)
-                    run_python(Path(selected), DESKTOP_PROBE)
-                    run_python(Path(selected), UPDATER_PROBE)
-                except (OSError, subprocess.SubprocessError):
-                    log.warning("Selected Python %s failed runtime probes; proceeding with managed install.", selected)
-                else:
-                    log.info("Selected Python %s is already compatible; leaving it unchanged.",
-                             ".".join(map(str, parts)))
-                    return 0
+            try:
+                info = run_python(
+                    Path(selected),
+                    "import sys; print(*sys.version_info[:3], sys.version_info.releaselevel, sys.version_info.serial)",
+                )
+                major, minor, micro, level, serial = info.split()
+                parts = (int(major), int(minor), int(micro))
+                serial_num = int(serial)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                log.warning("Selected Python %s could not be queried; proceeding with managed install.", selected)
+            else:
+                compatible = parts > (3, 15, 0) or (
+                    parts == (3, 15, 0) and
+                    (level == "final" or (level == "candidate" and serial_num >= 3))
+                )
+                if compatible:
+                    try:
+                        run_python(Path(selected), STDLIB_PROBE)
+                        run_python(Path(selected), DESKTOP_PROBE)
+                        run_python(Path(selected), UPDATER_PROBE)
+                        run_python(Path(selected), RUNTIME_EXTRAS_PROBE)
+                    except (OSError, subprocess.SubprocessError):
+                        log.warning("Selected Python %s failed runtime probes; proceeding with managed install.", selected)
+                    else:
+                        log.info("Selected Python %s is already compatible; leaving it unchanged.",
+                                 ".".join(map(str, parts)))
+                        return 0
     info = run_python(SYSTEM_PYTHON,
                       "import sys; print(*sys.version_info[:2], sys.version_info.releaselevel)")
     major, minor, level = info.split()
-    if (int(major), int(minor)) >= (3, 15) and level == "final":
+    sys_xy = (int(major), int(minor))
+    if sys_xy > (3, 15) or (sys_xy == (3, 15) and level == "final"):
         if marker:
             log.warning("Distro Python is already stable 3.15+. Run --undo after the updater exits to use it.")
         else:
             log.info("Distro Python is already stable 3.15+; no temporary installation is needed.")
         return 0
-    if marker and marker.get("version") == VERSION and not args.reinstall:
+    if marker and marker.get("version") == VERSION and not args.reinstall and not args.tarball:
         verify_runtime(WANT_BIN)
         with transaction() as tx:
+            sync_redirect_hook(marker, tx)
             set_shadow(marker, not args.no_default, tx)
             write_marker(marker, tx)
         if not args.no_default:
-            check_path()
-        log.info("Already installed; default links updated.")
+            check_path(caller_path)
+        log.info("Already installed; default links and distro redirect hook updated.")
         log.info("Note: Restart your user session or reboot if running services need to pick up changes.")
         return 0
     allow_force = args.force
@@ -469,7 +644,6 @@ def cmd_install(args: argparse.Namespace) -> int:
     # Stage on the destination filesystem, not /tmp (often a small tmpfs).
     with tempfile.TemporaryDirectory(prefix=".dusky-python-stage-", dir=PREFIX) as temporary:
         work = Path(temporary)
-        tarball = work / ASSET
         local_src = None
         user = os.environ.get("SUDO_USER")
         try:
@@ -490,7 +664,7 @@ def cmd_install(args: argparse.Namespace) -> int:
 
         if local_src is not None:
             log.info("Using local archive: %s", local_src)
-            shutil.copy2(local_src, tarball)
+            tarball = local_src
             expected = args.checksum or ""
             if not expected:
                 sha_file = local_src.with_name(local_src.name + ".sha256")
@@ -499,6 +673,7 @@ def cmd_install(args: argparse.Namespace) -> int:
                     if fields:
                         expected = fields[0]
         else:
+            tarball = work / ASSET
             url = f"{args.base_url.rstrip('/')}/{args.repo}/releases/download/{args.tag}/{ASSET}"
             expected = args.checksum or fetch_checksum(url)
         if expected and not re.fullmatch(r"[0-9a-fA-F]{64}", expected):
@@ -512,6 +687,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         else:
             log.warning("Local archive has no checksum; SHA-256: %s", actual)
         src = extract_archive(tarball, work / "stage")
+        stage_redirect_hook(src)
         verify_runtime(src / f"bin/python{PY_XY}")
         files = manifest(src)
         old_files = set(marker["files"] if marker else [])
@@ -554,7 +730,7 @@ def cmd_install(args: argparse.Namespace) -> int:
         prune_dirs(list(old_files - set(files)))
     subprocess.run(["/usr/bin/ldconfig"], check=False)
     if not args.no_default:
-        check_path()
+        check_path(caller_path)
     log.info("Installed %s. Distro Python untouched.", VERSION)
     log.info("Note: Restart your user session or reboot so running services and apps use the new Python runtime.")
     return 0
@@ -595,12 +771,12 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
             if bin_dir.is_dir():
                 target_shebang = f"#!{WANT_BIN}".encode("utf-8")
                 for item in bin_dir.iterdir():
-                    if item.is_file() and not item.is_symlink() and item.name not in SHARED_DIRS:
+                    if item.is_file() and not item.is_symlink():
                         try:
                             with item.open("rb") as f:
                                 line = f.readline().strip()
-                                if line.startswith(target_shebang) or line.startswith(f"#!/usr/local/bin/python{PY_XY}".encode("utf-8")):
-                                    tx.save(item)
+                            if line == target_shebang or line.startswith((target_shebang + b" ", target_shebang + b"\t")):
+                                tx.save(item)
                         except OSError:
                             pass
             # Save whole trees first; never save their individual children too.
@@ -620,6 +796,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         if probe_bin(SYSTEM_PYTHON) is None:
             die("Distro Python failed verification during undo.")
     if not purge:
+        prune_managed_pycache(files)
         prune_dirs(files)
         for tree in OWNED_TREES:
             if exists(PREFIX / tree):
@@ -642,25 +819,30 @@ def cmd_check(_args: argparse.Namespace) -> int:
     for name in SHADOW_LINKS:
         path = shutil.which(name)
         print(f"PATH {name}: {path or 'not found'} ({probe_bin(Path(path)) if path else 'unavailable'})")
-    target_bin = WANT_BIN if exists(WANT_BIN) else SYSTEM_PYTHON
+    redirect_present = all((PREFIX / rel).is_file() for rel in REDIRECT_FILES)
+    print(f"distro_redirect: {'present' if redirect_present else 'absent'}")
+    active_python = shutil.which("python3")
+    target_bin = WANT_BIN if exists(WANT_BIN) else (Path(active_python) if active_python else SYSTEM_PYTHON)
     try:
         gi_ver = run_python(target_bin, DESKTOP_PROBE)
         gi_status = f"available (PyGObject {gi_ver})"
     except (OSError, ValueError, subprocess.SubprocessError):
         gi_status = "missing"
     print(f"desktop_gi: {gi_status}")
+    runtime_ok = True
     if marker is not None or exists(WANT_BIN):
         try:
             verify_runtime(WANT_BIN)
             print("runtime: verified")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"runtime: unverified ({exc})")
+            runtime_ok = False
     if marker:
         for name in marker.get("shadow", {}).get("links", []):
             link = PREFIX / "bin" / name
             if not link.is_symlink() or os.readlink(link) != SHADOW_LINKS[name]:
                 die(f"Managed default link changed or missing: {link}")
-    return 0 if system_version is not None else 1
+    return 0 if (system_version is not None and (marker is None or runtime_ok)) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -677,6 +859,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Replace unmanaged files on install; remove known trees on undo (implies --purge).")
     common.add_argument("--purge", action="store_true", help="Purge all files under owned trees on undo.")
     common.add_argument("--tarball", help="Use local archive instead of downloading.")
+    common.add_argument("--caller-path", help=argparse.SUPPRESS)
     # Parent arguments must be attached before creating subparsers.
     parser = argparse.ArgumentParser(description=__doc__, parents=[common], allow_abbrev=False,
                                     formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -696,7 +879,7 @@ def main(argv: list[str] | None = None) -> int:
     defaults = {
         "repo": REPO, "tag": TAG, "base_url": BASE_URL, "checksum": "",
         "verbose": False, "undo": False, "force": False, "purge": False,
-        "tarball": None, "reinstall": False, "no_default": False,
+        "tarball": None, "caller_path": None, "reinstall": False, "no_default": False,
     }
     for name, value in defaults.items():
         if not hasattr(args, name):
@@ -711,13 +894,17 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if action not in ("install", "uninstall"):
             return cmd_check(args)
-        # Always mutate under distro Python, including when invoked from a venv.
-        command = [str(SYSTEM_PYTHON), "-I", "-B", str(Path(__file__).resolve()), *cli_args]
+        script_path = str(Path(__file__).resolve())
+        # Escalate directly into distro Python under sudo to avoid a double exec.
+        if os.geteuid() != 0:
+            sudo_args = list(cli_args)
+            if args.caller_path is None and "PATH" in os.environ:
+                sudo_args = ["--caller-path", os.environ["PATH"], *sudo_args]
+            os.execv("/usr/bin/sudo", ["sudo", str(SYSTEM_PYTHON), "-I", "-B", script_path, *sudo_args])
+        # Always mutate under distro Python, including when invoked from a venv as root.
         if (Path(sys.executable).resolve() != SYSTEM_PYTHON.resolve()
                 or sys.prefix != sys.base_prefix or not sys.flags.isolated):
-            os.execv(str(SYSTEM_PYTHON), command)
-        if os.geteuid() != 0:
-            os.execv("/usr/bin/sudo", ["sudo", *command])
+            os.execv(str(SYSTEM_PYTHON), [str(SYSTEM_PYTHON), "-I", "-B", script_path, *cli_args])
         # System-wide directories must remain traversable for ordinary users.
         os.umask(0o022)
         PREFIX.mkdir(parents=True, exist_ok=True)
