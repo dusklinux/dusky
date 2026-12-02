@@ -39,8 +39,10 @@ PORTABLE=0
 INSTALL_DEPS=0
 UNINSTALL=0
 PURGE=0
+NO_KEYBIND=0
 BUILD_BACKEND="${DUSKY_BUILD_BACKEND:-auto}"
 MODEL_ARG="${DUSKY_MODEL_PATH:-}"
+PTT_KEYBIND="${DUSKY_PTT_KEYBIND:-ALT + S}"
 
 usage() {
   cat <<'EOF'
@@ -52,6 +54,7 @@ Options:
   --force                     Force recompilation of llama.cpp and libdusky_vad.so
   --offline                   Skip network fetches (use cached llama.cpp and Silero ONNX)
   --no-systemd                Render unit files without calling systemctl --user
+  --no-keybind                Skip adding the Hyprland Lua Push-to-Talk keybind
   --with-bench                Also build and install llama-bench alongside llama-server
   --portable                  Build multi-ISA/dynamic llama.cpp suitable for offline Arch ISOs
   --build-backend MODE        GPU/CPU compile target: auto | cuda | vulkan | both | cpu (default: auto)
@@ -68,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --force) FORCE_REBUILD=1; shift ;;
     --offline) OFFLINE=1; shift ;;
     --no-systemd) NO_SYSTEMD=1; shift ;;
+    --no-keybind) NO_KEYBIND=1; shift ;;
     --with-bench) WITH_BENCH=1; shift ;;
     --portable) PORTABLE=1; shift ;;
     --install-deps) INSTALL_DEPS=1; shift ;;
@@ -849,6 +853,115 @@ render_and_install_units() {
   fi
 }
 
+install_hyprland_keybind() {
+  if [[ $NO_KEYBIND -eq 1 ]]; then
+    log "Skipping Hyprland keybind setup (--no-keybind)."
+    return 0
+  fi
+
+  local hypr_dir="${XDG_CONFIG_HOME}/hypr"
+  local custom_lua="${hypr_dir}/edit_here/source/keybinds.lua"
+  local source_lua="${hypr_dir}/source/keybinds.lua"
+  if [[ ! -d "$hypr_dir" ]]; then
+    return 0
+  fi
+
+  local rc=0
+  python3 - "$custom_lua" "$source_lua" "$PTT_KEYBIND" <<'PY' || rc=$?
+import fcntl
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+custom_lua = Path(sys.argv[1])
+source_lua = Path(sys.argv[2])
+key_chord = sys.argv[3].strip() or "ALT + S"
+
+def read_text(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8", newline="")
+    except FileNotFoundError:
+        return ""
+
+existing_custom = read_text(custom_lua)
+existing_source = read_text(source_lua)
+
+if "dusky_model ptt-" in existing_custom or "dusky_model ptt-" in existing_source:
+    print("[dusky_model setup] Hyprland Push-to-Talk keybind already configured; preserving.")
+    sys.exit(0)
+
+if f'"{key_chord}"' in existing_custom or f'"{key_chord}"' in existing_source:
+    print(
+        f"[dusky_model setup] WARNING: Key chord {key_chord!r} is already bound in Hyprland keybinds.lua; skipping.",
+        file=sys.stderr,
+    )
+    sys.exit(0)
+
+if not custom_lua.exists() and not source_lua.exists():
+    # Non-Lua Hyprland setup or fresh/incomplete config dir; skip cleanly.
+    sys.exit(0)
+
+snippet = (
+    "\n-- Dusky Model Push-to-Talk\n"
+    "hl.bind(\n"
+    f'    "{key_chord}",\n'
+    '    hl.dsp.exec_cmd("dusky_model ptt-toggle"),\n'
+    '    { description = "Dusky Model Push-to-Talk", submap_universal = true }\n'
+    ")\n"
+)
+
+sep = "" if (not existing_custom or existing_custom.endswith("\n")) else "\n"
+new_content = existing_custom + sep + snippet
+
+if shutil.which("luac"):
+    res = subprocess.run(["luac", "-p", "-"], input=new_content, capture_output=True, text=True, timeout=10)
+    if res.returncode != 0:
+        print(f"[dusky_model setup] WARNING: Lua syntax check failed ({res.stderr.strip()}); skipping keybind.", file=sys.stderr)
+        sys.exit(0)
+
+real = custom_lua.resolve()
+real.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=real.parent, prefix=".keybinds_write_")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(new_content)
+        f.flush()
+        os.fsync(f.fileno())
+    dir_fd = os.open(real.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(dir_fd, fcntl.LOCK_EX)
+        if read_text(custom_lua) != existing_custom:
+            raise RuntimeError("keybinds.lua changed concurrently")
+        if real.exists():
+            os.chmod(tmp, real.stat().st_mode & 0o7777)
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, real)
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+finally:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+
+print(f"[dusky_model setup] Added Hyprland Lua keybind {key_chord} -> dusky_model ptt-toggle in {custom_lua}")
+
+if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+    r = subprocess.run(["hyprctl", "reload", "config-only"], capture_output=True, text=True, timeout=15)
+    e = subprocess.run(["hyprctl", "configerrors"], capture_output=True, text=True, timeout=10)
+    if r.returncode == 0 and e.returncode == 0 and not e.stdout.strip():
+        print("[dusky_model setup] Reloaded Hyprland configuration cleanly (0 errors).")
+    else:
+        print(f"[dusky_model setup] WARNING: Hyprland reload reported: {(r.stdout + r.stderr + e.stdout + e.stderr).strip()}", file=sys.stderr)
+PY
+  if [[ $rc -ne 0 ]]; then
+    warn "Could not update ${custom_lua} automatically."
+  fi
+}
+
 # === Main Execution ===
 check_dependencies
 sync_llama_repo
@@ -857,6 +970,7 @@ ensure_silero_model
 build_vad_shim
 seed_default_config
 render_and_install_units
+install_hyprland_keybind
 
 echo
 echo "=== dusky_model setup complete ==="
@@ -870,4 +984,4 @@ else
 fi
 echo "Silero ONNX  : ${MODELS_DIR}/silero_vad.onnx ($([[ -r "${MODELS_DIR}/silero_vad.onnx" ]] && echo present || echo absent))"
 echo "CLI launcher : ${LAUNCHER_LINK}"
-echo "Hyprland bind: bind = SUPER, V, exec, dusky_model toggle"
+echo "PTT keybind  : ${PTT_KEYBIND} -> dusky_model ptt-toggle (Hyprland Lua)"
