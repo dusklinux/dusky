@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PipeWire audio capture, AudioChannel, 3-tier Silero/DSP VAD, CancelScope, and speculative turn tracker.
+"""PipeWire audio capture, AudioChannel, 3-tier Silero/DSP VAD, Push-to-Talk, CancelScope, and speculative turn tracker.
 
 Audio framing is fixed to 16 kHz mono s16le in 512-sample (32 ms / 1024 byte) chunks.
 Zero heavy ML frameworks required:
@@ -9,7 +9,7 @@ Zero heavy ML frameworks required:
 
 Thread ownership invariant:
   vad-worker is the sole owner/caller of VADProcessor, VADIterator, and VADEngine.
-  Mute, reset, and config updates arrive in-band as AudioControl messages over AudioChannel.
+  Mute, reset, config, and PTT start/stop updates arrive in-band as AudioControl messages over AudioChannel.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ FRAME_BYTES = FRAME_SAMPLES * 2
 FRAME_MS = FRAME_SAMPLES / SAMPLE_RATE * 1000.0  # 32.0 ms
 _MODEL_RESET_IDLE_MS = 500
 _SHORT_SEGMENT_MIN_FRAGMENT_MS = 100.0
+_PTT_MIN_DURATION_MS = 96.0
 
 
 # === In-Band Audio Control & Unified Single-Deque AudioChannel ===
@@ -56,8 +57,9 @@ _SHORT_SEGMENT_MIN_FRAGMENT_MS = 100.0
 class AudioControl:
     """In-band control message delivered over AudioChannel to keep vad-worker single-owner."""
 
-    kind: str  # "mute" | "reset" | "config"
+    kind: str  # "mute" | "reset" | "config" | "ptt_start" | "ptt_stop"
     cfg: DuskyConfig | None = None
+    cancel_generation: int | None = None
 
 
 class AudioChannel:
@@ -66,7 +68,9 @@ class AudioChannel:
     Guarantees:
       - AudioControl messages are never dropped and never reordered relative to surviving frames.
       - Overflow drops only the oldest PCM bytes frame while preserving control order.
-      - "mute" and "reset" atomically purge stale queued PCM frames before appending the control.
+      - "mute", "reset", and "ptt_start" atomically purge stale queued PCM frames before appending;
+        "ptt_start" also purges stale queued "ptt_start"/"ptt_stop" controls to prevent rapid-tap races.
+      - "ptt_stop" preserves all queued PCM frames ahead of it so every captured frame is finalized.
       - close() is idempotent, clears stale PCM, and unblocks readers immediately with None.
     """
 
@@ -104,8 +108,16 @@ class AudioChannel:
         with self._cond:
             if self._closed:
                 return
-            if ctrl.kind in ("mute", "reset"):
-                if self._pcm_count > 0:
+            if ctrl.kind in ("mute", "reset", "ptt_start"):
+                if ctrl.kind == "ptt_start":
+                    self._items = deque(
+                        item
+                        for item in self._items
+                        if not isinstance(item, bytes)
+                        and not (isinstance(item, AudioControl) and item.kind in ("ptt_start", "ptt_stop"))
+                    )
+                    self._pcm_count = 0
+                elif self._pcm_count > 0:
                     self._items = deque(item for item in self._items if not isinstance(item, bytes))
                     self._pcm_count = 0
                 if (
@@ -286,7 +298,7 @@ class SpeculativeTurnTracker:
                 self._condition.notify_all()
 
     def clear_reopen_window(self) -> None:
-        """Clear pending reopen eligibility (e.g., entering mute or pause)."""
+        """Clear pending reopen eligibility (e.g., entering mute, pause, or PTT)."""
         with self._condition:
             self._pending_reopen_active = False
             self._pending_reopen_deadline = None
@@ -333,7 +345,7 @@ class SpeculativeTurnTracker:
         return self._current.turn_id, self._current.revision
 
     def expedite(self, turn_id: str | None) -> None:
-        """Skip reopen grace for an interrupting barge-in turn."""
+        """Skip reopen grace for an interrupting barge-in or PTT turn."""
         with self._condition:
             self._expedited_turn_id = turn_id
             if self._current is not None and self._current.turn_id == turn_id:
@@ -882,7 +894,7 @@ class VADIterator:
         return pcm
 
 
-# === VAD Turn Processor (Short-Segment Stitching, Reopen Prefix, Barge-In) ===
+# === VAD & PTT Turn Processor (Short-Segment Stitching, Reopen Prefix, Barge-In, PTT) ===
 
 
 @dataclass(slots=True)
@@ -973,7 +985,7 @@ def _passes_pre_stt_sanity_gate(
 
 
 class VADProcessor:
-    """Turn-taking speech segmenter owned exclusively by vad-worker."""
+    """Turn-taking speech segmenter (VAD + Push-to-Talk) owned exclusively by vad-worker."""
 
     def __init__(
         self,
@@ -984,6 +996,7 @@ class VADProcessor:
         response_playing: threading.Event,
         on_barge_in: Callable[[int], None] | None = None,
         on_abort_llm: Callable[[int], None] | None = None,
+        on_ptt_auto_stop: Callable[[], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._cfg = cfg
@@ -992,6 +1005,7 @@ class VADProcessor:
         self.response_playing = response_playing
         self._on_barge_in = on_barge_in
         self._on_abort_llm = on_abort_llm
+        self._on_ptt_auto_stop = on_ptt_auto_stop
         self._on_event = on_event
 
         self.engine = create_vad_engine(cfg)
@@ -1015,6 +1029,12 @@ class VADProcessor:
         self._turn_cancel_gen: int = cancel_scope.generation
         self._last_level_at: float = 0.0
 
+        # Push-to-Talk direct capture state (bypasses VAD engine, silence tail, and sanity gate).
+        self._ptt_recording: bool = False
+        self._ptt_buffer: list[bytes] = []
+        self._ptt_turn_id: str | None = None
+        self._ptt_turn_rev: int = 0
+
     def _effective_reopen_windows(self) -> tuple[int, int]:
         """Return (unanswered_reopen_ms, output_hold_ms). Disabled on non-neural DSP VAD."""
         hold_ms = self._cfg.vad.speculative_reopen_ms
@@ -1034,7 +1054,7 @@ class VADProcessor:
         if self._on_event is not None:
             self._on_event({"event": event, "ts": time.time(), **fields})
 
-    def _maybe_emit_mic_level(self, pcm_frame: bytes, *, triggered: bool) -> None:
+    def _maybe_emit_mic_level(self, pcm_frame: bytes, *, triggered: bool, ptt_recording: bool = False) -> None:
         if self._on_event is None:
             return
         now = time.monotonic()
@@ -1053,25 +1073,42 @@ class VADProcessor:
             "mic_level",
             rms=round(rms, 5),
             db=round(db, 1),
-            prob=round(self.iterator.last_prob, 3),
+            prob=0.0 if ptt_recording else round(self.iterator.last_prob, 3),
             triggered=triggered,
             playing=self.response_playing.is_set(),
+            ptt_recording=ptt_recording,
         )
 
     @property
     def engine_name(self) -> str:
         return self.engine.name
 
-    def handle_control(self, ctrl: AudioControl) -> None:
-        """Process an in-band AudioControl item on vad-worker."""
+    def handle_control(self, ctrl: AudioControl) -> VADAudio | None:
+        """Process an in-band AudioControl item on vad-worker; returns VADAudio on PTT stop."""
         if ctrl.kind == "mute":
             self.notify_muted()
-        elif ctrl.kind == "reset":
+            return None
+        if ctrl.kind == "reset":
             self.reset_session()
-        elif ctrl.kind == "config" and ctrl.cfg is not None:
+            return None
+        if ctrl.kind == "config" and ctrl.cfg is not None:
             self.update_config(ctrl.cfg)
+            return None
+        if ctrl.kind == "ptt_start":
+            self._handle_ptt_start(ctrl.cancel_generation)
+            return None
+        if ctrl.kind == "ptt_stop":
+            return self._finalize_ptt(auto_stopped=False)
+        return None
 
     def update_config(self, cfg: DuskyConfig) -> None:
+        old_mode = self._cfg.audio.listen_mode
+        new_mode = cfg.audio.listen_mode
+        if old_mode == "ptt" and new_mode != "ptt" and self._ptt_recording:
+            self._cancel_ptt(reason="mode_changed")
+        elif old_mode != "ptt" and new_mode == "ptt":
+            self.notify_muted()
+
         self._cfg = cfg
         self.iterator.reconfigure(
             threshold=cfg.vad.threshold,
@@ -1087,8 +1124,127 @@ class VADProcessor:
         self._speculative_prefix_key = None
         self._speculative_prefix_end_at = None
 
+    def _handle_ptt_start(self, cancel_generation: int | None) -> None:
+        if cancel_generation is not None and self.cancel_scope.is_stale(cancel_generation):
+            logger.debug("Ignoring stale ptt_start control (gen=%d)", cancel_generation)
+            return
+        if self._cfg.audio.listen_mode != "ptt":
+            return
+        if self._ptt_recording:
+            return
+
+        self.iterator.reset_utterance_only()
+        self._speech_started_emitted = False
+        self._reopen_pending_confirm = False
+        self._pending_short_segment = None
+        self._clear_prefix()
+        self.speculative_turns.clear_reopen_window()
+
+        turn_id, turn_rev, _, _ = self.speculative_turns.speech_started()
+        self.speculative_turns.expedite(turn_id)
+        self._turn_cancel_gen = (
+            cancel_generation if cancel_generation is not None else self.cancel_scope.generation
+        )
+        self._ptt_turn_id = turn_id
+        self._ptt_turn_rev = turn_rev
+        self._ptt_buffer.clear()
+        self._ptt_recording = True
+        self._last_level_at = 0.0
+
+        logger.info(
+            "PTT recording started (turn=%s rev=%d, gen=%d)",
+            turn_id,
+            turn_rev,
+            self._turn_cancel_gen,
+        )
+        self._emit(
+            "ptt_start",
+            turn_id=turn_id,
+            turn_revision=turn_rev,
+            cancel_generation=self._turn_cancel_gen,
+        )
+
+    def _cancel_ptt(self, *, reason: str) -> None:
+        if not self._ptt_recording:
+            return
+        turn_id = self._ptt_turn_id
+        turn_rev = self._ptt_turn_rev
+        self._ptt_recording = False
+        self._ptt_buffer.clear()
+        self._ptt_turn_id = None
+        self._ptt_turn_rev = 0
+        self.speculative_turns.segment_discarded()
+        logger.info("PTT recording cancelled (turn=%s rev=%d, reason=%s)", turn_id, turn_rev, reason)
+        self._emit("ptt_cancelled", turn_id=turn_id, turn_revision=turn_rev, reason=reason)
+
+    def _finalize_ptt(self, *, auto_stopped: bool) -> VADAudio | None:
+        if not self._ptt_recording:
+            return None
+        turn_id = self._ptt_turn_id
+        turn_rev = self._ptt_turn_rev
+        pcm = b"".join(self._ptt_buffer)
+        self._ptt_recording = False
+        self._ptt_buffer.clear()
+        self._ptt_turn_id = None
+        self._ptt_turn_rev = 0
+
+        if auto_stopped and self._on_ptt_auto_stop is not None:
+            self._on_ptt_auto_stop()
+
+        if self.cancel_scope.is_stale(self._turn_cancel_gen):
+            self.speculative_turns.segment_discarded()
+            self._emit("ptt_cancelled", turn_id=turn_id, turn_revision=turn_rev, reason="stale")
+            return None
+
+        samples = len(pcm) // 2
+        duration_ms = samples / SAMPLE_RATE * 1000.0
+        if turn_id is None or duration_ms < _PTT_MIN_DURATION_MS:
+            self.speculative_turns.segment_discarded()
+            logger.debug("PTT recording discarded (too short: %.0fms, turn=%s)", duration_ms, turn_id)
+            self._emit(
+                "ptt_cancelled",
+                turn_id=turn_id,
+                turn_revision=turn_rev,
+                reason="too_short",
+                duration_ms=round(duration_ms, 0),
+            )
+            return None
+
+        now_mono = time.monotonic()
+        speech_end_at = time.perf_counter()
+        self.speculative_turns.segment_finalized(output_hold_ms=0, finalized_at=now_mono)
+
+        duration_s = samples / SAMPLE_RATE
+        logger.info(
+            "PTT recording finalized (dur=%.2fs, turn=%s rev=%d, gen=%d, auto=%s)",
+            duration_s,
+            turn_id,
+            turn_rev,
+            self._turn_cancel_gen,
+            auto_stopped,
+        )
+        self._emit(
+            "ptt_stop",
+            turn_id=turn_id,
+            turn_revision=turn_rev,
+            duration_s=round(duration_s, 2),
+            auto_stopped=auto_stopped,
+        )
+        return VADAudio(
+            pcm=pcm,
+            turn_id=turn_id,
+            turn_revision=turn_rev,
+            cancel_generation=self._turn_cancel_gen,
+            duration_s=duration_s,
+            active_ms=duration_ms,
+            speech_end_at_s=speech_end_at,
+        )
+
     def notify_muted(self) -> None:
         """Called on vad-worker when half-duplex mute or pause interrupts incoming audio."""
+        if self._ptt_recording:
+            self._cancel_ptt(reason="muted")
+
         was_started = self._speech_started_emitted
         was_reopen_pending = self._reopen_pending_confirm
 
@@ -1110,6 +1266,9 @@ class VADProcessor:
         self.speculative_turns.clear_reopen_window()
 
     def reset_session(self) -> None:
+        if self._ptt_recording:
+            self._cancel_ptt(reason="reset")
+
         was_started = self._speech_started_emitted
         self.iterator.reset_states()
         self._total_samples = 0
@@ -1256,6 +1415,16 @@ class VADProcessor:
     def process_frame(self, pcm_frame: bytes) -> VADAudio | None:
         """Feed one 1024-byte s16le frame; returns finalized VADAudio when an utterance completes."""
         self._total_samples += FRAME_SAMPLES
+
+        if self._cfg.audio.listen_mode == "ptt":
+            if not self._ptt_recording:
+                return None
+            self._ptt_buffer.append(pcm_frame)
+            self._maybe_emit_mic_level(pcm_frame, triggered=True, ptt_recording=True)
+            if len(self._ptt_buffer) * FRAME_SAMPLES >= self.iterator.max_speech_samples:
+                return self._finalize_ptt(auto_stopped=True)
+            return None
+
         now_mono = time.monotonic()
         received_at = time.perf_counter()
         utterance = self.iterator.step(pcm_frame)
@@ -1535,6 +1704,7 @@ class PipeWireCapture:
         stop_event: threading.Event,
         paused_event: threading.Event,
         response_playing: threading.Event,
+        ptt_active: threading.Event | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._cfg_lock = threading.Lock()
@@ -1543,6 +1713,7 @@ class PipeWireCapture:
         self._stop_event = stop_event
         self._paused_event = paused_event
         self._response_playing = response_playing
+        self._ptt_active = ptt_active if ptt_active is not None else threading.Event()
         self._on_event = on_event
         self._reload_event = threading.Event()
         self._proc: subprocess.Popen[bytes] | None = None
@@ -1642,27 +1813,38 @@ class PipeWireCapture:
                 except (OSError, subprocess.TimeoutExpired):
                     pass
 
-    def _should_drop_frame(self) -> bool:
+    def _classify_frame_gate(self) -> str:
+        """Return 'pass', 'mute' (emit AudioControl('mute')), or 'drop_silent' (PTT idle drop)."""
         if self._paused_event.is_set():
             # Reset half-duplex guard state so unpausing never inherits a stale playback tail.
             self._was_playing = False
             self._mute_until = 0.0
-            return True
+            return "mute"
         with self._cfg_lock:
+            listen_mode = self._cfg.audio.listen_mode
             effective_duplex = self._effective_duplex
             guard_ms = self._cfg.audio.post_playback_guard_ms
+
+        if listen_mode == "ptt":
+            if self._ptt_active.is_set():
+                # Pressing PTT is explicit user intent: bypass half-duplex post_playback_guard_ms.
+                self._was_playing = False
+                self._mute_until = 0.0
+                return "pass"
+            return "drop_silent"
+
         if effective_duplex == "half":
             now = time.monotonic()
             playing = self._response_playing.is_set()
             if playing:
                 self._was_playing = True
-                return True
+                return "mute"
             if self._was_playing:
                 self._was_playing = False
                 self._mute_until = now + guard_ms / 1000.0
             if now < self._mute_until:
-                return True
-        return False
+                return "mute"
+        return "pass"
 
     def _emit_error(self, message: str) -> None:
         if self._on_event is not None:
@@ -1759,11 +1941,14 @@ class PipeWireCapture:
                             if frames_seen == 1:
                                 backoff_s = 0.25
 
-                            muted = self._should_drop_frame()
-                            if muted:
+                            gate = self._classify_frame_gate()
+                            if gate == "mute":
                                 if not self._was_muted:
                                     self._was_muted = True
                                     self._out_channel.put_control(AudioControl("mute"))
+                                continue
+                            if gate == "drop_silent":
+                                self._was_muted = False
                                 continue
                             self._was_muted = False
                             self._out_channel.put_pcm(frame)

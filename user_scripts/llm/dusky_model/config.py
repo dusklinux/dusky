@@ -46,7 +46,9 @@ _VALID_KV_TYPES = frozenset({"f16", "q8_0", "q4_0"})
 _VALID_LOAD_MODES = frozenset({"auto", "none", "mmap", "mlock", "mmap+mlock", "dio"})
 _VALID_REASONING = frozenset({"none", "low", "medium", "high"})
 _VALID_DUPLEX = frozenset({"auto", "full", "half"})
+_VALID_LISTEN_MODES = frozenset({"vad", "ptt"})
 _VALID_VAD_ENGINES = frozenset({"auto", "silero", "energy"})
+_VALID_TTS_DELIVERY = frozenset({"streaming", "full"})
 _VALID_LOG_LEVELS = frozenset({"DEBUG", "INFO", "WARNING", "ERROR"})
 
 # Linux LP64 (x86_64 / aarch64) struct flock:
@@ -349,6 +351,7 @@ class AudioConfig:
     sample_rate: int = 16000
     latency_ms: int = 32
     duplex_mode: str = "auto"
+    listen_mode: str = "vad"
     post_playback_guard_ms: int = 350
 
 
@@ -378,6 +381,7 @@ class STTConfig:
 
 @dataclass(slots=True)
 class TTSConfig:
+    delivery_mode: str = "full"
     first_chunk_min_chars: int = 32
     max_chunk_chars: int = 220
     lookahead_chunks: int = 2
@@ -394,6 +398,7 @@ class TimeoutsConfig:
 class LoggingConfig:
     level: str = "INFO"
     save_transcripts: bool = False
+    show_thinking: bool = True
 
 
 @dataclass(slots=True)
@@ -576,6 +581,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
             sample_rate=_as_int(sec_audio.get("sample_rate", 16000), "audio.sample_rate", minimum=8000, maximum=48000),
             latency_ms=_as_int(sec_audio.get("latency_ms", 32), "audio.latency_ms", minimum=8, maximum=250),
             duplex_mode=_as_choice(sec_audio.get("duplex_mode", "auto"), "audio.duplex_mode", _VALID_DUPLEX),
+            listen_mode=_as_choice(sec_audio.get("listen_mode", "vad"), "audio.listen_mode", _VALID_LISTEN_MODES),
             post_playback_guard_ms=_as_int(
                 sec_audio.get("post_playback_guard_ms", 350), "audio.post_playback_guard_ms", minimum=0
             ),
@@ -614,6 +620,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
             busy_wait_s=_as_float(sec_stt.get("busy_wait_s", 15.0), "stt.busy_wait_s", minimum=0.5),
         ),
         tts=TTSConfig(
+            delivery_mode=_as_choice(sec_tts.get("delivery_mode", "full"), "tts.delivery_mode", _VALID_TTS_DELIVERY),
             first_chunk_min_chars=_as_int(
                 sec_tts.get("first_chunk_min_chars", 32), "tts.first_chunk_min_chars", minimum=8
             ),
@@ -634,6 +641,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
         logging=LoggingConfig(
             level=_as_choice(sec_log.get("level", "INFO"), "logging.level", _VALID_LOG_LEVELS, upper=True),
             save_transcripts=_as_bool(sec_log.get("save_transcripts", False), "logging.save_transcripts"),
+            show_thinking=_as_bool(sec_log.get("show_thinking", True), "logging.show_thinking"),
         ),
         source_path=source_path,
     )
@@ -740,6 +748,8 @@ sample_rate = 16000
 latency_ms = 32
 # "auto" (half-duplex on speakers; full-duplex when PipeWire AEC capture is active), "full" (headphones/AEC), or "half"
 duplex_mode = "auto"
+# "vad" (hands-free voice activity detection) or "ptt" (push-to-talk via ptt-start / ptt-stop / ptt-toggle)
+listen_mode = "vad"
 post_playback_guard_ms = 350
 
 [vad]
@@ -764,6 +774,8 @@ timeout_s = 60.0
 busy_wait_s = 15.0
 
 [tts]
+# "full" (wait for full reply and spawn mpv once per turn) or "streaming" (sentence chunks for low TTFA)
+delivery_mode = "full"
 first_chunk_min_chars = 32
 max_chunk_chars = 220
 lookahead_chunks = 2
@@ -777,6 +789,8 @@ session_idle_timeout_s = 0
 [logging]
 level = "INFO"
 save_transcripts = false
+# Stream model reasoning/thinking live in watch/chat without speaking it
+show_thinking = true
 """
 
 

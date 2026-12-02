@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Lightweight stdlib-only CLI trigger & controller for dusky_model (Python 3.15+).
 
-Uses a lock-free Linux F_OFD_GETLK probe on daemon.lock so read-only/stop/config commands
+Uses a lock-free Linux F_OFD_GETLK probe on daemon.lock so read-only/stop/config/ptt-stop commands
 never contend with concurrent probes or daemon startup and never wake a socket-activated
 idle daemon or dGPU.
 """
@@ -168,8 +168,12 @@ def _offline_status(cfg_file: Path) -> dict[str, Any]:
         "pid": None,
         "state": "idle",
         "config_path": str(cfg_file),
+        "listen_mode": cfg.audio.listen_mode,
+        "ptt_active": False,
         "vad_engine": cfg.vad.engine,
         "duplex_mode": cfg.audio.duplex_mode,
+        "tts_delivery_mode": cfg.tts.delivery_mode,
+        "show_thinking": cfg.logging.show_thinking,
         "playing": False,
         "turn_count": 0,
         "llama": {
@@ -270,7 +274,7 @@ def _cmd_devices(cfg_file: Path, *, as_json: bool) -> int:
 
 
 def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) -> int:
-    """Attach to daemon's NDJSON subscribe stream and render live mic, STT, LLM, and TTS feedback."""
+    """Attach to daemon's NDJSON subscribe stream and render live mic, PTT, STT, thinking, LLM, and TTS feedback."""
     is_tty = sys.stdout.isatty() and not as_json
     sock_path = control_socket_path()
     waited_notice = False
@@ -300,8 +304,11 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                 continue
 
             status_visible = False
+            streaming_thinking = False
             streaming_llm = False
             tts_playing = False
+            listen_mode = "vad"
+            ptt_recording = False
             cur_state = "active"
             cur_phase = "listening"
             buf = bytearray()
@@ -311,7 +318,11 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                     return "paused"
                 if cur_state != "active":
                     return "idle"
-                return "speaking" if tts_playing else "listening"
+                if ptt_recording:
+                    return "PTT RECORDING"
+                if tts_playing:
+                    return "PLAYING"
+                return "PTT READY" if listen_mode == "ptt" else "listening"
 
             def clear_status() -> None:
                 nonlocal status_visible
@@ -322,10 +333,28 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
 
             def draw_status(line: str) -> None:
                 nonlocal status_visible
-                if is_tty and not streaming_llm:
+                if is_tty and not streaming_llm and not streaming_thinking:
                     sys.stdout.write(f"\r\033[K{line}")
                     sys.stdout.flush()
                     status_visible = True
+
+            def close_streams(*, interrupted: bool = False, suffix: str = "") -> None:
+                nonlocal streaming_thinking, streaming_llm
+                tail_note = suffix or (" [interrupted]" if interrupted else "")
+                if streaming_thinking:
+                    if tail_note:
+                        sys.stdout.write(tail_note)
+                    if is_tty:
+                        sys.stdout.write("\033[0m")
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    streaming_thinking = False
+                if streaming_llm:
+                    if tail_note:
+                        sys.stdout.write(tail_note)
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                    streaming_llm = False
 
             try:
                 while True:
@@ -363,100 +392,128 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                         if kind == "state":
                             cur_state = str(ev.get("state") or "idle")
                             tts_playing = bool(ev.get("playing", False))
+                            if isinstance(ev.get("listen_mode"), str):
+                                listen_mode = ev["listen_mode"]
+                            ptt_recording = bool(ev.get("ptt_active", False))
                             cur_phase = idle_phase()
+                            close_streams()
                             clear_status()
                             vad_name = ev.get("vad_engine", "auto")
+                            tts_mode = ev.get("tts_delivery_mode", "full")
                             llama_info = ev.get("llama") or {}
                             model_name = Path(llama_info["model_path"]).name if llama_info.get("model_path") else "unset"
                             print(
-                                f"[{cur_state}] vad={vad_name} model={model_name} "
+                                f"[{cur_state}] mode={listen_mode} vad={vad_name} tts={tts_mode} model={model_name} "
                                 f"(Ctrl+C to {'stop' if stop_on_exit else 'detach'})",
                                 flush=True,
                             )
                             if stop_on_exit and cur_state == "idle":
                                 return 0
+                            if listen_mode == "ptt" and cur_state == "active":
+                                draw_status(f"[{cur_phase:13}] ready")
                         elif kind == "mic_level":
                             db = float(ev.get("db", -70.0))
                             prob = float(ev.get("prob", 0.0))
                             triggered = bool(ev.get("triggered"))
                             playing = bool(ev.get("playing")) or tts_playing
+                            is_ptt_rec = bool(ev.get("ptt_recording")) or ptt_recording
                             norm = max(0.0, min(1.0, (db + 65.0) / 50.0))
                             filled = int(round(norm * 10))
                             bar = "█" * filled + "░" * (10 - filled)
-                            label = "SPEAKING" if triggered else ("PLAYING" if playing else cur_phase)
-                            draw_status(f"[{label:12}] mic [{bar}] {db:5.1f} dB  vad={prob:.2f}")
+                            if is_ptt_rec:
+                                draw_status(f"[PTT RECORDING] mic [{bar}] {db:5.1f} dB")
+                            else:
+                                label = "SPEAKING" if triggered else ("PLAYING" if playing else cur_phase)
+                                draw_status(f"[{label:13}] mic [{bar}] {db:5.1f} dB  vad={prob:.2f}")
+                        elif kind == "ptt_start":
+                            cur_state = "active"
+                            tts_playing = False
+                            ptt_recording = True
+                            close_streams(interrupted=True)
+                            cur_phase = "PTT RECORDING"
+                            draw_status("[PTT RECORDING] recording...")
+                        elif kind == "ptt_stop":
+                            ptt_recording = False
+                            cur_phase = "transcribing"
+                            draw_status("[transcribing ] running dusky_granite...")
+                        elif kind == "ptt_cancelled":
+                            ptt_recording = False
+                            cur_phase = idle_phase()
+                            draw_status(f"[{cur_phase:13}] ready")
                         elif kind == "vad_speech_start":
-                            cur_phase = "speaking"
+                            cur_phase = "SPEAKING"
                             if ev.get("barge_in"):
                                 tts_playing = False
-                                if streaming_llm:
-                                    sys.stdout.write(" [interrupted]\n")
-                                    sys.stdout.flush()
-                                    streaming_llm = False
+                                close_streams(interrupted=True)
                                 clear_status()
                                 print("⚡ Barge-in detected", flush=True)
                             else:
-                                draw_status("[SPEAKING    ] listening...")
+                                draw_status("[SPEAKING     ] listening...")
                         elif kind == "vad_speech_cancelled":
                             cur_phase = idle_phase()
-                            draw_status(f"[{cur_phase:12}] ready")
+                            draw_status(f"[{cur_phase:13}] ready")
                         elif kind == "stt_start":
                             cur_phase = "transcribing"
-                            draw_status("[transcribing] running dusky_granite...")
+                            draw_status("[transcribing ] running dusky_granite...")
                         elif kind == "stt_empty":
                             cur_phase = idle_phase()
-                            draw_status(f"[{cur_phase:12}] (no speech recognized)")
+                            draw_status(f"[{cur_phase:13}] (no speech recognized)")
                         elif kind == "stt_aborted":
-                            if not streaming_llm:
+                            if not streaming_llm and not streaming_thinking:
                                 cur_phase = idle_phase()
-                                draw_status(f"[{cur_phase:12}] ready")
+                                draw_status(f"[{cur_phase:13}] ready")
                         elif kind == "stt_done":
                             cur_phase = "thinking"
+                            close_streams()
                             clear_status()
                             ms = ev.get("elapsed_ms", 0)
                             print(f"\nYou ({ms:.0f}ms): {ev.get('text', '')}", flush=True)
                         elif kind == "llm_start":
-                            clear_status()
-                            sys.stdout.write("Assistant: ")
+                            cur_phase = "thinking"
+                            draw_status("[thinking     ] generating...")
+                        elif kind == "llm_thinking":
+                            if not streaming_thinking:
+                                clear_status()
+                                sys.stdout.write("\033[2m[Thinking]: " if is_tty else "[Thinking]: ")
+                                streaming_thinking = True
+                            sys.stdout.write(str(ev.get("text", "")))
                             sys.stdout.flush()
-                            streaming_llm = True
                         elif kind == "llm_delta":
+                            if streaming_thinking:
+                                close_streams()
                             if not streaming_llm:
                                 clear_status()
                                 sys.stdout.write("Assistant: ")
                                 streaming_llm = True
                             sys.stdout.write(str(ev.get("text", "")))
                             sys.stdout.flush()
-                        elif kind == "llm_done":
+                        elif kind == "llm_reset":
                             if streaming_llm:
-                                if ev.get("cancelled"):
-                                    sys.stdout.write(" [interrupted]")
-                                sys.stdout.write("\n")
-                                sys.stdout.flush()
-                                streaming_llm = False
+                                close_streams(suffix=" [discarded]")
+                            elif streaming_thinking:
+                                close_streams()
+                        elif kind == "llm_done":
+                            close_streams(interrupted=bool(ev.get("cancelled")))
                             cur_phase = idle_phase()
+                            if listen_mode == "ptt" and not tts_playing:
+                                draw_status(f"[{cur_phase:13}] ready")
                         elif kind == "tts_start":
                             tts_playing = True
-                            cur_phase = "speaking"
+                            cur_phase = "PLAYING"
                             ttfa = ev.get("ttfa_ms", 0)
-                            draw_status(f"[PLAYING     ] ♪ Speaking (TTFA {ttfa:.0f}ms)...")
+                            draw_status(f"[PLAYING      ] ♪ Speaking (TTFA {ttfa:.0f}ms)...")
                         elif kind == "tts_done":
                             tts_playing = False
                             cur_phase = idle_phase()
-                            draw_status(f"[{cur_phase:12}] ready")
+                            draw_status(f"[{cur_phase:13}] ready")
                         elif kind == "barge_in" and ev.get("manual"):
                             tts_playing = False
-                            if streaming_llm:
-                                sys.stdout.write(" [interrupted]\n")
-                                sys.stdout.flush()
-                                streaming_llm = False
+                            close_streams(interrupted=True)
                             clear_status()
                             cur_phase = idle_phase()
                             print("⚡ Manual interrupt", flush=True)
                         elif kind == "error":
-                            if streaming_llm:
-                                sys.stdout.write("\n")
-                                streaming_llm = False
+                            close_streams()
                             clear_status()
                             cur_phase = idle_phase()
                             print(
@@ -465,10 +522,8 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                                 flush=True,
                             )
             finally:
+                close_streams()
                 clear_status()
-                if streaming_llm:
-                    sys.stdout.write("\n")
-                    sys.stdout.flush()
                 sock.close()
 
             if stop_on_exit:
@@ -478,7 +533,7 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
             time.sleep(0.25)
     except KeyboardInterrupt:
         if is_tty:
-            sys.stdout.write("\r\033[K")
+            sys.stdout.write("\033[0m\r\033[K")
             sys.stdout.flush()
         if stop_on_exit:
             running, _ = probe_running_daemon()
@@ -516,7 +571,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start = sub.add_parser("start", parents=[sub_common], help="Start a voice conversation session")
     p_start.add_argument("-w", "--watch", action="store_true", help="Attach live terminal view after starting")
 
-    sub.add_parser("watch", parents=[sub_common], help="Stream live mic/VAD/STT/LLM/TTS feedback in terminal")
+    sub.add_parser("watch", parents=[sub_common], help="Stream live mic/VAD/PTT/STT/thinking/LLM/TTS feedback in terminal")
     sub.add_parser("chat", parents=[sub_common], help="Start voice session with live terminal view (Ctrl+C stops session)")
     sub.add_parser("stop", parents=[sub_common], help="Stop the active voice session (zero-wake when idle)")
     sub.add_parser("pause", parents=[sub_common], help="Pause or resume microphone capture")
@@ -525,6 +580,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", parents=[sub_common], help="Show daemon, llama-server, and dGPU status (zero-wake)")
     sub.add_parser("reload", parents=[sub_common], help="Reload config.toml (zero-wake no-op when stopped)")
     sub.add_parser("devices", parents=[sub_common], help="Show passive GPU D3 state, CPU topology, and PipeWire sources")
+
+    p_mode = sub.add_parser("mode", parents=[sub_common], help="Switch listening mode (vad | ptt)")
+    p_mode.add_argument("listen_mode", choices=("vad", "ptt"))
+
+    sub.add_parser("ptt-start", parents=[sub_common], help="Push-to-Talk press: interrupt playback and begin recording")
+    sub.add_parser("ptt-stop", parents=[sub_common], help="Push-to-Talk release: finalize recording and send to STT (zero-wake)")
+    sub.add_parser("ptt-toggle", parents=[sub_common], help="Push-to-Talk tap-to-start / tap-to-send toggle")
 
     p_backend = sub.add_parser("backend", parents=[sub_common], help="Switch llama-server backend (auto | gpu | cpu)")
     p_backend.add_argument("mode", choices=("auto", "gpu", "cpu"))
@@ -602,6 +664,39 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "start" and not as_json and sys.stdout.isatty():
             print("Tip: run 'dusky_model watch' (or 'dusky_model chat') for live mic/transcript feedback.")
         return rc
+
+    if cmd == "mode":
+        if running:
+            resp = send_rpc({"cmd": "set_listen_mode", "mode": args.listen_mode}, cfg_file=cfg_file, wake=False)
+            _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+            return _print_result(resp, as_json=as_json)
+        update_config_values({("audio", "listen_mode"): args.listen_mode}, path=cfg_file)
+        return _print_result({**_offline_status(cfg_file), "event": "listen_mode_updated_offline"}, as_json=as_json)
+
+    if cmd == "ptt-stop":
+        # Strictly zero-wake so Hyprland bindr releases never wake an idle daemon.
+        if not running:
+            return _print_result({**_offline_status(cfg_file), "event": "ptt_idle"}, as_json=as_json)
+        resp = send_rpc({"cmd": "ptt_stop"}, cfg_file=cfg_file, wake=False)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        return _print_result(resp, as_json=as_json)
+
+    if cmd in {"ptt-start", "ptt-toggle"}:
+        if not running:
+            cfg = load_config(cfg_file)
+            if cfg.audio.listen_mode != "ptt":
+                return _print_result(
+                    {
+                        "ok": False,
+                        "error": "listen_mode is 'vad'; switch with: dusky_model mode ptt",
+                        "state": "idle",
+                    },
+                    as_json=as_json,
+                )
+        rpc_cmd = "ptt_start" if cmd == "ptt-start" else "ptt_toggle"
+        resp = send_rpc({"cmd": rpc_cmd}, cfg_file=cfg_file, wake=True)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        return _print_result(resp, as_json=as_json)
 
     if cmd == "stop":
         if not running:

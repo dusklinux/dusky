@@ -4,9 +4,9 @@
 Owns:
   - systemd Type=notify readiness + SD_LISTEN_FDS Unix SOCK_STREAM JSON control plane
   - Exclusive Linux OFD daemon.lock (acquired before logging; enables lock-free F_OFD_GETLK CLI probes)
-  - Queue-coupled 5-thread voice pipeline: PipeWireCapture -> VAD -> GraniteSTT -> LlamaLLM -> PhononTTS
-  - Single-owner VAD thread safety via unified AudioChannel
-  - Session lifecycle (idle / active / paused), barge-in cancellation, and VRAM/D3 idle eviction
+  - Queue-coupled 5-thread voice pipeline: PipeWireCapture -> VAD/PTT -> GraniteSTT -> LlamaLLM -> PhononTTS
+  - Single-owner VAD/PTT thread safety via unified AudioChannel
+  - Session lifecycle (idle / active / paused), Push-to-Talk, barge-in cancellation, and VRAM/D3 idle eviction
 """
 
 from __future__ import annotations
@@ -121,7 +121,7 @@ def setup_logging(level_name: str) -> None:
 
 
 class VoicePipeline:
-    """Active voice conversation session connecting PipeWire, VAD, Granite STT, llama-server, and Phonon TTS."""
+    """Active voice conversation session connecting PipeWire, VAD/PTT, Granite STT, llama-server, and Phonon TTS."""
 
     def __init__(
         self,
@@ -136,6 +136,7 @@ class VoicePipeline:
         self._stop_event = threading.Event()
         self._paused_event = threading.Event()
         self._response_playing = threading.Event()
+        self._ptt_active = threading.Event()
         self._cancel_scope = CancelScope()
         self._speculative_turns = SpeculativeTurnTracker(
             unanswered_reopen_ms=max(cfg.vad.speculative_reopen_ms, 2000)
@@ -154,6 +155,7 @@ class VoicePipeline:
             response_playing=self._response_playing,
             on_barge_in=self._handle_barge_in,
             on_abort_llm=self._handle_abort_llm,
+            on_ptt_auto_stop=self._handle_ptt_auto_stop,
             on_event=on_event,
         )
         self._capture = PipeWireCapture(
@@ -162,6 +164,7 @@ class VoicePipeline:
             stop_event=self._stop_event,
             paused_event=self._paused_event,
             response_playing=self._response_playing,
+            ptt_active=self._ptt_active,
             on_event=on_event,
         )
         self._stt = GraniteSTTClient(cfg)
@@ -188,6 +191,10 @@ class VoicePipeline:
         return self._response_playing.is_set()
 
     @property
+    def is_ptt_active(self) -> bool:
+        return self._ptt_active.is_set()
+
+    @property
     def vad_engine_name(self) -> str:
         return self._vad_engine_name
 
@@ -202,6 +209,9 @@ class VoicePipeline:
     @property
     def last_activity_at(self) -> float:
         return self._last_activity_at
+
+    def touch_activity(self) -> None:
+        self._last_activity_at = time.monotonic()
 
     def start(self) -> None:
         # Warm up llama-server immediately in the background so it is ready by the first utterance.
@@ -219,10 +229,12 @@ class VoicePipeline:
             self._threads.append(t)
             t.start()
         logger.info(
-            "Voice pipeline started (vad=%s, duplex=%s->%s)",
+            "Voice pipeline started (mode=%s, vad=%s, duplex=%s->%s, tts=%s)",
+            self._cfg.audio.listen_mode,
             self.vad_engine_name,
             self._cfg.audio.duplex_mode,
             self.effective_duplex_mode,
+            self._cfg.tts.delivery_mode,
         )
 
     def rewarm_llama(self) -> None:
@@ -241,11 +253,8 @@ class VoicePipeline:
                 logger.error("Background llama-server warm-up failed: %s", exc)
                 self._emit("error", stage="llama", message=str(exc))
 
-    def _touch_activity(self) -> None:
-        self._last_activity_at = time.monotonic()
-
     def _handle_barge_in(self, new_gen: int) -> None:
-        self._touch_activity()
+        self.touch_activity()
         self._emit("barge_in", cancel_generation=new_gen, manual=False)
         self._llm.abort_active()
         self._tts.stop_playback()
@@ -253,15 +262,54 @@ class VoicePipeline:
         self._drain_queue(self._tts_q)
 
     def _handle_abort_llm(self, _new_gen: int) -> None:
-        self._touch_activity()
+        self.touch_activity()
         self._llm.abort_active()
         self._drain_queue(self._stt_q)
         self._drain_queue(self._tts_q)
 
+    def _handle_ptt_auto_stop(self) -> None:
+        self._ptt_active.clear()
+        self.touch_activity()
+
+    def ptt_start(self) -> bool:
+        """Begin Push-to-Talk capture, unconditionally interrupting any playing/in-flight turn."""
+        if self._ptt_active.is_set():
+            return False
+        if self._paused_event.is_set():
+            self._paused_event.clear()
+
+        gen = self._cancel_scope.cancel()
+        self.touch_activity()
+        self._llm.abort_active()
+        self._tts.stop_playback(force=False)
+        self._drain_queue(self._stt_q)
+        self._drain_queue(self._tts_q)
+        reaped = self._history.abort_all_staged(
+            keep_interrupted_prefix=self._cfg.generation.keep_interrupted_prefix
+        )
+        now_ts = time.time()
+        for u_text, a_text in reaped:
+            self._log_completed_turn(u_text, a_text, now_ts)
+
+        # Ordering invariant: enqueue AudioControl("ptt_start") BEFORE opening capture gate.
+        self._audio_ch.put_control(AudioControl("ptt_start", cancel_generation=gen))
+        self._ptt_active.set()
+        return True
+
+    def ptt_stop(self) -> bool:
+        """Finalize Push-to-Talk capture and dispatch recorded PCM directly to STT."""
+        if not self._ptt_active.is_set():
+            return False
+        # Ordering invariant: close capture gate BEFORE enqueueing AudioControl("ptt_stop").
+        self._ptt_active.clear()
+        self._audio_ch.put_control(AudioControl("ptt_stop"))
+        self.touch_activity()
+        return True
+
     def interrupt(self) -> int:
         """Manual hotkey barge-in: advance CancelScope, abort LLM SSE, flush dusky_phonon."""
         gen = self._cancel_scope.cancel()
-        self._touch_activity()
+        self.touch_activity()
         self._emit("barge_in", cancel_generation=gen, manual=True)
         self._llm.abort_active()
         self._tts.stop_playback(force=True)
@@ -279,15 +327,17 @@ class VoicePipeline:
     def toggle_pause(self) -> bool:
         if self._paused_event.is_set():
             self._paused_event.clear()
-            self._touch_activity()
+            self.touch_activity()
             logger.info("Voice session resumed")
             return False
+        self._ptt_active.clear()
         self._paused_event.set()
         self._audio_ch.put_control(AudioControl("mute"))
         logger.info("Voice session paused")
         return True
 
     def reset_conversation(self) -> None:
+        self._ptt_active.clear()
         self._cancel_scope.cancel()
         self._llm.abort_active()
         self._tts.stop_playback()
@@ -296,10 +346,12 @@ class VoicePipeline:
         self._drain_queue(self._tts_q)
         self._audio_ch.put_control(AudioControl("reset"))
         self._history.reset()
-        self._touch_activity()
+        self.touch_activity()
         logger.info("Conversation history and session turn state reset")
 
     def update_config(self, cfg: DuskyConfig) -> None:
+        if cfg.audio.listen_mode != "ptt":
+            self._ptt_active.clear()
         self._cfg = cfg
         self._capture.update_config(cfg)
         self._audio_ch.put_control(AudioControl("config", cfg))
@@ -311,6 +363,7 @@ class VoicePipeline:
         if self._stop_event.is_set():
             return
         logger.info("Stopping voice pipeline...")
+        self._ptt_active.clear()
         self._stop_event.set()
         self._cancel_scope.cancel()
         self._llm.abort_active()
@@ -354,7 +407,7 @@ class VoicePipeline:
             q.put(PIPELINE_END)
 
     def _log_completed_turn(self, user_text: str, assistant_text: str, ts: float) -> None:
-        self._touch_activity()
+        self.touch_activity()
         if self._transcript_file is None:
             return
         record = {
@@ -380,11 +433,11 @@ class VoicePipeline:
                 if item is None:
                     break
                 if isinstance(item, AudioControl):
-                    self._vad.handle_control(item)
-                    continue
-                vad_audio = self._vad.process_frame(item)
+                    vad_audio = self._vad.handle_control(item)
+                else:
+                    vad_audio = self._vad.process_frame(item)
                 if vad_audio is not None:
-                    self._touch_activity()
+                    self.touch_activity()
                     self._vad_q.put(vad_audio)
         except Exception:
             logger.exception("Unhandled error in VAD worker")
@@ -489,7 +542,7 @@ class VoicePipeline:
                     text=text,
                     elapsed_ms=round(stt_ms, 1),
                 )
-                self._touch_activity()
+                self.touch_activity()
                 self._stt_q.put(
                     Transcription(
                         text=text,
@@ -529,6 +582,12 @@ class VoicePipeline:
                     stop_event=self._stop_event,
                     on_delta=lambda d, tid=item.turn_id, trev=item.turn_revision: self._emit(
                         "llm_delta", turn_id=tid, turn_revision=trev, text=d
+                    ),
+                    on_thinking=lambda t, tid=item.turn_id, trev=item.turn_revision: self._emit(
+                        "llm_thinking", turn_id=tid, turn_revision=trev, text=t
+                    ),
+                    on_reset=lambda tid=item.turn_id, trev=item.turn_revision: self._emit(
+                        "llm_reset", turn_id=tid, turn_revision=trev
                     ),
                     on_reaped_turn=self._log_completed_turn,
                 ):
@@ -771,6 +830,29 @@ class DuskyModelDaemon:
         self._publish_event({"event": "state", "ts": time.time(), **resp})
         return resp
 
+    def _start_ptt(self) -> dict[str, Any]:
+        if self._pipeline is None:
+            self._cfg = load_config(self._cfg_file)
+        if self._cfg.audio.listen_mode != "ptt":
+            return {
+                "ok": False,
+                "error": "listen_mode is 'vad'; switch with: dusky_model mode ptt",
+                "state": self.session_state,
+            }
+        if self._pipeline is None:
+            started_resp = self._start_session()
+            if not started_resp.get("ok"):
+                return started_resp
+        assert self._pipeline is not None
+        started = self._pipeline.ptt_start()
+        return self._status_payload(event="ptt_started" if started else "ptt_already_active")
+
+    def _stop_ptt(self) -> dict[str, Any]:
+        if self._pipeline is None:
+            return self._status_payload(event="ptt_idle")
+        stopped = self._pipeline.ptt_stop()
+        return self._status_payload(event="ptt_stopped" if stopped else "ptt_idle")
+
     def _handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or req.get("command") or "").strip().lower()
 
@@ -788,6 +870,17 @@ class DuskyModelDaemon:
 
         if cmd == "stop":
             return self._stop_session()
+
+        if cmd == "ptt_start":
+            return self._start_ptt()
+
+        if cmd == "ptt_stop":
+            return self._stop_ptt()
+
+        if cmd == "ptt_toggle":
+            if self._pipeline is not None and self._pipeline.is_ptt_active:
+                return self._stop_ptt()
+            return self._start_ptt()
 
         if cmd == "pause":
             if self._pipeline is None:
@@ -811,6 +904,13 @@ class DuskyModelDaemon:
 
         if cmd == "reload":
             return self._reload_config()
+
+        if cmd == "set_listen_mode":
+            mode = str(req.get("mode") or "").strip().lower()
+            if mode not in {"vad", "ptt"}:
+                return {"ok": False, "error": f"Invalid listen_mode: {mode!r} (use vad or ptt)"}
+            update_config_values({("audio", "listen_mode"): mode}, path=self._cfg_file)
+            return {**self._reload_config(), "event": "listen_mode_updated"}
 
         if cmd == "set_backend":
             backend = str(req.get("backend") or "").strip().lower()
@@ -871,11 +971,15 @@ class DuskyModelDaemon:
             "pid": os.getpid(),
             "state": self.session_state,
             "config_path": str(self._cfg_file),
+            "listen_mode": self._cfg.audio.listen_mode,
+            "ptt_active": self._pipeline.is_ptt_active if self._pipeline is not None else False,
             "vad_engine": self._pipeline.vad_engine_name if self._pipeline is not None else self._cfg.vad.engine,
             "duplex_mode": self._cfg.audio.duplex_mode,
             "effective_duplex_mode": (
                 self._pipeline.effective_duplex_mode if self._pipeline is not None else self._cfg.audio.duplex_mode
             ),
+            "tts_delivery_mode": self._cfg.tts.delivery_mode,
+            "show_thinking": self._cfg.logging.show_thinking,
             "playing": self._pipeline.is_playing if self._pipeline is not None else False,
             "turn_count": self._pipeline.turn_count if self._pipeline is not None else 0,
             "llama": self._llama_mgr.status(session_active=session_active, gpus=gpus),
@@ -931,11 +1035,17 @@ class DuskyModelDaemon:
             self._last_wav_sweep_at = now
             sweep_stale_turns_dir()
 
-        # 1. Optional prolonged-silence auto-stop for an active session.
+        # 1. Optional prolonged-silence auto-stop for an active session (exempt active PTT holds).
         if self._pipeline is not None:
+            if self._pipeline.is_ptt_active:
+                self._pipeline.touch_activity()
             self._last_busy_at = max(self._last_busy_at, self._pipeline.last_activity_at)
             sess_timeout = self._cfg.timeouts.session_idle_timeout_s
-            if sess_timeout > 0 and (now - self._pipeline.last_activity_at) >= sess_timeout:
+            if (
+                sess_timeout > 0
+                and not self._pipeline.is_ptt_active
+                and (now - self._pipeline.last_activity_at) >= sess_timeout
+            ):
                 logger.info("Voice session idle for %ds; auto-stopping", sess_timeout)
                 self._stop_session()
 

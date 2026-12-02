@@ -3,8 +3,10 @@
   - GraniteSTTClient: dusky_granite SOCK_SEQPACKET IPC (selectors + abortable) + deadlock-free
                       dusky_trigger cold-start + deterministic deferred WAV cleanup + typed STTOutcome
   - LlamaLLMClient: stdlib http.client SSE streaming + race-free SHUT_RDWR barge-in + interruptible
-                    503 retry + <think>/reasoning stripper + deterministic sentence chunker + provisional history
+                    503 retry + <think>/reasoning separation (streamed to terminal, isolated from TTS/history) +
+                    full/streaming TTS delivery modes + provisional conversation history
   - PhononTTSClient: dusky_phonon SOCK_STREAM bounded lookahead multiplexer + fenced async stop RPC +
+                     stage-aware watchdogs + ResetResponse flush + clean mpv window-close handling +
                      strict _active_lock/response_playing invariant + cross-turn preservation
 """
 
@@ -79,6 +81,15 @@ class TTSChunk:
 
 
 @dataclass(slots=True)
+class ResetResponse:
+    """Mid-turn TTS flush signal emitted when an unopened </think> exposes leaked pre-answer thinking."""
+
+    turn_id: str
+    turn_revision: int
+    cancel_generation: int
+
+
+@dataclass(slots=True)
 class EndOfResponse:
     turn_id: str
     turn_revision: int
@@ -86,15 +97,6 @@ class EndOfResponse:
     full_text: str = ""
     error: str | None = None
     cancelled: bool = False
-
-
-@dataclass(slots=True)
-class ResetResponse:
-    """Mid-turn TTS flush signal emitted when an unopened </think> exposes leaked pre-answer thinking."""
-
-    turn_id: str
-    turn_revision: int
-    cancel_generation: int
 
 
 # === Reversible Provisional Conversation History ===
@@ -803,7 +805,7 @@ def unload_granite(trigger_bin: str = "dusky_trigger") -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-# === Streaming <think> Stripper & Zero-NLTK Deterministic Sentence Chunker ===
+# === Streaming <think> Separator & Zero-NLTK Deterministic Sentence Chunker ===
 
 
 _ABBREVIATIONS = frozenset(
@@ -862,7 +864,7 @@ def clean_for_speech(text: str) -> str:
 
 
 class ThinkStripper:
-    """Streaming state machine stripping <think>...</think> blocks and signalling unopened </think> tags."""
+    """Streaming state machine separating <think>...</think> reasoning from visible spoken text."""
 
     _OPEN_TAG = "<think>"
     _CLOSE_TAG = "</think>"
@@ -891,18 +893,23 @@ class ThinkStripper:
         out_parts.append(chunk)
         self._last_emitted_char = chunk[-1]
 
-    def feed(self, text: str) -> str:
+    def feed(self, text: str) -> tuple[str, str, str]:
+        """Feed a content delta; returns (visible_text, thinking_text, pre_close_leaked)."""
         if not text:
-            return ""
+            return "", "", ""
         buf = self._pending + text
         self._pending = ""
         out_parts: list[str] = []
+        think_parts: list[str] = []
+        leaked_parts: list[str] = []
 
         while buf:
             lower = buf.lower()
             if self._in_think:
                 idx = lower.find(self._CLOSE_TAG)
                 if idx != -1:
+                    if idx > 0:
+                        think_parts.append(buf[:idx])
                     buf = buf[idx + len(self._CLOSE_TAG) :]
                     self._in_think = False
                     if self._last_emitted_char and not self._last_emitted_char.isspace():
@@ -910,7 +917,11 @@ class ThinkStripper:
                     continue
                 keep = self._longest_tag_prefix(lower, self._CLOSE_TAG)
                 if keep:
+                    if len(buf) > keep:
+                        think_parts.append(buf[:-keep])
                     self._pending = buf[-keep:]
+                else:
+                    think_parts.append(buf)
                 break
 
             open_idx = lower.find(self._OPEN_TAG)
@@ -927,10 +938,14 @@ class ThinkStripper:
                 self.unopened_close_count += 1
                 self._unopened_close_seen = True
                 if self.unopened_close_count == 1:
-                    logger.warning("ThinkStripper encountered unopened </think> tag in model output; discarding leaked prefix")
-                # Drop any pre-</think> text accumulated inside this same feed() call so only
-                # clean post-</think> content is returned to the caller.
-                out_parts.clear()
+                    logger.warning(
+                        "ThinkStripper encountered unopened </think> tag in model output; discarding leaked prefix"
+                    )
+                if out_parts:
+                    leaked_parts.extend(out_parts)
+                    out_parts.clear()
+                if close_idx > 0:
+                    leaked_parts.append(buf[:close_idx])
                 self._last_emitted_char = ""
                 self._need_space = False
                 buf = buf[close_idx + len(self._CLOSE_TAG) :]
@@ -948,16 +963,19 @@ class ThinkStripper:
                 self._append_visible(out_parts, buf)
             break
 
-        return "".join(out_parts)
+        return "".join(out_parts), "".join(think_parts), "".join(leaked_parts)
 
-    def flush(self) -> str:
-        if self._in_think or not self._pending:
-            self._pending = ""
-            return ""
-        out_parts: list[str] = []
-        self._append_visible(out_parts, self._pending)
+    def flush(self) -> tuple[str, str]:
+        """Flush any buffered partial tag suffix; returns (visible_text, thinking_text)."""
+        if not self._pending:
+            return "", ""
+        pending = self._pending
         self._pending = ""
-        return "".join(out_parts)
+        if self._in_think:
+            return "", pending
+        out_parts: list[str] = []
+        self._append_visible(out_parts, pending)
+        return "".join(out_parts), ""
 
     @staticmethod
     def _longest_tag_prefix(lower_buf: str, tag: str) -> int:
@@ -1142,6 +1160,8 @@ class LlamaLLMClient:
         speculative_turns: SpeculativeTurnTracker,
         stop_event: threading.Event,
         on_delta: Callable[[str], None] | None = None,
+        on_thinking: Callable[[str], None] | None = None,
+        on_reset: Callable[[], None] | None = None,
         on_reaped_turn: Callable[[str, str, float], None] | None = None,
     ) -> Iterator[TTSChunk | ResetResponse | EndOfResponse]:
         turn_id = transcription.turn_id
@@ -1170,38 +1190,42 @@ class LlamaLLMClient:
             yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True)
             return
 
+        cfg_snap = self._cfg
+        delivery_mode = cfg_snap.tts.delivery_mode
+        emit_thinking = on_thinking if cfg_snap.logging.show_thinking else None
+
         reaped = self._history.stage_turn(
             turn_id,
             turn_rev,
             gen,
             transcription.text,
-            keep_interrupted_prefix=self._cfg.generation.keep_interrupted_prefix,
+            keep_interrupted_prefix=cfg_snap.generation.keep_interrupted_prefix,
         )
         if reaped and on_reaped_turn is not None:
             now_ts = time.time()
             for u_text, a_text in reaped:
                 on_reaped_turn(u_text, a_text, now_ts)
 
-        messages = self._history.build_messages(self._cfg.prompt.system_prompt, transcription.text)
+        messages = self._history.build_messages(cfg_snap.prompt.system_prompt, transcription.text)
 
         payload: dict[str, Any] = {
             "model": "local",
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "temperature": self._cfg.generation.temperature,
-            "top_p": self._cfg.generation.top_p,
-            "min_p": self._cfg.generation.min_p,
-            "max_tokens": self._cfg.generation.max_tokens,
+            "temperature": cfg_snap.generation.temperature,
+            "top_p": cfg_snap.generation.top_p,
+            "min_p": cfg_snap.generation.min_p,
+            "max_tokens": cfg_snap.generation.max_tokens,
         }
-        if self._cfg.generation.repeat_penalty > 0.0 and self._cfg.generation.repeat_penalty != 1.0:
-            payload["repeat_penalty"] = self._cfg.generation.repeat_penalty
-        if self._cfg.generation.presence_penalty != 0.0:
-            payload["presence_penalty"] = self._cfg.generation.presence_penalty
-        if self._cfg.generation.reasoning_effort == "none":
+        if cfg_snap.generation.repeat_penalty > 0.0 and cfg_snap.generation.repeat_penalty != 1.0:
+            payload["repeat_penalty"] = cfg_snap.generation.repeat_penalty
+        if cfg_snap.generation.presence_penalty != 0.0:
+            payload["presence_penalty"] = cfg_snap.generation.presence_penalty
+        if cfg_snap.generation.reasoning_effort == "none":
             payload["chat_template_kwargs"] = {"enable_thinking": False}
         else:
-            payload["reasoning_effort"] = self._cfg.generation.reasoning_effort
+            payload["reasoning_effort"] = cfg_snap.generation.reasoning_effort
 
         body = json.dumps(payload).encode("utf-8")
         headers = {
@@ -1278,27 +1302,56 @@ class LlamaLLMClient:
 
         stripper = ThinkStripper()
         chunker = SpokenSentenceChunker(
-            first_chunk_min_chars=self._cfg.tts.first_chunk_min_chars,
-            max_chunk_chars=self._cfg.tts.max_chunk_chars,
+            first_chunk_min_chars=cfg_snap.tts.first_chunk_min_chars,
+            max_chunk_chars=cfg_snap.tts.max_chunk_chars,
         )
         full_spoken_parts: list[str] = []
+        full_raw_parts: list[str] = []
         chunk_idx = 0
         cancelled = False
         error_msg: str | None = None
         finish_reason: str | None = None
         reasoning_chars = 0
         usage_summary: dict[str, Any] | None = None
+        emitted_any_delta = False
 
-        model_fp = self._cfg.llama_restart_fingerprint()
+        model_fp = cfg_snap.llama_restart_fingerprint()
         with self._think_lock:
             hold_for_unopened_think = (
-                self._cfg.generation.reasoning_effort == "none"
+                cfg_snap.generation.reasoning_effort == "none"
                 and self._unopened_think_fp == model_fp
             )
         hold_buf: list[str] = []
         hold_chars = 0
         hold_started_at = time.monotonic()
         pending_close_discard = False
+        dangling_pre_close: list[str] = []
+
+        def _discard_unopened_prefix() -> ResetResponse | None:
+            nonlocal chunker, chunk_idx, hold_for_unopened_think, hold_chars, pending_close_discard
+            pending_close_discard = False
+            dangling_pre_close.clear()
+            if hold_for_unopened_think:
+                if hold_buf and emit_thinking is not None:
+                    emit_thinking("".join(hold_buf))
+                hold_buf.clear()
+                hold_chars = 0
+                hold_for_unopened_think = False
+                return None
+
+            full_spoken_parts.clear()
+            full_raw_parts.clear()
+            chunker = SpokenSentenceChunker(
+                first_chunk_min_chars=cfg_snap.tts.first_chunk_min_chars,
+                max_chunk_chars=cfg_snap.tts.max_chunk_chars,
+            )
+            self._history.clear_staged_spoken(turn_id, turn_rev, gen)
+            if emitted_any_delta and on_reset is not None:
+                on_reset()
+            if delivery_mode == "streaming" and chunk_idx > 0:
+                chunk_idx = 0
+                return ResetResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen)
+            return None
 
         try:
             self._llama_mgr.mark_activity()
@@ -1341,20 +1394,33 @@ class LlamaLLMClient:
                     finish_reason = str(choice0["finish_reason"])
                 delta = choice0.get("delta") or {}
 
-                # Track but never speak provider reasoning_content / reasoning fields.
+                # Stream structured reasoning to terminal only; never speak or persist in history.
                 r_piece = delta.get("reasoning_content") or delta.get("reasoning")
                 if isinstance(r_piece, str) and r_piece:
                     reasoning_chars += len(r_piece)
+                    if emit_thinking is not None:
+                        emit_thinking(r_piece)
 
                 piece = delta.get("content")
                 if not isinstance(piece, str) or not piece:
                     continue
 
-                visible = stripper.feed(piece)
+                visible, thinking, pre_close_leaked = stripper.feed(piece)
+                if thinking:
+                    reasoning_chars += len(thinking)
+                    if emit_thinking is not None:
+                        emit_thinking(thinking)
+
                 if stripper.take_unopened_close():
                     with self._think_lock:
                         self._unopened_think_fp = model_fp
                     pending_close_discard = True
+                    if pre_close_leaked:
+                        if hold_for_unopened_think:
+                            hold_buf.append(pre_close_leaked)
+                            hold_chars += len(pre_close_leaked)
+                        else:
+                            dangling_pre_close.append(pre_close_leaked)
 
                 if not visible:
                     continue
@@ -1362,26 +1428,9 @@ class LlamaLLMClient:
                 if pending_close_discard:
                     if not visible.strip():
                         continue
-                    # Substantive answer text arrived after </think>: discard everything before it.
-                    pending_close_discard = False
-                    if hold_for_unopened_think:
-                        hold_buf.clear()
-                        hold_chars = 0
-                        hold_for_unopened_think = False
-                    else:
-                        full_spoken_parts.clear()
-                        chunker = SpokenSentenceChunker(
-                            first_chunk_min_chars=self._cfg.tts.first_chunk_min_chars,
-                            max_chunk_chars=self._cfg.tts.max_chunk_chars,
-                        )
-                        self._history.clear_staged_spoken(turn_id, turn_rev, gen)
-                        if chunk_idx > 0:
-                            yield ResetResponse(
-                                turn_id=turn_id,
-                                turn_revision=turn_rev,
-                                cancel_generation=gen,
-                            )
-                            chunk_idx = 0
+                    reset_evt = _discard_unopened_prefix()
+                    if reset_evt is not None:
+                        yield reset_evt
                 elif hold_for_unopened_think:
                     hold_buf.append(visible)
                     hold_chars += len(visible)
@@ -1397,6 +1446,11 @@ class LlamaLLMClient:
 
                 if on_delta is not None:
                     on_delta(visible)
+                    emitted_any_delta = True
+
+                if delivery_mode == "full":
+                    full_raw_parts.append(visible)
+                    continue
 
                 for spoken_chunk in chunker.feed(visible):
                     if is_aborted():
@@ -1416,58 +1470,70 @@ class LlamaLLMClient:
                     break
 
             if not cancelled and error_msg is None:
-                tail = stripper.flush()
+                tail, tail_thinking = stripper.flush()
+                if tail_thinking:
+                    reasoning_chars += len(tail_thinking)
+                    if emit_thinking is not None:
+                        emit_thinking(tail_thinking)
+
                 if pending_close_discard and tail.strip():
-                    pending_close_discard = False
-                    if hold_for_unopened_think:
-                        hold_buf.clear()
-                        hold_chars = 0
-                        hold_for_unopened_think = False
-                    else:
-                        full_spoken_parts.clear()
-                        chunker = SpokenSentenceChunker(
-                            first_chunk_min_chars=self._cfg.tts.first_chunk_min_chars,
-                            max_chunk_chars=self._cfg.tts.max_chunk_chars,
-                        )
-                        self._history.clear_staged_spoken(turn_id, turn_rev, gen)
-                        if chunk_idx > 0:
-                            yield ResetResponse(
-                                turn_id=turn_id,
-                                turn_revision=turn_rev,
-                                cancel_generation=gen,
-                            )
-                            chunk_idx = 0
+                    reset_evt = _discard_unopened_prefix()
+                    if reset_evt is not None:
+                        yield reset_evt
                 elif hold_for_unopened_think:
                     # [DONE] arrived without post-</think> text (normal response or dangling trailing </think>).
                     tail = "".join(hold_buf) + tail
                     hold_buf.clear()
                     hold_chars = 0
                     hold_for_unopened_think = False
+                elif pending_close_discard and dangling_pre_close:
+                    tail = "".join(dangling_pre_close) + tail
+                    dangling_pre_close.clear()
 
-                if tail and on_delta is not None:
-                    on_delta(tail)
-                for spoken_chunk in chunker.feed(tail) + chunker.flush():
-                    if is_aborted():
-                        cancelled = True
-                        break
-                    full_spoken_parts.append(spoken_chunk)
-                    yield TTSChunk(
-                        text=spoken_chunk,
-                        chunk_index=chunk_idx,
-                        turn_id=turn_id,
-                        turn_revision=turn_rev,
-                        cancel_generation=gen,
-                        speech_end_at_s=transcription.speech_end_at_s,
-                    )
-                    chunk_idx += 1
+                if tail:
+                    if on_delta is not None:
+                        on_delta(tail)
+                        emitted_any_delta = True
+                    if delivery_mode == "full":
+                        full_raw_parts.append(tail)
+
+                if delivery_mode == "full":
+                    cleaned_full = clean_for_speech("".join(full_raw_parts))
+                    if cleaned_full and not is_aborted():
+                        full_spoken_parts.append(cleaned_full)
+                        yield TTSChunk(
+                            text=cleaned_full,
+                            chunk_index=0,
+                            turn_id=turn_id,
+                            turn_revision=turn_rev,
+                            cancel_generation=gen,
+                            speech_end_at_s=transcription.speech_end_at_s,
+                        )
+                        chunk_idx = 1
+                else:
+                    for spoken_chunk in chunker.feed(tail) + chunker.flush():
+                        if is_aborted():
+                            cancelled = True
+                            break
+                        full_spoken_parts.append(spoken_chunk)
+                        yield TTSChunk(
+                            text=spoken_chunk,
+                            chunk_index=chunk_idx,
+                            turn_id=turn_id,
+                            turn_revision=turn_rev,
+                            cancel_generation=gen,
+                            speech_end_at_s=transcription.speech_end_at_s,
+                        )
+                        chunk_idx += 1
         finally:
             self._release_active_conn(conn)
             self._llama_mgr.mark_activity()
             full_text = " ".join(full_spoken_parts).strip()
             logger.debug(
-                "LLM turn complete (turn=%s rev=%d, finish=%s, chunks=%d, chars=%d, reasoning_chars=%d, usage=%s, cancelled=%s)",
+                "LLM turn complete (turn=%s rev=%d, delivery=%s, finish=%s, chunks=%d, chars=%d, reasoning_chars=%d, usage=%s, cancelled=%s)",
                 turn_id,
                 turn_rev,
+                delivery_mode,
                 finish_reason,
                 chunk_idx,
                 len(full_text),
@@ -1486,7 +1552,7 @@ class LlamaLLMClient:
         )
 
 
-# === Phonon TTS Client (SOCK_STREAM Multiplexer + Fenced Async Stop + Strict response_playing) ===
+# === Phonon TTS Client (SOCK_STREAM Multiplexer + Fenced Async Stop + Stage-Aware Watchdogs) ===
 
 
 _TERMINAL_TTS_EVENTS = frozenset(
@@ -1503,7 +1569,33 @@ _TERMINAL_TTS_EVENTS = frozenset(
         "rejected",
     }
 )
-_ACTIVE_TTS_EVENTS = frozenset({"accepted", "queued", "synthesizing", "playing", "started", "speaking"})
+_SYNTH_TTS_EVENTS = frozenset({"accepted", "queued", "synthesizing"})
+_PLAYING_TTS_EVENTS = frozenset({"playing", "started", "speaking"})
+_ACTIVE_TTS_EVENTS = _SYNTH_TTS_EVENTS | _PLAYING_TTS_EVENTS
+_PLAYER_CLOSED_TOKENS = (
+    "playerclosed",
+    "player_closed",
+    "player closed",
+    "mpv exited",
+    "mpv closed",
+    "mpv quit",
+    "window closed",
+    "closed by user",
+)
+
+
+def _is_player_closed_msg(msg: dict[str, Any]) -> bool:
+    """Return True if a dusky_phonon status/error payload indicates the user closed the mpv player."""
+    fields = (
+        msg.get("event"),
+        msg.get("status"),
+        msg.get("code"),
+        msg.get("error"),
+        msg.get("reason"),
+        msg.get("message"),
+    )
+    combined = " ".join(str(f).casefold() for f in fields if f is not None)
+    return any(tok in combined for tok in _PLAYER_CLOSED_TOKENS)
 
 
 @dataclass(slots=True)
@@ -1512,6 +1604,7 @@ class _ActiveSpeakReq:
     chunk: TTSChunk
     buf: bytearray = field(default_factory=bytearray)
     deadline: float = 0.0
+    queued_chars_ahead: int = 0
     acknowledged_playing: bool = False
 
 
@@ -1692,9 +1785,17 @@ class PhononTTSClient:
                 pass
             return None, err
 
-        # Conservative per-chunk watchdog accounts for audio queued ahead in lookahead.
-        watchdog_s = max(20.0, len(chunk.text) * 0.25 + queued_chars_ahead * 0.14)
-        return _ActiveSpeakReq(sock=sock, chunk=chunk, deadline=time.monotonic() + watchdog_s), None
+        # Stage 1 pre-ack watchdog: fail fast if dusky_phonon never acknowledges, accounting for lookahead ahead.
+        pre_ack_s = max(25.0, queued_chars_ahead * 0.20)
+        return (
+            _ActiveSpeakReq(
+                sock=sock,
+                chunk=chunk,
+                deadline=time.monotonic() + pre_ack_s,
+                queued_chars_ahead=queued_chars_ahead,
+            ),
+            None,
+        )
 
     def _handle_json_line(
         self,
@@ -1702,36 +1803,53 @@ class PhononTTSClient:
         line: str,
         *,
         is_aborted: Callable[[], bool],
-    ) -> bool:
-        """Process one newline-delimited JSON event from dusky_phonon. Returns True if terminal."""
+    ) -> str:
+        """Process one newline-delimited JSON event from dusky_phonon.
+
+        Returns:
+          - "continue": request remains active
+          - "done": this chunk finished normally or errored
+          - "player_closed": user closed mpv / player exited cleanly; stop reading remaining chunks
+        """
         if not line:
-            return False
+            return "continue"
         try:
             msg = json.loads(line)
         except ValueError:
             logger.debug("Ignoring non-JSON line from dusky_phonon: %r", line)
-            return False
+            return "continue"
 
         if not isinstance(msg, dict):
-            return False
+            return "continue"
+
+        if _is_player_closed_msg(msg):
+            logger.info("dusky_phonon player closed by user (chunk %d); finishing response cleanly", req.chunk.chunk_index)
+            return "player_closed"
 
         event = str(msg.get("event") or msg.get("status") or "").casefold()
         ok = msg.get("ok")
 
         if ok is False or "error" in msg:
             logger.warning("dusky_phonon chunk %d error: %s", req.chunk.chunk_index, msg)
-            return True
+            return "done"
 
         if event == "deduplicated":
             logger.debug("dusky_phonon deduplicated chunk %d: %r", req.chunk.chunk_index, req.chunk.text)
-            return True
+            return "done"
 
         if event in _ACTIVE_TTS_EVENTS or (ok is True and event not in _TERMINAL_TTS_EVENTS):
-            # Extend watchdog on live progress (guards slow cold-start or CPU-only TTS).
-            req.deadline = max(req.deadline, time.monotonic() + max(20.0, len(req.chunk.text) * 0.25))
+            now = time.monotonic()
+            text_len = len(req.chunk.text)
+            if event in _PLAYING_TTS_EVENTS:
+                # Stage 3 playback watchdog: ~2.85 chars/s (>3x normal speech headroom) for long full-mode stories.
+                req.deadline = max(req.deadline, now + max(30.0, text_len * 0.35))
+            else:
+                # Stage 2 queue/synthesis watchdog: accommodates cold-start or CPU synthesis of large replies.
+                req.deadline = max(req.deadline, now + max(45.0, text_len * 0.15 + req.queued_chars_ahead * 0.15))
+
             with self._active_lock:
                 if is_aborted():
-                    return True
+                    return "done"
                 if not req.acknowledged_playing:
                     req.acknowledged_playing = True
                     self.response_playing.set()
@@ -1753,9 +1871,9 @@ class PhononTTSClient:
                             req.chunk.cancel_generation,
                             req.chunk.text,
                         )
-            return True
+            return "done"
 
-        return False
+        return "continue"
 
     def serve_response(
         self,
@@ -1768,7 +1886,7 @@ class PhononTTSClient:
         on_turn_complete: Callable[[str, str, float], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> Any | None:
-        """Consume one full LLM response (TTSChunks + EndOfResponse), multiplexing up to lookahead_chunks.
+        """Consume one full LLM response (TTSChunks + ResetResponse + EndOfResponse), multiplexing up to lookahead_chunks.
 
         Returns PIPELINE_END OR any non-stale item belonging to a newer turn encountered while
         reading/draining, so newer turns are never dropped. Guarantees response_playing is cleared
@@ -1811,6 +1929,7 @@ class PhononTTSClient:
         committed = False
         first_audio_logged = False
         aborted = False
+        player_closed = False
         dispatched_count = 0
         dispatch_failures = 0
         tts_error_emitted = False
@@ -1844,8 +1963,8 @@ class PhononTTSClient:
                 else:
                     committed = True
 
-            while not aborted:
-                # 1. Pull queued chunks / EndOfResponse from LLMWorker without dropping newer turns.
+            while not aborted and not player_closed:
+                # 1. Pull queued chunks / ResetResponse / EndOfResponse from LLMWorker without dropping newer turns.
                 while end_item is None and deferred_item is None:
                     with self._active_lock:
                         has_active = bool(self._active_reqs)
@@ -1895,6 +2014,7 @@ class PhononTTSClient:
                     aborted = True
                     break
 
+                # Ensure a response starting with ResetResponse still passes reopen grace before chunk 0.
                 if pending_chunks and not committed:
                     allowed = speculative_turns.wait_for_gate(
                         turn_id,
@@ -2023,21 +2143,40 @@ class PhononTTSClient:
                         while b"\n" in req.buf:
                             raw_line, _, rest = req.buf.partition(b"\n")
                             req.buf = bytearray(rest)
-                            if self._handle_json_line(
+                            outcome = self._handle_json_line(
                                 req,
                                 raw_line.decode("utf-8", errors="replace").strip(),
                                 is_aborted=is_aborted,
-                            ):
+                            )
+                            if outcome == "player_closed":
+                                player_closed = True
+                                done = True
+                                break
+                            if outcome == "done":
                                 done = True
                                 break
                     elif not done:
                         tail = req.buf.decode("utf-8", errors="replace").strip()
                         if tail:
-                            self._handle_json_line(req, tail, is_aborted=is_aborted)
+                            if self._handle_json_line(req, tail, is_aborted=is_aborted) == "player_closed":
+                                player_closed = True
                         done = True
 
                     if done:
                         unregister_and_close(fd)
+                    if player_closed:
+                        break
+
+                if player_closed:
+                    pending_chunks.clear()
+                    with self._active_lock:
+                        rem_fds = list(self._active_reqs.keys())
+                    if rem_fds:
+                        self.stop_playback()
+                    for fd in rem_fds:
+                        unregister_and_close(fd)
+                    self.response_playing.clear()
+                    break
 
                 now = time.monotonic()
                 with self._active_lock:
@@ -2046,11 +2185,17 @@ class PhononTTSClient:
                     logger.warning("dusky_phonon speak socket watchdog expired (fd=%d); closing", fd)
                     unregister_and_close(fd)
 
-            # Drain any remaining stale items for THIS aborted response while preserving newer turns.
+            # Drain remaining items for THIS response while preserving newer turns:
+            # - If player_closed in streaming mode while LLM is still finishing, absorb remaining
+            #   TTSChunks quietly until EndOfResponse arrives so mpv is never re-spawned.
             while end_item is None and deferred_item is None:
+                if player_closed and is_aborted():
+                    break
                 try:
-                    nxt = queue_in.get_nowait()
+                    nxt = queue_in.get(timeout=0.05) if player_closed else queue_in.get_nowait()
                 except Empty:
+                    if player_closed:
+                        continue
                     break
                 if nxt == PIPELINE_END:
                     deferred_item = nxt
@@ -2076,6 +2221,7 @@ class PhononTTSClient:
                         "turn_id": turn_id,
                         "turn_revision": turn_rev,
                         "cancelled": bool(aborted or (end_item is not None and end_item.cancelled)),
+                        "player_closed": player_closed,
                     }
                 )
 
