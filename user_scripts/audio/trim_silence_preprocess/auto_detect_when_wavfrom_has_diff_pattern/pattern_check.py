@@ -24,6 +24,7 @@ lazy from concurrent.futures import ProcessPoolExecutor, as_completed
 lazy import glob
 lazy import json
 lazy from multiprocessing import get_context
+lazy import re
 lazy import shlex
 lazy import tempfile
 lazy import tomllib
@@ -40,6 +41,83 @@ DEFAULT_PREPROCESS_SCRIPT = Path(__file__).resolve().parents[1] / "preprocess.py
 DEFAULT_DETECTIONS_PATH = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
                            / "dusky/settings/audio_detection/detections.json")
 DEFAULT_CONFIG_PATH = DEFAULT_DETECTIONS_PATH.with_name("config.toml")
+
+
+def _zram_is_ram_only(device_path: Path) -> bool:
+    """Return True if device_path is a RAM-only zram block device without disk backing."""
+    try:
+        if not device_path.is_absolute() or not device_path.is_block_device():
+            return False
+        rdev = device_path.stat().st_rdev
+        node = Path(f"/sys/dev/block/{os.major(rdev)}:{os.minor(rdev)}")
+        if not (node / "comp_algorithm").exists():
+            return False
+        backing = node / "backing_dev"
+        if backing.exists() and backing.read_text(encoding="utf-8").strip() != "none":
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def _swap_is_ram_only() -> bool:
+    """Return True if all active swap devices are RAM-only zram."""
+    try:
+        lines = Path("/proc/swaps").read_text(encoding="utf-8").splitlines()[1:]
+    except OSError:
+        return False
+    return all(_zram_is_ram_only(Path(line.split()[0])) for line in lines if line.strip())
+
+
+def _discover_ram_dir() -> Path:
+    """Discover a writable RAM-backed mount from /proc/self/mountinfo, falling back to /dev/shm."""
+    fallback = Path("/dev/shm")
+    skip_roots = (Path("/proc"), Path("/sys"), Path("/run"), Path("/dev"), Path("/tmp"), Path("/var/tmp"))
+    try:
+        lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return fallback
+
+    def _unescape(value: str) -> str:
+        return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
+
+    ram_swap = _swap_is_ram_only()
+    candidates: list[tuple[int, Path]] = []
+    for line in lines:
+        if " - " not in line:
+            continue
+        before, after = line.split(" - ", 1)
+        fields_b = before.split()
+        tail = after.split()
+        if len(fields_b) < 6 or len(tail) < 3:
+            continue
+        mp = Path(_unescape(fields_b[4]))
+        kind = tail[0]
+        src = _unescape(tail[1])
+        options = frozenset(fields_b[5].split(",") + tail[2].split(","))
+        if "ro" in options or any(mp == r or mp.is_relative_to(r) for r in skip_roots):
+            continue
+        is_ram_fs = (
+            kind == "ramfs"
+            or (kind == "tmpfs" and ("noswap" in options or ram_swap))
+            or (src.startswith("/") and _zram_is_ram_only(Path(src)))
+        )
+        if not is_ram_fs:
+            continue
+        try:
+            if not mp.is_dir() or not os.access(mp, os.W_OK | os.X_OK):
+                continue
+            st = os.statvfs(mp)
+            avail = st.f_bavail * st.f_frsize if kind != "ramfs" else sys.maxsize
+        except OSError:
+            continue
+        if avail >= 256 * 1024**2:
+            candidates.append((avail, mp))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        return candidates[0][1]
+    return fallback
 
 # Linux prctl constants for guaranteeing child FFmpeg termination on parent death
 _PR_SET_PDEATHSIG = 1
@@ -158,6 +236,26 @@ def load_profile(path: Path, name: str, *, explicit: bool = False) -> DetectionP
     unknown = settings.keys() - {field.name for field in fields(DetectionProfile)}
     if unknown:
         raise ValueError(f"Unknown profile setting(s): {', '.join(sorted(unknown))}")
+    speech_level = 2 if "min_speech_pct" in overrides else (1 if "min_speech_pct" in defaults else 0)
+    sq_level = 2 if "min_speech_or_quiet_pct" in overrides else (1 if "min_speech_or_quiet_pct" in defaults else 0)
+    if speech_level > sq_level:
+        speech_pct = settings["min_speech_pct"]
+        sq_pct = settings.get("min_speech_or_quiet_pct", DEFAULT_PROFILE.min_speech_or_quiet_pct)
+        base_speech = (
+            defaults.get("min_speech_pct", DEFAULT_PROFILE.min_speech_pct)
+            if sq_level == 1
+            else DEFAULT_PROFILE.min_speech_pct
+        )
+        if (
+            type(speech_pct) in (int, float)
+            and type(sq_pct) in (int, float)
+            and type(base_speech) in (int, float)
+            and math.isfinite(speech_pct)
+            and math.isfinite(sq_pct)
+            and math.isfinite(base_speech)
+            and base_speech <= sq_pct < speech_pct <= 100
+        ):
+            settings["min_speech_or_quiet_pct"] = speech_pct
     return DetectionProfile(**settings)
 
 
@@ -305,22 +403,33 @@ def probe_audio_stream(filepath: Path) -> dict[str, Any]:
         raise RuntimeError(f"ffprobe returned invalid JSON for {filepath}") from err
 
 
-def refine_boundary_fine(
+def _decode_refinement_window(
     filepath: Path,
-    coarse_sec: Seconds,
-    *,
-    is_immediate_start: bool = False,
-    profile: DetectionProfile = DEFAULT_PROFILE,
-) -> tuple[Seconds, str]:
-    """Inspect audio second-by-second in a window around coarse_sec for exact speech onset."""
-    search_start = max(0.0, coarse_sec - profile.refine_window_sec // 2)
-    search_duration = profile.refine_window_sec
+    search_start: Seconds,
+    search_duration: Seconds,
+    profile: DetectionProfile,
+) -> tuple[
+    list[tuple[Seconds, Decibels, float]],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+    list[float],
+] | None:
+    """Decode a 2-channel 8 kHz window (ch0: fullband, ch1: 250-3200 Hz) and score each second."""
     rate = 8000
-    frame_samples = 200  # 25ms @ 8000 Hz
+    frame_samples = 200  # 25 ms @ 8000 Hz
     frames_per_sec = rate // frame_samples  # 40 frames/sec
-    silence_thresh_sq = frame_samples * profile.abs_silence_threshold**2
+    abs_thresh = profile.abs_silence_threshold
+    silence_thresh_sq = frame_samples * abs_thresh * abs_thresh
+    min_pause_frames = profile.min_pause_ms // 25
 
-    af_filter = "aresample=async=1:first_pts=0" if search_start == 0.0 else "aresample=async=1"
+    aresample = "aresample=async=1:first_pts=0" if search_start == 0.0 else "aresample=async=1"
+    af_filter = (
+        f"{aresample},aformat=sample_rates={rate}:channel_layouts=mono,asplit=2[full][band];"
+        "[band]highpass=f=250:poles=2,lowpass=f=3200:poles=2[bp];"
+        "[full][bp]amerge=inputs=2"
+    )
     cmd = [
         "ffmpeg",
         "-nostdin",
@@ -336,169 +445,422 @@ def refine_boundary_fine(
         "-map", "0:a:0",
         "-vn", "-sn", "-dn",
         "-af", af_filter,
-        "-ac", "1",
+        "-ac", "2",
         "-ar", str(rate),
         "-f", "f32le",
         "-",
     ]
-    try:
-        proc = subprocess.run(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=30.0,
-            check=False,
-            preexec_fn=child_setup(),
-        )
-    except subprocess.TimeoutExpired:
-        return coarse_sec, "coarse fallback (timeout)"
-
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=30.0,
+        check=False,
+        preexec_fn=child_setup(),
+    )
     raw = proc.stdout
-    valid_bytes = len(raw) & ~3
+    valid_bytes = len(raw) & ~7
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg refinement failed ({proc.returncode}): {filepath}")
-    if valid_bytes < rate * 2 * 4:
-        return coarse_sec, "coarse fallback"
+    if valid_bytes < rate * 2 * 2 * 4:
+        return None
 
     samples = memoryview(raw)[:valid_bytes].cast("f")
-    n_secs = len(samples) // rate
+    n_secs = len(samples) // (rate * 2)
     if n_secs < 2:
-        return coarse_sec, "coarse fallback"
+        return None
 
-    # Per-second tuple: (timestamp_sec, rms_db, silence_pct)
+    total_frames = n_secs * frames_per_sec
+    full_frame_rms = [0.0] * total_frames
+    band_frame_rms = [0.0] * total_frames
     sec_stats: list[tuple[Seconds, Decibels, float]] = []
+    band_rms_db: list[Decibels] = [0.0] * n_secs
+    band_ratio: list[float] = [0.0] * n_secs
+
     for s in range(n_secs):
-        sec_view = samples[s * rate : (s + 1) * rate]
-        sec_energy = 0.0
+        sec_base = s * rate * 2
+        sec_full_energy = 0.0
+        sec_band_energy = 0.0
         quiet_frames = 0
         for f in range(frames_per_sec):
-            f_view = sec_view[f * frame_samples : (f + 1) * frame_samples]
-            f_energy = math.sumprod(f_view, f_view)
-            if not math.isfinite(f_energy) or f_energy < 0.0:
-                raise RuntimeError(f"Invalid non-finite PCM energy during refinement: {filepath}")
-            sec_energy += f_energy
-            if f_energy < silence_thresh_sq:
-                quiet_frames += 1
-
-        rms = math.sqrt(sec_energy / rate)
-        rms_db = rms_to_db(rms)
-        sil_pct = (quiet_frames / frames_per_sec) * 100.0
-        sec_stats.append((search_start + s, rms_db, sil_pct))
-
-    # Priority 1: A breath or a bumper's brief pause is not a pre-show boundary.
-    # Require at least boundary_quiet_sec of quiet before emergence into modulated sound.
-    music_db_gate = max(-38.0, profile.music_min_db)
-    quiet_run = 0
-    for i in range(len(sec_stats) - 2):
-        t_cur, db_cur, _ = sec_stats[i]
-        t_next, db_next, _ = sec_stats[i + 1]
-        _, db_after, _ = sec_stats[i + 2]
-        quiet_run = quiet_run + 1 if db_cur < -42.0 else 0
-        if quiet_run >= profile.boundary_quiet_sec:
-            post_window = sec_stats[i + 1 : i + 5]
-            is_unmodulated_music = (
-                len(post_window) >= 3
-                and all(s_sil < 5.0 and s_db >= music_db_gate for _, s_db, s_sil in post_window[:3])
-            )
-            if not is_unmodulated_music and (
-                (db_next >= -33.0 and db_after >= -38.0)
-                or (db_next >= -42.0 and db_after >= -32.0)
-                or (
-                    i + 3 < len(sec_stats)
-                    and db_next >= -42.0
-                    and db_after >= -38.0
-                    and sec_stats[i + 3][1] >= -32.0
-                )
-                or (
-                    i + 3 < len(sec_stats)
-                    and db_next >= -33.0
-                    and db_after < -42.0
-                    and sec_stats[i + 3][1] >= -33.0
-                )
+            f_off = sec_base + f * frame_samples * 2
+            f_end = f_off + frame_samples * 2
+            full_view = samples[f_off:f_end:2]
+            band_view = samples[f_off + 1:f_end:2]
+            full_e = math.sumprod(full_view, full_view)
+            band_e = math.sumprod(band_view, band_view)
+            if (
+                not math.isfinite(full_e)
+                or full_e < 0.0
+                or not math.isfinite(band_e)
+                or band_e < 0.0
             ):
-                return t_next, f"silence-to-speech transition ({db_cur:.1f} dB -> {db_next:.1f} dB)"
+                raise RuntimeError(f"Invalid non-finite PCM energy during refinement: {filepath}")
+            sec_full_energy += full_e
+            sec_band_energy += band_e
+            if full_e < silence_thresh_sq:
+                quiet_frames += 1
+            g = s * frames_per_sec + f
+            full_frame_rms[g] = math.sqrt(full_e / frame_samples)
+            band_frame_rms[g] = math.sqrt(band_e / frame_samples)
 
-    # Priority 1b: The beginning of the file itself bounds a short leading quiet run
-    # when coarse_sec is within the opening boundary window.
-    if search_start == 0.0 and coarse_sec <= profile.boundary_quiet_sec + 10:
-        min_early_sec = 0.0 if coarse_sec <= profile.boundary_quiet_sec else coarse_sec - 10.0
-        non_quiet_skips = 0
-        for i, (t_sec, db_val, _) in enumerate(sec_stats):
-            if i >= profile.boundary_quiet_sec:
+        full_db = rms_to_db(math.sqrt(sec_full_energy / rate))
+        sil_pct = (quiet_frames / frames_per_sec) * 100.0
+        sec_stats.append((search_start + s, full_db, sil_pct))
+        band_rms_db[s] = rms_to_db(math.sqrt(sec_band_energy / rate))
+        band_ratio[s] = (sec_band_energy / sec_full_energy) if sec_full_energy > 1e-12 else 0.0
+
+    # Rolling 5-second adaptive dip threshold per second
+    eff_thresh = [abs_thresh] * n_secs
+    for s in range(n_secs):
+        lo = max(0, s - 2) * frames_per_sec
+        hi = min(n_secs, s + 3) * frames_per_sec
+        nb = sorted(band_frame_rms[lo:hi])
+        p85 = nb[int(len(nb) * 0.85)]
+        if p85 >= 0.020:
+            eff_thresh[s] = max(abs_thresh, min(0.045, p85 * 0.25))
+
+    # Cross-second pause tracking across continuous 25 ms frames
+    pause_events = [0] * n_secs
+    in_pause = False
+    run_len = 0
+    for g, rms_val in enumerate(band_frame_rms):
+        s_idx = g // frames_per_sec
+        if rms_val < eff_thresh[s_idx]:
+            run_len += 1
+            if run_len >= min_pause_frames and not in_pause:
+                in_pause = True
+                pause_events[s_idx] += 1
+        else:
+            run_len = 0
+            in_pause = False
+
+    # Per-second speech presence score S(s) in [0.0, 1.0]
+    speech_scores = [0.0] * n_secs
+    for s in range(n_secs):
+        _, full_db, full_sil = sec_stats[s]
+        if full_db < profile.speech_min_db or band_rms_db[s] < profile.speech_min_db - 2.0 or full_sil >= 85.0:
+            continue
+
+        s_lo = s * frames_per_sec
+        s_hi = s_lo + frames_per_sec
+        thresh = eff_thresh[s]
+        dips = sum(1 for g in range(s_lo, s_hi) if band_frame_rms[g] < thresh)
+        dip_pct = (dips / frames_per_sec) * 100.0
+        if dip_pct < 5.0 or dip_pct >= 90.0:
+            dip_score = 0.0
+        elif dip_pct < 15.0:
+            dip_score = (dip_pct - 5.0) / 10.0
+        elif dip_pct <= 75.0:
+            dip_score = 1.0
+        else:
+            dip_score = (90.0 - dip_pct) / 15.0
+
+        lo3 = max(0, s - 1) * frames_per_sec
+        hi3 = min(n_secs, s + 2) * frames_per_sec
+        nb3 = sorted(band_frame_rms[lo3:hi3])
+        p90_db = rms_to_db(nb3[min(len(nb3) - 1, int(len(nb3) * 0.90))])
+        p15_db = rms_to_db(nb3[int(len(nb3) * 0.15)])
+        spread_db = max(0.0, p90_db - p15_db)
+        if spread_db <= 8.0:
+            spread_score = 0.0
+        elif spread_db >= 18.0:
+            spread_score = 1.0
+        else:
+            spread_score = (spread_db - 8.0) / 10.0
+
+        local_pauses = sum(pause_events[max(0, s - 1) : min(n_secs, s + 2)])
+        if local_pauses == 0:
+            pause_score = 0.0
+        elif local_pauses == 1:
+            pause_score = 0.7
+        elif local_pauses <= 6:
+            pause_score = 1.0
+        else:
+            pause_score = 0.5
+
+        br = band_ratio[s]
+        if br <= 0.20:
+            band_score = 0.0
+        elif br >= 0.55:
+            band_score = 1.0
+        else:
+            band_score = (br - 0.20) / 0.35
+
+        mod_score = 0.40 * dip_score + 0.35 * spread_score + 0.25 * pause_score
+        speech_scores[s] = mod_score * (0.50 + 0.50 * band_score)
+
+    return sec_stats, speech_scores, full_frame_rms, band_frame_rms, eff_thresh, band_ratio
+
+
+def _polish_onset_frame(
+    search_start: Seconds,
+    t_best: int,
+    full_frame_rms: Sequence[float],
+    band_frame_rms: Sequence[float],
+    eff_thresh: Sequence[float],
+    abs_thresh: float,
+) -> Seconds:
+    """Locate 25 ms onset within [t_best - 2s, t_best + 2s] and apply a 0.5 s cushion before flooring."""
+    frames_per_sec = 40
+    total_frames = len(band_frame_rms)
+    win_lo = max(0, (t_best - 2) * frames_per_sec)
+    win_hi = min(total_frames, (t_best + 2) * frames_per_sec)
+    ref_thresh = max(abs_thresh * 2.0, eff_thresh[min(t_best, len(eff_thresh) - 1)])
+
+    onset_frame: int | None = None
+
+    # First check for a brief fade/dip trough (>=100 ms) ending near t_best followed by speech rise
+    trough_end_limit = min(total_frames - 5, int((t_best + 0.75) * frames_per_sec))
+    trough_run = 0
+    for g in range(win_lo, trough_end_limit):
+        if band_frame_rms[g] < ref_thresh:
+            trough_run += 1
+            continue
+        if trough_run >= 4:
+            active_next = sum(1 for k in range(g, min(total_frames, g + 5)) if band_frame_rms[k] >= ref_thresh)
+            if active_next >= 3:
+                onset_frame = g
                 break
-            if db_val < -42.0:
-                continue
-            modulated = sum(10.0 <= quiet <= 75.0 and db >= -35.0
-                            for _, db, quiet in sec_stats[i:i + 3]) >= 2
-            if t_sec >= min_early_sec and db_val >= -34.0 and (is_immediate_start or modulated):
-                kind = "immediate speech start" if i == 0 else "early speech onset"
-                return t_sec, f"{kind} ({db_val:.1f} dB)"
-            if t_sec >= min_early_sec and i + 1 < len(sec_stats) and db_val >= -42.0 and sec_stats[i + 1][1] >= -34.0:
-                mod_next = sum(10.0 <= quiet <= 75.0 and db >= -35.0
-                               for _, db, quiet in sec_stats[i + 1:i + 4]) >= 2
-                if mod_next:
-                    return t_sec, f"early speech onset ({db_val:.1f} dB)"
-            non_quiet_skips += 1
-            next_is_quiet = i + 1 < len(sec_stats) and sec_stats[i + 1][1] < -42.0
-            if non_quiet_skips > 1 or not next_is_quiet:
+        trough_run = 0
+
+    # Otherwise detect a sharp dense-to-modulated transition in 100 ms steps
+    if onset_frame is None:
+        step_lo = max(20, win_lo)
+        step_hi = min(total_frames - frames_per_sec, win_hi)
+        for g in range(step_lo, step_hi, 4):
+            prev_dips = sum(1 for k in range(g - 20, g) if band_frame_rms[k] < ref_thresh)
+            next_dips = sum(1 for k in range(g, g + frames_per_sec) if band_frame_rms[k] < ref_thresh)
+            next_full = sum(full_frame_rms[k] * full_frame_rms[k] for k in range(g, g + frames_per_sec))
+            next_band = sum(band_frame_rms[k] * band_frame_rms[k] for k in range(g, g + frames_per_sec))
+            next_ratio = (next_band / next_full) if next_full > 1e-12 else 0.0
+            if prev_dips < 2 and next_dips >= 4 and next_ratio >= 0.35:
+                onset_frame = g
                 break
 
-    # Priority 2: Music-to-speech cadence transition near coarse_sec (avoid matching
-    # brief vocal gaps deep inside pre-show music >15s before coarse_sec).
+    if onset_frame is None:
+        onset_frame = t_best * frames_per_sec
+
+    onset_sec = search_start + (onset_frame / frames_per_sec)
+    return float(math.floor(max(0.0, onset_sec - 0.5) + 1e-6))
+
+
+def refine_boundary_fine(
+    filepath: Path,
+    coarse_sec: Seconds,
+    *,
+    is_immediate_start: bool = False,
+    profile: DetectionProfile = DEFAULT_PROFILE,
+) -> tuple[Seconds, str, float]:
+    """Inspect audio in a dual-channel window around coarse_sec for verified speech onset."""
+    window_sec = max(90, profile.refine_window_sec)
+    lookback_sec = window_sec // 2
+    hop_step = max(20, window_sec - 30)
+    search_start = max(0.0, coarse_sec - lookback_sec)
     music_db_gate = max(-38.0, profile.music_min_db)
-    min_music_idx = max(2, int(coarse_sec - search_start) - 15)
-    for i in range(min_music_idx, len(sec_stats) - 3):
-        prev_dense = all(
-            sec_stats[j][2] < 5.0 and sec_stats[j][1] >= music_db_gate
-            for j in range(i - 2, i)
-        )
-        if not prev_dense and i >= 4:
-            # Allow a 1-2s fade/dip between dense music and speech onset
-            prev_dense = (
-                all(sec_stats[j][2] < 5.0 and sec_stats[j][1] >= music_db_gate for j in range(i - 4, i - 2))
-                and all(sec_stats[j][1] < -35.0 for j in range(i - 2, i))
-            )
-        next_modulated = (
-            sum(1 for j in range(i, i + 3) if 10.0 <= sec_stats[j][2] <= 75.0 and sec_stats[j][1] >= -35.0)
-            >= 2
-        )
-        candidate_modulated = 10.0 <= sec_stats[i][2] <= 75.0 and sec_stats[i][1] >= -35.0
-        if prev_dense and candidate_modulated and next_modulated:
-            t_pt, db_pt, _ = sec_stats[i]
-            return t_pt, f"music-to-speech cadence onset ({db_pt:.1f} dB)"
 
-    # Priority 3: A short run of absolute digital silence (< -60 dB) before sustained
-    # audio, for pre-show gaps shorter than boundary_quiet_sec that the coarse block
-    # cannot resolve. Require >=5s of near-silence and >=3 active seconds after it.
-    # Keep only candidates within +/-10s of the coarse estimate; prefer the longest
-    # gap, then the closest candidate.
-    candidates: list[tuple[int, float]] = []  # (quiet_run_seconds, onset_sec)
-    quiet_run = 0
-    for i, (t_sec, db_val, _sil) in enumerate(sec_stats):
-        if db_val < -60.0:
-            quiet_run += 1
-            continue
-        if quiet_run >= 5:
-            following = sec_stats[i : i + 5]
-            active = sum(1 for _, db, _ in following if db >= -35.0)
-            if active >= 3:
-                candidates.append((quiet_run, t_sec))
+    for hop in range(3):
+        try:
+            decoded = _decode_refinement_window(filepath, search_start, float(window_sec), profile)
+        except subprocess.TimeoutExpired:
+            return coarse_sec, "coarse fallback (timeout)", 70.0
+        if decoded is None:
+            return coarse_sec, "coarse fallback", 70.0
+
+        sec_stats, speech_scores, full_frame_rms, band_frame_rms, eff_thresh, _ = decoded
+        n_secs = len(sec_stats)
+        pref = [0.0] * (n_secs + 1)
+        for idx, sc in enumerate(speech_scores):
+            pref[idx + 1] = pref[idx] + sc
+
+        def mean_score(lo: int, hi: int) -> float:
+            lo = max(0, lo)
+            hi = min(n_secs, hi)
+            return (pref[hi] - pref[lo]) / (hi - lo) if hi > lo else 0.0
+
+        # Priority 1: Long quiet-to-speech transition (98%) with sustained following speech;
+        # choose the latest qualifying boundary preceding confirmed speech.
+        p1_match: tuple[Seconds, str] | None = None
         quiet_run = 0
-    best = None
-    for run_len, onset_sec in candidates:
-        if abs(onset_sec - coarse_sec) > 10.0:
-            continue
-        if (
-            best is None
-            or run_len > best[0]
-            or (run_len == best[0] and abs(onset_sec - coarse_sec) < abs(best[1] - coarse_sec))
-        ):
-            best = (run_len, onset_sec)
-    if best is not None:
-        return best[1], f"digital-silence-to-speech transition ({best[0]}s gap)"
+        for i in range(n_secs - 2):
+            _, db_cur, _ = sec_stats[i]
+            t_next, db_next, _ = sec_stats[i + 1]
+            _, db_after, _ = sec_stats[i + 2]
+            quiet_run = quiet_run + 1 if db_cur < -42.0 else 0
+            if quiet_run >= profile.boundary_quiet_sec:
+                post_window = sec_stats[i + 1 : i + 5]
+                is_unmodulated_music = (
+                    len(post_window) >= 3
+                    and all(s_sil < 5.0 and s_db >= music_db_gate for _, s_db, s_sil in post_window[:3])
+                )
+                emerged = (
+                    (db_next >= -33.0 and db_after >= -38.0)
+                    or (db_next >= -42.0 and db_after >= -32.0)
+                    or (
+                        i + 3 < n_secs
+                        and db_next >= -42.0
+                        and db_after >= -38.0
+                        and sec_stats[i + 3][1] >= -32.0
+                    )
+                    or (
+                        i + 3 < n_secs
+                        and db_next >= -33.0
+                        and db_after < -42.0
+                        and sec_stats[i + 3][1] >= -33.0
+                    )
+                )
+                post_len = min(n_secs, i + 11) - (i + 1)
+                if not is_unmodulated_music and emerged and post_len >= 3 and mean_score(i + 1, i + 11) >= 0.45:
+                    p1_match = (t_next, f"silence-to-speech transition ({db_cur:.1f} dB -> {db_next:.1f} dB)")
+        if p1_match is not None:
+            return p1_match[0], p1_match[1], 98.0
 
-    return coarse_sec, "coarse estimate"
+        # Priority 1b: Immediate or early speech onset bounded by the start of the file (98% / 93%).
+        if search_start == 0.0 and (coarse_sec <= profile.boundary_quiet_sec + 10 or hop > 0):
+            if hop > 0 and mean_score(0, min(12, n_secs)) >= 0.50:
+                return 0.0, f"immediate speech start ({sec_stats[0][1]:.1f} dB)", 98.0
+            min_early_sec = 0.0 if (coarse_sec <= profile.boundary_quiet_sec or hop > 0) else coarse_sec - 10.0
+            non_quiet_skips = 0
+            for i, (t_sec, db_val, _) in enumerate(sec_stats):
+                if i >= profile.boundary_quiet_sec:
+                    break
+                if db_val < -42.0:
+                    continue
+                modulated = (
+                    sum(10.0 <= quiet <= 75.0 and db >= -35.0 for _, db, quiet in sec_stats[i : i + 3]) >= 2
+                    or mean_score(i, min(n_secs, i + 6)) >= 0.45
+                )
+                if t_sec >= min_early_sec and db_val >= -34.0 and (is_immediate_start or modulated):
+                    kind = "immediate speech start" if i == 0 else "early speech onset"
+                    conf = 98.0 if i == 0 else 93.0
+                    return t_sec, f"{kind} ({db_val:.1f} dB)", conf
+                if t_sec >= min_early_sec and i + 1 < n_secs and db_val >= -42.0 and sec_stats[i + 1][1] >= -34.0:
+                    mod_next = (
+                        sum(10.0 <= quiet <= 75.0 and db >= -35.0 for _, db, quiet in sec_stats[i + 1 : i + 4]) >= 2
+                        or mean_score(i + 1, min(n_secs, i + 7)) >= 0.45
+                    )
+                    if mod_next:
+                        return t_sec, f"early speech onset ({db_val:.1f} dB)", 93.0
+                non_quiet_skips += 1
+                next_is_quiet = i + 1 < n_secs and sec_stats[i + 1][1] < -42.0
+                if non_quiet_skips > 1 or not next_is_quiet:
+                    break
+
+        # Priority 2: Short quiet/silence gap to speech (96%), promoted ahead of music-to-speech.
+        p2_match: tuple[Seconds, str] | None = None
+        dig_run = 0
+        quiet_gap_run = 0
+        for i, (t_sec, db_val, _) in enumerate(sec_stats):
+            if db_val < -44.0:
+                quiet_gap_run += 1
+                dig_run = dig_run + 1 if db_val < -55.0 else 0
+                continue
+            qualifying_run = dig_run if dig_run >= 4 else (quiet_gap_run if quiet_gap_run >= 5 else 0)
+            if qualifying_run > 0:
+                gap_start = i - qualifying_run
+                left_ok = gap_start == 0 or mean_score(max(0, gap_start - 10), gap_start) <= 0.35
+                post_len = min(n_secs, i + 10) - i
+                active = sum(1 for _, db, _ in sec_stats[i : i + 5] if db >= -35.0)
+                if left_ok and post_len >= 3 and active >= 3 and mean_score(i, i + 10) >= 0.55:
+                    if dig_run >= 4:
+                        sig = f"digital-silence-to-speech transition ({dig_run}s gap)"
+                    else:
+                        sig = f"short-silence-to-speech transition ({quiet_gap_run}s gap)"
+                    p2_match = (t_sec, sig)
+            dig_run = 0
+            quiet_gap_run = 0
+        if p2_match is not None:
+            return p2_match[0], p2_match[1], 96.0
+
+        # Bounded left-edge recovery: if the opening 12 s are already sustained speech, step backward.
+        ctx = 12
+        if hop < 2 and search_start > 0.0 and n_secs >= ctx and mean_score(0, ctx) >= 0.50:
+            search_start = max(0.0, search_start - hop_step)
+            continue
+
+        # Priority 3: Two-sided contrast music-to-speech onset (93% verified / 80% weak).
+        if n_secs >= 2 * ctx:
+            best_strict: tuple[float, int] | None = None
+            best_weak: tuple[float, int] | None = None
+            for t in range(ctx, n_secs - ctx + 1):
+                left_mean = (pref[t] - pref[t - ctx]) / ctx
+                right_mean = (pref[t + ctx] - pref[t]) / ctx
+                contrast = right_mean - left_mean
+                obj = right_mean - 1.5 * left_mean
+                if left_mean <= 0.28 and right_mean >= 0.55 and contrast >= 0.35:
+                    if best_strict is None or obj > best_strict[0]:
+                        best_strict = (obj, t)
+                elif left_mean <= 0.35 and right_mean >= 0.42 and contrast >= 0.25:
+                    if best_weak is None or obj > best_weak[0]:
+                        best_weak = (obj, t)
+
+            if (
+                hop < 2
+                and search_start > 0.0
+                and (best_strict is None or best_strict[1] == ctx)
+                and mean_score(ctx // 2, ctx + ctx // 2) >= 0.45
+            ):
+                search_start = max(0.0, search_start - hop_step)
+                continue
+
+            if best_strict is not None:
+                t_best = best_strict[1]
+                polished = _polish_onset_frame(
+                    search_start, t_best, full_frame_rms, band_frame_rms, eff_thresh, profile.abs_silence_threshold
+                )
+                return polished, f"music-to-speech cadence onset ({sec_stats[t_best][1]:.1f} dB)", 93.0
+            if best_weak is not None:
+                t_best = best_weak[1]
+                polished = _polish_onset_frame(
+                    search_start, t_best, full_frame_rms, band_frame_rms, eff_thresh, profile.abs_silence_threshold
+                )
+                return polished, f"weak music-to-speech cadence onset ({sec_stats[t_best][1]:.1f} dB)", 80.0
+
+        break
+
+    return coarse_sec, "coarse estimate", 70.0
+
+
+def _is_music_entry(block: BlockMetrics, profile: DetectionProfile) -> bool:
+    return block.is_music or (
+        not block.is_dead_air
+        and not block.is_speech
+        and block.rms_db >= profile.music_min_db
+        and block.pauses <= profile.music_max_pauses + 1
+        and block.cadence_silence_pct < 6.0
+    )
+
+
+def _is_music_extension(block: BlockMetrics, profile: DetectionProfile) -> bool:
+    return block.is_music or (
+        not block.is_dead_air
+        and not block.is_speech
+        and block.rms_db >= profile.music_min_db
+        and block.pauses <= profile.music_max_pauses + 1
+        and block.cadence_silence_pct < 8.0
+    )
+
+
+def _anchor_onset_after_boundary(
+    blocks: Sequence[BlockMetrics],
+    boundary_end_idx: int,
+    speech_onset_idx: int,
+    profile: DetectionProfile,
+) -> int:
+    """Include up to 2 ambiguous transition blocks (<=20 s) immediately following a boundary."""
+    first_after = boundary_end_idx + 1
+    if first_after >= speech_onset_idx:
+        return speech_onset_idx
+    anchor = speech_onset_idx
+    added_sec = 0.0
+    for cand in range(speech_onset_idx - 1, max(first_after - 1, speech_onset_idx - 3), -1):
+        b = blocks[cand]
+        if b.is_dead_air or _is_music_entry(b, profile) or added_sec + b.dur > 20.0 + 1e-6:
+            break
+        anchor = cand
+        added_sec += b.dur
+    return anchor
 
 
 def _has_preceding_sustained_speech(
@@ -542,9 +904,9 @@ def _has_preceding_sustained_speech(
                     segments.append(blocks[seg_start:pos])
                 seg_start = run_end
             pos = run_end
-        elif b.is_music or b.cadence_silence_pct < 6.0:
+        elif _is_music_entry(b, profile):
             run_end = pos + 1
-            while run_end < idx and (blocks[run_end].is_music or blocks[run_end].cadence_silence_pct < 8.0):
+            while run_end < idx and _is_music_extension(blocks[run_end], profile):
                 run_end += 1
             if sum(x.dur for x in blocks[pos:run_end]) >= profile.music_boundary_sec:
                 if pos > seg_start:
@@ -598,7 +960,6 @@ def _trace_back_to_onset(
     min_speech_minutes: float | None = None,
 ) -> int:
     """Trace backwards from the confirmed speech window to find the exact coarse block onset."""
-    # Start from the latest confirmed speech block
     back_idx = len(blocks) - 1
     while back_idx > 0 and not blocks[back_idx].is_speech:
         back_idx -= 1
@@ -614,30 +975,29 @@ def _trace_back_to_onset(
             k = prev_idx
             while k >= 0 and blocks[k].is_dead_air:
                 if k == 0:
-                    return speech_onset_idx
+                    return _anchor_onset_after_boundary(blocks, prev_idx, speech_onset_idx, profile)
                 k -= 1
-            gap_sec = sum(block.dur for block in blocks[k + 1:prev_idx + 1])
-            # Preserve a later break within already sustained host speech.
+            gap_sec = sum(block.dur for block in blocks[k + 1 : prev_idx + 1])
             if gap_sec >= profile.boundary_quiet_sec and not _has_preceding_sustained_speech(
                 blocks, k + 1, profile, min_speech_minutes
             ):
-                return speech_onset_idx
+                return _anchor_onset_after_boundary(blocks, prev_idx, speech_onset_idx, profile)
             back_idx = k + 1
 
-        elif prev.is_music or prev.cadence_silence_pct < 6.0:
+        elif _is_music_entry(prev, profile):
             k = prev_idx
-            while k >= 0 and (blocks[k].is_music or blocks[k].cadence_silence_pct < 8.0):
+            while k >= 0 and _is_music_extension(blocks[k], profile):
                 if k == 0:
-                    music_sec = sum(block.dur for block in blocks[0:prev_idx + 1])
+                    music_sec = sum(block.dur for block in blocks[0 : prev_idx + 1])
                     if music_sec >= profile.music_boundary_sec:
-                        return speech_onset_idx
+                        return _anchor_onset_after_boundary(blocks, prev_idx, speech_onset_idx, profile)
                     return 0
                 k -= 1
-            music_sec = sum(block.dur for block in blocks[k + 1:prev_idx + 1])
+            music_sec = sum(block.dur for block in blocks[k + 1 : prev_idx + 1])
             if music_sec >= profile.music_boundary_sec and not _has_preceding_sustained_speech(
                 blocks, k + 1, profile, min_speech_minutes
             ):
-                return speech_onset_idx
+                return _anchor_onset_after_boundary(blocks, prev_idx, speech_onset_idx, profile)
             back_idx = k + 1
 
         elif prev.is_speech:
@@ -645,38 +1005,7 @@ def _trace_back_to_onset(
             speech_onset_idx = back_idx
 
         else:
-            # Ambiguous transition/fade block: check if preceded by a qualifying boundary
-            if back_idx >= 2:
-                b2 = blocks[back_idx - 2]
-                if b2.is_dead_air:
-                    k = back_idx - 2
-                    while k >= 0 and blocks[k].is_dead_air:
-                        if k == 0:
-                            return speech_onset_idx
-                        k -= 1
-                    gap_sec = sum(block.dur for block in blocks[k + 1:back_idx - 1])
-                    if gap_sec >= profile.boundary_quiet_sec and not _has_preceding_sustained_speech(
-                        blocks, k + 1, profile, min_speech_minutes
-                    ):
-                        return speech_onset_idx
-                    back_idx = k + 1
-                    continue
-                elif b2.is_music or b2.cadence_silence_pct < 6.0:
-                    k = back_idx - 2
-                    while k >= 0 and (blocks[k].is_music or blocks[k].cadence_silence_pct < 8.0):
-                        if k == 0:
-                            music_sec = sum(block.dur for block in blocks[0:back_idx - 1])
-                            if music_sec >= profile.music_boundary_sec:
-                                return speech_onset_idx
-                            return 0
-                        k -= 1
-                    music_sec = sum(block.dur for block in blocks[k + 1:back_idx - 1])
-                    if music_sec >= profile.music_boundary_sec and not _has_preceding_sustained_speech(
-                        blocks, k + 1, profile, min_speech_minutes
-                    ):
-                        return speech_onset_idx
-                    back_idx = k + 1
-                    continue
+            # Ambiguous transition/fade block: step back and evaluate preceding blocks uniformly
             back_idx -= 1
 
     return 0
@@ -847,6 +1176,20 @@ def analyze_episode(
                 block_rms = math.sqrt(block_energy / (n_frames * frame_samples))
                 block_rms_db = rms_to_db(block_rms)
 
+                if dur < block_sec - 1e-6:
+                    dur_scale = dur / block_sec
+                    eff_min_pauses = (
+                        max(1, math.floor(profile.min_pauses * dur_scale + 1e-9))
+                        if profile.min_pauses > 0
+                        else 0
+                    )
+                    eff_min_pauses_alt = max(1, math.floor((profile.min_pauses + 1) * dur_scale + 1e-9))
+                    eff_max_pauses = max(eff_min_pauses_alt, math.ceil(profile.max_pauses * dur_scale - 1e-9))
+                else:
+                    eff_min_pauses = profile.min_pauses
+                    eff_min_pauses_alt = profile.min_pauses + 1
+                    eff_max_pauses = profile.max_pauses
+
                 # Mutually exclusive block classification
                 is_dead_air = (abs_silence_pct >= profile.dead_air_silence_pct
                                or block_rms_db < profile.dead_air_max_db)
@@ -855,8 +1198,8 @@ def analyze_episode(
                     and block_rms_db >= profile.speech_min_db
                     and abs_silence_pct >= profile.min_abs_silence_pct
                     and (
-                        (10.0 <= cadence_silence_pct < 80.0 and profile.min_pauses <= pauses <= profile.max_pauses)
-                        or (8.0 <= cadence_silence_pct < 80.0 and profile.min_pauses + 1 <= pauses <= profile.max_pauses)
+                        (10.0 <= cadence_silence_pct < 80.0 and eff_min_pauses <= pauses <= eff_max_pauses)
+                        or (8.0 <= cadence_silence_pct < 80.0 and eff_min_pauses_alt <= pauses <= eff_max_pauses)
                     )
                 )
                 is_music = (
@@ -923,7 +1266,7 @@ def analyze_episode(
 
     # Refine coarse timestamp to 1-second resolution
     if confirmed_speech_start is not None:
-        refined_sec, sig = refine_boundary_fine(
+        refined_sec, sig, confidence = refine_boundary_fine(
             resolved_path,
             confirmed_speech_start,
             is_immediate_start=is_immediate_start,
@@ -931,12 +1274,6 @@ def analyze_episode(
         )
         final_start_sec = max(0.0, min(refined_sec, total_duration))
         transition_signature = sig
-        if "silence-to-speech" in sig or "immediate speech" in sig:
-            confidence = 98.0
-        elif "early speech onset" in sig or "music-to-speech" in sig:
-            confidence = 93.0
-        else:
-            confidence = 70.0
     else:
         final_start_sec = 0.0
         transition_signature = "No pre-show transition detected (fallback to 00:00:00)"
@@ -1082,7 +1419,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path,
                         help=f"Profile TOML file (default: {DEFAULT_CONFIG_PATH})")
     parser.add_argument("--profile", default="default", help="Named audio profile (default: %(default)s)")
-    parser.add_argument("--ram-dir", type=Path, default=Path("/mnt/zram1") if Path("/mnt/zram1").is_dir() else Path("/dev/shm"),
+    parser.add_argument("--ram-dir", type=Path, default=_discover_ram_dir(),
                         help="RAM/ZRAM output directory for preprocess commands (default: %(default)s)")
     parser.add_argument(
         "--print-preprocess-commands",

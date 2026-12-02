@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-type Mount = tuple[Path, Path, str, frozenset[str]]
+type Mount = tuple[Path, Path, str, str, frozenset[str]]
 _libc = ctypes.CDLL(None, use_errno=True)
 
 
@@ -68,6 +68,20 @@ def probe(path: Path) -> dict:
        encoding='utf-8', timeout=30, preexec_fn=child_setup()))
 
 
+def extract_duration(metadata: dict) -> float:
+    stream = metadata['streams'][0]
+    candidates: list[float] = []
+    for raw in (stream.get('duration'), metadata.get('format', {}).get('duration')):
+        if raw is not None:
+            try:
+                value = float(raw)
+                if math.isfinite(value) and value > 0:
+                    candidates.append(value)
+            except (TypeError, ValueError):
+                pass
+    return max(candidates, default=0.0)
+
+
 def mounts() -> list[Mount]:
     def unescape(value: str) -> str:
         return re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), value)
@@ -78,7 +92,13 @@ def mounts() -> list[Mount]:
         fields = before.split()
         tail = after.split()
         options = frozenset(fields[5].split(',') + tail[2].split(','))
-        entries.append((Path(unescape(fields[3])), Path(unescape(fields[4])), tail[0], options))
+        entries.append((
+            Path(unescape(fields[3])),
+            Path(unescape(fields[4])),
+            tail[0],
+            unescape(tail[1]),
+            options,
+        ))
     return entries
 
 
@@ -91,7 +111,7 @@ def available_memory(entries: list[Mount]) -> int:
         return available
     # Include ancestor limits: a user/session/container may have less RAM than
     # the host. memory.current includes the group's other processes and tmpfs.
-    for root, mount, kind, _ in entries:
+    for root, mount, kind, _, _ in entries:
         if kind != 'cgroup2' or not membership.is_relative_to(root):
             continue
         directory = mount / membership.relative_to(root)
@@ -108,32 +128,40 @@ def available_memory(entries: list[Mount]) -> int:
     return available
 
 
+def zram_is_ram_only(device_path: Path) -> bool:
+    try:
+        if not device_path.is_absolute() or not device_path.is_block_device():
+            return False
+        device = device_path.stat().st_rdev
+        node = Path(f'/sys/dev/block/{os.major(device)}:{os.minor(device)}')
+        if not (node / 'comp_algorithm').exists():
+            return False
+        backing = node / 'backing_dev'
+        if backing.exists() and backing.read_text(encoding='utf-8').strip() != 'none':
+            return False
+        return True
+    except OSError:
+        return False
+
+
 def swap_is_ram_only() -> bool:
     for line in Path('/proc/swaps').read_text(encoding='utf-8').splitlines()[1:]:
-        try:
-            device = Path(line.split()[0]).stat().st_rdev
-            node = Path(f'/sys/dev/block/{os.major(device)}:{os.minor(device)}')
-            if not (node / 'comp_algorithm').exists():
-                return False
-            backing = node / 'backing_dev'
-            if backing.exists() and backing.read_text(encoding='utf-8').strip() != 'none':
-                return False
-        except OSError:
+        if line.strip() and not zram_is_ram_only(Path(line.split()[0])):
             return False
     return True
 
 
 def cache_budget(directory: Path, requested: int) -> tuple[int, str]:
-    if not any(directory.is_relative_to(root.resolve())
-               for root in (Path('/dev/shm'), Path('/mnt/zram1'))):
-        raise ValueError('Output must be under /dev/shm or /mnt/zram1; disk output is disabled')
     entries = mounts()
-    _, _, kind, options = max((entry for entry in entries if directory.is_relative_to(entry[1])),
-                              key=lambda entry: len(entry[1].parts))
-    if kind not in ('tmpfs', 'ramfs'):
-        raise ValueError('Output must be on tmpfs or ramfs; disk output is disabled')
-    if kind == 'tmpfs' and 'noswap' not in options and not swap_is_ram_only():
-        raise ValueError('This tmpfs can use disk-backed swap. Choose a noswap tmpfs; no disk fallback is used')
+    _, _, kind, source, options = max((entry for entry in entries if directory.is_relative_to(entry[1])),
+                                      key=lambda entry: len(entry[1].parts))
+    if kind in ('tmpfs', 'ramfs'):
+        if kind == 'tmpfs' and 'noswap' not in options and not swap_is_ram_only():
+            raise ValueError('This tmpfs can use disk-backed swap. Choose a noswap tmpfs; no disk fallback is used')
+    elif source.startswith('/') and zram_is_ram_only(Path(source)):
+        kind = f'zram ({kind})'
+    else:
+        raise ValueError('Output must be on tmpfs, ramfs, or a RAM-only zram mount; disk output is disabled')
     requested = min(requested, available_memory(entries) // 4)
     if kind == 'ramfs':
         return requested, kind
@@ -207,14 +235,33 @@ def parse_bitrate(value: str) -> int:
 
 
 def default_output(source: Path, speed: float = 1) -> Path | None:
-    candidates = (Path('/dev/shm'), Path('/mnt/zram1'))
-    for candidate in candidates:
-        if candidate.is_dir() and os.access(candidate, os.W_OK):
+    skip_roots = (Path('/proc'), Path('/sys'), Path('/run'), Path('/dev'), Path('/tmp'), Path('/var/tmp'))
+    dedicated: list[tuple[int, Path]] = []
+    try:
+        entries = mounts()
+    except OSError:
+        entries = []
+    for _, mount_point, _, _, options in entries:
+        if 'ro' in options or any(mount_point == r or mount_point.is_relative_to(r) for r in skip_roots):
+            continue
+        if mount_point.is_dir() and os.access(mount_point, os.W_OK | os.X_OK):
             try:
-                cache_budget(candidate.resolve(), 4 * 1024**3)
+                budget, _ = cache_budget(mount_point.resolve(), 4 * 1024**3)
             except (OSError, ValueError):
                 continue
-            return candidate / f'dusky-audio-{os.getuid()}' / f'{source.stem}-max-plus-{speed:g}x.m4a'
+            if budget >= 256 * 1024**2:
+                dedicated.append((budget, mount_point))
+    if dedicated:
+        dedicated.sort(key=lambda item: item[0], reverse=True)
+        chosen = dedicated[0][1]
+        return chosen / f'dusky-audio-{os.getuid()}' / f'{source.stem}-max-plus-{speed:g}x.m4a'
+    fallback = Path('/dev/shm')
+    if fallback.is_dir() and os.access(fallback, os.W_OK | os.X_OK):
+        try:
+            cache_budget(fallback.resolve(), 4 * 1024**3)
+        except (OSError, ValueError):
+            return None
+        return fallback / f'dusky-audio-{os.getuid()}' / f'{source.stem}-max-plus-{speed:g}x.m4a'
     return None
 
 
@@ -244,8 +291,8 @@ def main() -> None:
     if not metadata['streams']:
         parser.error('Source has no audio stream')
     stream = metadata['streams'][0]
-    source_duration = float(stream.get('duration') or metadata['format'].get('duration') or 0)
-    if not math.isfinite(source_duration) or source_duration <= 0:
+    source_duration = extract_duration(metadata)
+    if source_duration <= 0:
         parser.error('Source requires a known, positive duration')
     if args.interactive:
         print(f'Source length: {source_duration:.3f} seconds. Output stays on RAM-backed storage.')
@@ -317,7 +364,7 @@ def main() -> None:
     leading_rule = ('start_periods=1:start_duration=0:start_threshold=0.005:start_mode=all:'
                     if args.trim_leading_silence else '')
     graph = (
-        'aformat=sample_fmts=flt,'
+        'aformat=sample_fmts=flt,asetpts=PTS-STARTPTS,'
         f'silenceremove={leading_rule}stop_periods=-1:stop_duration=0:stop_threshold=0.005:'
         f'stop_mode=all:detection=rms:window={1152 / rate:.9f}:timestamp=copy:'
         f"enable='lt(t,{max(0, duration - 6):.9f})',asetpts=N/SR/TB"
@@ -351,7 +398,7 @@ def main() -> None:
             if (cached_stream['codec_name'] != codec or int(cached_stream['channels']) != channels
                     or (not compressed and cached_rate != rate)):
                 raise RuntimeError('Unexpected output audio format; cache was not installed')
-            cached_duration = float(cached_stream.get('duration') or cached['format'].get('duration') or 0)
+            cached_duration = extract_duration(cached)
             tolerance = 0.1 + (1024 / cached_rate if compressed else 0)
             min_duration = min(duration, 6) / args.speed - tolerance
             if (not math.isfinite(cached_duration) or cached_duration <= 0
