@@ -77,5 +77,31 @@ class GreetdConfig(unittest.TestCase):
                                                  '--stderr-priority=err', 'start-hyprland'])
 
 
+
+class DisplayManagerDetection(unittest.TestCase):
+    def detect(self):
+        tree = ast.parse(SCRIPT.read_text())
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == 'other_display_manager')
+        namespace = {'os': os, 'Path': Path}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(SCRIPT), 'exec'), namespace)
+        return namespace['other_display_manager']
+
+    def test_only_a_live_non_greetd_alias_is_kept(self):
+        detect = self.detect()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            alias = root / 'display-manager.service'
+            self.assertIsNone(detect(alias))  # fresh install: no alias
+            for unit, expected in (('greetd.service', None), ('sddm.service', 'sddm.service')):
+                (root / unit).write_text('[Unit]\n')
+                alias.unlink(missing_ok=True)
+                alias.symlink_to(root / unit)
+                self.assertEqual(detect(alias), expected)
+            alias.unlink()
+            alias.symlink_to(root / 'lightdm.service')  # uninstalled display manager
+            self.assertIsNone(detect(alias))
+
+
 if __name__ == '__main__':
     unittest.main()
