@@ -1106,12 +1106,16 @@ def setup_hibernation(
         effective_free = free_bytes + existing_size
         required_bytes = desired_bytes + DISK_HEADROOM_BYTES
         if effective_free < required_bytes:
-            raise RuntimeError(
+            msg = (
                 f"Insufficient disk space for {format_bytes_human(desired_bytes)} swapfile: "
                 f"{format_bytes_human(effective_free)} available, "
                 f"{format_bytes_human(required_bytes)} required (includes "
                 f"{format_bytes_human(DISK_HEADROOM_BYTES)} headroom)."
             )
+            if not explicit_size and (auto_mode or env_mode == "chroot"):
+                console.print(f"[yellow]{msg} Skipping hibernation setup.[/yellow]")
+                return True
+            raise RuntimeError(msg)
 
         if swap_file.is_file():
             if dry_run:

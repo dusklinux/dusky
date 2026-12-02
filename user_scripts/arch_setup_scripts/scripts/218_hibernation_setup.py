@@ -212,6 +212,10 @@ class HibernationError(RuntimeError):
     """Domain-specific fatal error during hibernation setup or teardown."""
 
 
+class InsufficientSpaceError(HibernationError):
+    """Raised when disk space is insufficient for the target swapfile."""
+
+
 # ---------------------------------------------------------------------------
 # Durable Atomic I/O & Subprocess Primitives
 # ---------------------------------------------------------------------------
@@ -809,7 +813,7 @@ def provision_btrfs_swapfile(
     reclaimable_bytes = existing_size if existing_present else 0
     safety_margin = 2 * 1024**3
     if free_bytes + reclaimable_bytes < size_bytes + safety_margin:
-        raise HibernationError(
+        raise InsufficientSpaceError(
             f"Insufficient free space on {stat_target}: "
             f"need {format_gib(size_bytes + safety_margin)}, "
             f"have {format_gib(free_bytes + reclaimable_bytes)} (including reclaimable swapfile)."
@@ -1627,7 +1631,13 @@ def setup_hibernation(args: argparse.Namespace) -> int:
     custom_size_bytes = parse_size_bytes(args.size) if args.size else None
 
     pf = run_preflight()
-    validate_preflight_for_enable(pf)
+    try:
+        validate_preflight_for_enable(pf)
+    except HibernationError as exc:
+        if args.no_rebuild:
+            ui.warn(f"{exc} Skipping hibernation setup.")
+            return 0
+        raise
 
     ui.ok(
         f"Preflight passed: Btrfs root, disk sleep supported, "
@@ -1645,11 +1655,17 @@ def setup_hibernation(args: argparse.Namespace) -> int:
 
     ui.header("1. Btrfs Swap Subvolume & Swapfile")
     ensure_swap_subvolume(dry_run=args.dry_run)
-    reprovisioned = provision_btrfs_swapfile(
-        target_bytes,
-        explicit_size=(custom_size_bytes is not None),
-        dry_run=args.dry_run,
-    )
+    try:
+        reprovisioned = provision_btrfs_swapfile(
+            target_bytes,
+            explicit_size=(custom_size_bytes is not None),
+            dry_run=args.dry_run,
+        )
+    except InsufficientSpaceError as exc:
+        if args.no_rebuild and custom_size_bytes is None:
+            ui.warn(f"{exc} Skipping hibernation setup.")
+            return 0
+        raise
 
     ui.header("2. /etc/fstab Persistence")
     update_fstab_enable(dry_run=args.dry_run)
