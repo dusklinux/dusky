@@ -105,7 +105,7 @@ if [[ -r /etc/mkinitcpio.conf ]]; then
 fi
 for f in /etc/mkinitcpio.conf.d/*.conf; do
     base="${f##*/}"
-    if [[ "${1:-0}" == "1" ]] && [[ "$base" == "15-hibernation.conf" \vert{}\vert{} "$base" == "omarchy_resume.conf" ]]; then
+    if [[ "${1:-0}" == "1" ]] && [[ "$base" == "15-hibernation.conf" || "$base" == "omarchy_resume.conf" ]]; then
         continue
     fi
     [[ -r "$f" ]] && source "$f"
