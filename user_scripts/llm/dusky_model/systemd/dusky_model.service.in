@@ -1,0 +1,29 @@
+# ~/.config/systemd/user/dusky_model.service
+#
+# Socket-activated: enable dusky_model.socket, never this unit directly.
+#   systemctl --user enable --now dusky_model.socket
+[Unit]
+Description=Dusky Model local voice-to-voice orchestrator (socket-activated, exits when idle)
+Requires=dusky_model.socket
+After=dusky_model.socket pipewire.service wireplumber.service
+PartOf=graphical-session.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart="@PYTHON_BIN@" -B -X utf8 -u "@APP_DIR@/daemon.py" --config "%E/dusky_model/config.toml" --socket "%t/dusky_model/control.sock"
+WorkingDirectory=@APP_DIR@
+Environment="PYTHONDONTWRITEBYTECODE=1"
+Environment="PYTHONUNBUFFERED=1"
+Environment="DUSKY_MODEL_CONFIG=%E/dusky_model/config.toml"
+Restart=on-failure
+RestartSec=1
+RestartPreventExitStatus=3 78
+TimeoutStartSec=30
+TimeoutStopSec=10
+KillMode=mixed
+UMask=0077
+OOMScoreAdjust=100
+
+[Install]
+# Socket-activated on purpose: enable dusky_model.socket, not this unit.

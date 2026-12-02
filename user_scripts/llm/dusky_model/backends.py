@@ -1,0 +1,1717 @@
+#!/usr/bin/env python3
+"""External engine adapters for dusky_model:
+  - GraniteSTTClient: dusky_granite SOCK_SEQPACKET IPC + interruptible dusky_trigger cold-start +
+                      deterministic job-verified deferred WAV cleanup + typed STTOutcome
+  - LlamaLLMClient: stdlib http.client SSE streaming + socket-shutdown barge-in + 503 retry +
+                    <think>/reasoning stripper + deterministic sentence chunker + provisional history
+  - PhononTTSClient: dusky_phonon SOCK_STREAM bounded lookahead multiplexer + TOCTOU-free barge-in +
+                     cross-turn preservation + strict response_playing invariant
+"""
+
+from __future__ import annotations
+
+import errno
+import http.client
+import json
+import logging
+import os
+import re
+import selectors
+import shutil
+import socket
+import subprocess
+import threading
+import time
+import uuid
+import wave
+from collections import deque
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from queue import Empty, Queue
+from typing import Any
+
+from audio_vad import SAMPLE_RATE, CancelScope, SpeculativeTurnTracker, VADAudio
+from config import (
+    DuskyConfig,
+    granite_socket_path,
+    granite_state_dir,
+    phonon_socket_path,
+    turns_dir,
+    xdg_bin_home,
+)
+from llama_server import LlamaServerManager
+
+logger = logging.getLogger("dusky_model.backends")
+
+# === Pipeline Sentinels & Typed Messages ===
+
+PIPELINE_END: bytes = b"END"
+
+
+class _SessionEndType:
+    """Soft control sentinel resetting per-session worker state without stopping threads."""
+
+    def __repr__(self) -> str:
+        return "SESSION_END"
+
+
+SESSION_END = _SessionEndType()
+
+
+@dataclass(slots=True, frozen=True)
+class STTOutcome:
+    """Typed result of GraniteSTTClient.transcribe() so callers distinguish empty/aborted/error."""
+
+    status: str  # "ok" | "empty" | "aborted" | "error"
+    text: str = ""
+    detail: str = ""
+
+
+@dataclass(slots=True)
+class Transcription:
+    text: str
+    turn_id: str
+    turn_revision: int
+    cancel_generation: int
+    speech_end_at_s: float
+    stt_done_at_s: float
+
+
+@dataclass(slots=True)
+class TTSChunk:
+    text: str
+    chunk_index: int
+    turn_id: str
+    turn_revision: int
+    cancel_generation: int
+    speech_end_at_s: float
+
+
+@dataclass(slots=True)
+class EndOfResponse:
+    turn_id: str
+    turn_revision: int
+    cancel_generation: int
+    full_text: str = ""
+    error: str | None = None
+    cancelled: bool = False
+
+
+# === Reversible Provisional Conversation History ===
+
+
+@dataclass(slots=True)
+class _StagedTurn:
+    user_text: str
+    spoken_chunks: list[str] = field(default_factory=list)
+
+
+class ConversationHistory:
+    """Thread-safe rolling conversation history with provisional barge-in rollback/prefix retention."""
+
+    def __init__(self, max_history_turns: int = 12) -> None:
+        self._lock = threading.RLock()
+        self._max_turns = max(0, max_history_turns)
+        self._messages: list[dict[str, str]] = []
+        self._staged: dict[tuple[str, int, int], _StagedTurn] = {}
+        self._turn_count: int = 0
+
+    @property
+    def turn_count(self) -> int:
+        with self._lock:
+            return self._turn_count
+
+    def set_max_turns(self, max_history_turns: int) -> None:
+        with self._lock:
+            self._max_turns = max(0, max_history_turns)
+            self._trim_locked()
+
+    def _trim_locked(self) -> None:
+        if self._max_turns <= 0:
+            self._messages.clear()
+            return
+        max_msgs = self._max_turns * 2
+        if len(self._messages) > max_msgs:
+            del self._messages[: len(self._messages) - max_msgs]
+
+    def build_messages(self, system_prompt: str, user_text: str) -> list[dict[str, str]]:
+        with self._lock:
+            msgs: list[dict[str, str]] = []
+            if system_prompt.strip():
+                msgs.append({"role": "system", "content": system_prompt})
+            msgs.extend(dict(m) for m in self._messages)
+            msgs.append({"role": "user", "content": user_text})
+            return msgs
+
+    def stage_turn(
+        self,
+        turn_id: str,
+        turn_revision: int,
+        cancel_generation: int,
+        user_text: str,
+        *,
+        keep_interrupted_prefix: bool = True,
+    ) -> list[tuple[str, str]]:
+        """Stage a new turn while reaping any superseded unclosed staged turns."""
+        reaped: list[tuple[str, str]] = []
+        new_key = (turn_id, turn_revision, cancel_generation)
+        with self._lock:
+            for old_key in list(self._staged.keys()):
+                if old_key == new_key:
+                    continue
+                res = self.abort_turn(*old_key, keep_interrupted_prefix=keep_interrupted_prefix)
+                if res is not None:
+                    reaped.append(res)
+            self._staged[new_key] = _StagedTurn(user_text=user_text)
+        return reaped
+
+    def record_spoken_chunk(
+        self,
+        turn_id: str,
+        turn_revision: int,
+        cancel_generation: int,
+        chunk_text: str,
+    ) -> None:
+        cleaned = chunk_text.strip()
+        if not cleaned:
+            return
+        with self._lock:
+            staged = self._staged.get((turn_id, turn_revision, cancel_generation))
+            if staged is not None:
+                staged.spoken_chunks.append(cleaned)
+
+    def commit_turn(
+        self,
+        turn_id: str,
+        turn_revision: int,
+        cancel_generation: int,
+        full_text: str,
+    ) -> tuple[str, str] | None:
+        with self._lock:
+            staged = self._staged.pop((turn_id, turn_revision, cancel_generation), None)
+            if staged is None:
+                return None
+            assistant_text = full_text.strip() or " ".join(staged.spoken_chunks).strip()
+            if not assistant_text:
+                return None
+            self._messages.append({"role": "user", "content": staged.user_text})
+            self._messages.append({"role": "assistant", "content": assistant_text})
+            self._turn_count += 1
+            self._trim_locked()
+            return staged.user_text, assistant_text
+
+    def abort_turn(
+        self,
+        turn_id: str,
+        turn_revision: int,
+        cancel_generation: int,
+        *,
+        keep_interrupted_prefix: bool,
+    ) -> tuple[str, str] | None:
+        with self._lock:
+            staged = self._staged.pop((turn_id, turn_revision, cancel_generation), None)
+            if staged is None:
+                return None
+            if keep_interrupted_prefix and staged.spoken_chunks:
+                spoken = " ".join(staged.spoken_chunks).strip()
+                assistant_text = f"{spoken} [interrupted]"
+                self._messages.append({"role": "user", "content": staged.user_text})
+                self._messages.append({"role": "assistant", "content": assistant_text})
+                self._turn_count += 1
+                self._trim_locked()
+                return staged.user_text, assistant_text
+            return None
+
+    def abort_all_staged(self, *, keep_interrupted_prefix: bool) -> list[tuple[str, str]]:
+        committed: list[tuple[str, str]] = []
+        with self._lock:
+            for key in list(self._staged.keys()):
+                res = self.abort_turn(*key, keep_interrupted_prefix=keep_interrupted_prefix)
+                if res is not None:
+                    committed.append(res)
+        return committed
+
+    def reset(self) -> None:
+        with self._lock:
+            self._messages.clear()
+            self._staged.clear()
+            self._turn_count = 0
+
+
+# === Granite STT Client (dusky_granite SOCK_SEQPACKET + jobs/<id>.json) ===
+
+
+_MAX_SEQPACKET = 65536
+_STALE_WAV_SWEEP_AGE_S = 300.0
+
+
+def _resolve_trigger_executable(trigger_bin: str) -> str:
+    found = shutil.which(trigger_bin)
+    if found:
+        return found
+    candidate = xdg_bin_home() / trigger_bin
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return str(candidate)
+    return trigger_bin
+
+
+def drain_latest_vad_audio(
+    queue_in: Queue[Any],
+    first_item: VADAudio,
+    cancel_scope: CancelScope,
+    speculative_turns: SpeculativeTurnTracker,
+) -> tuple[VADAudio | None, Any | None]:
+    """Coalesce queued VADAudio items to the latest non-stale turn, preserving control sentinels."""
+    latest: VADAudio | None = (
+        first_item
+        if not cancel_scope.is_stale(first_item.cancel_generation)
+        and speculative_turns.is_latest(first_item.turn_id, first_item.turn_revision)
+        else None
+    )
+    deferred_control: Any | None = None
+
+    while True:
+        try:
+            nxt = queue_in.get_nowait()
+        except Empty:
+            break
+        if nxt is SESSION_END or nxt == PIPELINE_END:
+            deferred_control = nxt
+            latest = None
+            break
+        if isinstance(nxt, VADAudio):
+            if not cancel_scope.is_stale(nxt.cancel_generation) and speculative_turns.is_latest(
+                nxt.turn_id, nxt.turn_revision
+            ):
+                latest = nxt
+    return latest, deferred_control
+
+
+class GraniteSTTClient:
+    """Integrates with untouched dusky_granite over SOCK_SEQPACKET + tmpfs WAV + job JSON watch.
+
+    Ownership invariant: once a WAV path has been submitted (or handed to dusky_trigger), it is
+    NEVER unlinked until dusky_granite's corresponding jobs/<id>.json appears on disk or a
+    conservative retention window elapses, preventing ffmpeg ENOENT errors on reopened/cancelled turns.
+    """
+
+    def __init__(self, cfg: DuskyConfig) -> None:
+        self._cfg = cfg
+        self._wav_lock = threading.Lock()
+        # Entries: (wav_path, job_file_or_none, created_monotonic)
+        self._pending_wavs: list[tuple[Path, Path | None, float]] = []
+        self._swept_stale_dir = False
+
+    def update_config(self, cfg: DuskyConfig) -> None:
+        self._cfg = cfg
+
+    def _sweep_aged_turns_dir_once(self) -> None:
+        with self._wav_lock:
+            if self._swept_stale_dir:
+                return
+            self._swept_stale_dir = True
+        tdir = turns_dir()
+        if not tdir.is_dir():
+            return
+        cutoff = time.time() - _STALE_WAV_SWEEP_AGE_S
+        try:
+            for wav in tdir.glob("*.wav"):
+                try:
+                    if wav.stat().st_mtime < cutoff:
+                        wav.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _defer_wav_cleanup(self, wav_path: Path, job_file: Path | None) -> None:
+        with self._wav_lock:
+            self._pending_wavs.append((wav_path, job_file, time.monotonic()))
+
+    def cleanup_pending_wavs(self) -> None:
+        """Unlink deferred WAVs only once their dusky_granite job JSON exists or they safely age out."""
+        max_age_s = max(self._cfg.stt.timeout_s + 30.0, 120.0)
+        now = time.monotonic()
+        keep: list[tuple[Path, Path | None, float]] = []
+        to_unlink: list[Path] = []
+
+        with self._wav_lock:
+            entries = self._pending_wavs
+            self._pending_wavs = []
+
+        for wav_path, job_file, created_at in entries:
+            done = job_file is not None and job_file.exists()
+            aged = (now - created_at) >= max_age_s
+            if done or aged or not wav_path.exists():
+                to_unlink.append(wav_path)
+            else:
+                keep.append((wav_path, job_file, created_at))
+
+        if keep:
+            with self._wav_lock:
+                self._pending_wavs.extend(keep)
+
+        for wav_path in to_unlink:
+            try:
+                wav_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _write_tmpfs_wav(self, audio: VADAudio) -> Path:
+        self._sweep_aged_turns_dir_once()
+        out_dir = turns_dir()
+        out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        wav_path = out_dir / f"{audio.turn_id}_r{audio.turn_revision}_{uuid.uuid4().hex[:8]}.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(audio.pcm)
+        return wav_path
+
+    @staticmethod
+    def _send_seqpacket(payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any]:
+        sock_path = granite_socket_path()
+        blob = json.dumps(payload).encode("utf-8")
+        if len(blob) > _MAX_SEQPACKET:
+            raise ValueError("STT request exceeds SEQPACKET limit")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET | socket.SOCK_CLOEXEC) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(sock_path))
+            sock.sendmsg([blob])
+            data, _, flags, _ = sock.recvmsg(_MAX_SEQPACKET)
+        if flags & getattr(socket, "MSG_TRUNC", 0x20):
+            raise RuntimeError("dusky_granite response truncated")
+        if not data:
+            raise RuntimeError("dusky_granite closed control socket")
+        resp = json.loads(data.decode("utf-8"))
+        if not isinstance(resp, dict):
+            raise ValueError("dusky_granite response was not a JSON object")
+        return resp
+
+    def _bootstrap_via_trigger(
+        self,
+        wav_path: Path,
+        *,
+        is_aborted: Callable[[], bool],
+        stop_event: threading.Event,
+        timeout: float = 30.0,
+    ) -> tuple[str, dict[str, Any]]:
+        """Wake cold-stopped dusky_granite via dusky_trigger without killing mid-bootstrap on turn reopen."""
+        trigger = _resolve_trigger_executable(self._cfg.stt.trigger_bin)
+        try:
+            proc = subprocess.Popen(
+                [trigger, "--file", str(wav_path), "--json"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                close_fds=True,
+            )
+        except OSError as exc:
+            return "error", {"ok": False, "error": str(exc)}
+
+        deadline = time.monotonic() + timeout
+        while True:
+            if proc.poll() is not None:
+                stdout, stderr = proc.communicate()
+                out_str = (stdout or "").strip()
+                if out_str:
+                    try:
+                        parsed = json.loads(out_str)
+                        if isinstance(parsed, dict):
+                            return "ok", parsed
+                    except ValueError:
+                        pass
+                err_str = (stderr or "").strip()
+                return "ok", {
+                    "ok": False,
+                    "error": err_str or out_str or f"dusky_trigger exited with code {proc.returncode}",
+                }
+
+            if stop_event.is_set():
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
+                return "aborted", {"ok": False, "error": "shutdown"}
+
+            if is_aborted():
+                # Do NOT kill dusky_trigger on a turn reopen (could leave dusky_granite half-started);
+                # reap it quietly in a tiny daemon thread and defer WAV cleanup.
+                def _reap(p: subprocess.Popen[str]) -> None:
+                    try:
+                        p.communicate(timeout=timeout)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_reap, args=(proc,), name="stt-trigger-reap", daemon=True).start()
+                return "aborted", {"ok": False, "error": "turn_aborted"}
+
+            if time.monotonic() >= deadline:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                return "error", {"ok": False, "error": f"{self._cfg.stt.trigger_bin} timed out after {timeout:.0f}s"}
+
+            time.sleep(0.025)
+
+    @staticmethod
+    def _is_transient_busy(resp: dict[str, Any]) -> bool:
+        if resp.get("retry") is True:
+            return True
+        if resp.get("ok") is True:
+            return False
+        err = str(resp.get("error") or "").casefold()
+        state = str(resp.get("state") or "").casefold()
+        return "busy" in err or "stopping" in err or state in {"busy", "stopping", "recording", "transcribing"}
+
+    def _submit_file_job(
+        self,
+        wav_path: Path,
+        *,
+        is_aborted: Callable[[], bool],
+        stop_event: threading.Event,
+    ) -> tuple[str, str | None, bool, str]:
+        """Submit wav_path to dusky_granite. Returns (status, job_id, handed_to_granite, detail)."""
+        deadline = time.monotonic() + self._cfg.stt.busy_wait_s
+        backoff_s = 0.05
+        payload = {"command": "file", "path": str(wav_path)}
+        handed = False
+
+        while not is_aborted():
+            try:
+                resp = self._send_seqpacket(payload, timeout=min(10.0, self._cfg.stt.timeout_s))
+            except TimeoutError as exc:
+                # Never fall back to dusky_trigger on socket timeout (risks duplicate submission).
+                return "error", None, True, f"dusky_granite control socket timed out: {exc}"
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ECONNREFUSED, errno.ENOTSOCK):
+                    return "error", None, handed, f"dusky_granite socket error: {exc}"
+                if is_aborted():
+                    return "aborted", None, handed, "aborted_before_bootstrap"
+                logger.debug("dusky_granite socket unavailable; waking via %s", self._cfg.stt.trigger_bin)
+                handed = True
+                b_status, resp = self._bootstrap_via_trigger(
+                    wav_path,
+                    is_aborted=is_aborted,
+                    stop_event=stop_event,
+                )
+                if b_status == "aborted":
+                    return "aborted", None, True, "aborted_during_bootstrap"
+                if b_status == "error":
+                    return "error", None, True, str(resp.get("error") or "bootstrap_failed")
+
+            if resp.get("ok") is True and resp.get("job"):
+                return "ok", str(resp["job"]), True, ""
+
+            if self._is_transient_busy(resp) and time.monotonic() < deadline:
+                logger.debug("dusky_granite busy/retrying (%s); retrying in %.0fms", resp, backoff_s * 1000)
+                end_sleep = min(deadline, time.monotonic() + backoff_s)
+                while time.monotonic() < end_sleep:
+                    if is_aborted():
+                        return "aborted", None, handed, "aborted_while_busy"
+                    time.sleep(0.015)
+                backoff_s = min(0.20, backoff_s * 1.5)
+                continue
+
+            err = str(resp.get("error") or resp)
+            return "error", None, handed, f"dusky_granite rejected STT job: {err}"
+
+        return "aborted", None, handed, "aborted_before_submit"
+
+    def transcribe(
+        self,
+        audio: VADAudio,
+        *,
+        cancel_scope: CancelScope,
+        speculative_turns: SpeculativeTurnTracker,
+        stop_event: threading.Event,
+    ) -> STTOutcome:
+        def is_aborted() -> bool:
+            return (
+                stop_event.is_set()
+                or cancel_scope.is_stale(audio.cancel_generation)
+                or not speculative_turns.is_latest(audio.turn_id, audio.turn_revision)
+            )
+
+        self.cleanup_pending_wavs()
+
+        if is_aborted():
+            return STTOutcome("aborted", detail="stale_before_write")
+
+        wav_path = self._write_tmpfs_wav(audio)
+        handed_to_granite = False
+        job_file: Path | None = None
+        job_completed = False
+
+        try:
+            sub_status, job_id, handed_to_granite, detail = self._submit_file_job(
+                wav_path,
+                is_aborted=is_aborted,
+                stop_event=stop_event,
+            )
+            if sub_status == "aborted":
+                return STTOutcome("aborted", detail=detail)
+            if sub_status != "ok" or not job_id:
+                return STTOutcome("error", detail=detail or "submit_failed")
+
+            job_file = granite_state_dir() / "jobs" / f"{job_id}.json"
+            deadline = time.monotonic() + self._cfg.stt.timeout_s
+            poll_s = 0.015
+
+            while time.monotonic() < deadline:
+                if is_aborted():
+                    logger.debug("Aborted STT wait for stale turn=%s rev=%d", audio.turn_id, audio.turn_revision)
+                    return STTOutcome("aborted", detail="stale_during_poll")
+                try:
+                    raw = job_file.read_text(encoding="utf-8")
+                    result = json.loads(raw)
+                except (FileNotFoundError, ValueError, OSError):
+                    time.sleep(poll_s)
+                    poll_s = min(0.05, poll_s * 1.35)
+                    continue
+
+                job_completed = True
+                if not isinstance(result, dict):
+                    return STTOutcome("error", detail=f"malformed job result for {job_id}")
+                if result.get("ok") is not True:
+                    err = str(result.get("error") or result)
+                    return STTOutcome("error", detail=f"dusky_granite job {job_id} failed: {err}")
+
+                transcript_path = result.get("path")
+                if not transcript_path:
+                    return STTOutcome("empty", detail="missing_transcript_path")
+                try:
+                    text = Path(str(transcript_path)).read_text(encoding="utf-8").strip()
+                except OSError as exc:
+                    return STTOutcome("error", detail=f"could not read transcript {transcript_path}: {exc}")
+
+                if not text:
+                    return STTOutcome("empty", detail="empty_transcript")
+                return STTOutcome("ok", text=text)
+
+            return STTOutcome(
+                "error",
+                detail=f"timed out waiting for dusky_granite job {job_id} after {self._cfg.stt.timeout_s:.1f}s",
+            )
+        finally:
+            if not handed_to_granite or job_completed:
+                try:
+                    wav_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            else:
+                # dusky_granite may still open/read wav_path via ffmpeg; defer unlink safely.
+                self._defer_wav_cleanup(wav_path, job_file)
+
+
+def unload_granite(trigger_bin: str = "dusky_trigger") -> dict[str, Any]:
+    """Best-effort unload of dusky_granite without waking it if already stopped."""
+    if not granite_socket_path().exists():
+        return {"ok": True, "event": "already_unloaded"}
+    exe = _resolve_trigger_executable(trigger_bin)
+    try:
+        proc = subprocess.run(
+            [exe, "--unload", "--json"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=20.0,
+            check=False,
+        )
+        out = (proc.stdout or "").strip()
+        if out:
+            return json.loads(out)
+        return {"ok": proc.returncode == 0, "event": "unloaded" if proc.returncode == 0 else "failed"}
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+# === Streaming <think> Stripper & Zero-NLTK Deterministic Sentence Chunker ===
+
+
+_ABBREVIATIONS = frozenset(
+    {
+        "mr",
+        "mrs",
+        "ms",
+        "dr",
+        "prof",
+        "sr",
+        "jr",
+        "st",
+        "vs",
+        "etc",
+        "eg",
+        "ie",
+        "e.g",
+        "i.e",
+        "fig",
+        "no",
+        "vol",
+        "inc",
+        "ltd",
+        "corp",
+        "u.s",
+        "u.k",
+        "a.m",
+        "p.m",
+    }
+)
+
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_MD_HEADING_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_MD_LIST_RE = re.compile(r"(?m)^\s*[-*•]\s+")
+_MD_CODEFENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*")
+_MD_INLINE_RE = re.compile(r"(\*\*|__|~~|`)")
+_MD_EMPH_RE = re.compile(r"(?<!\w)\*([^*\n]+)\*(?!\w)")
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+_WHITESPACE_RE = re.compile(r"[ \t\r\f\v]+")
+
+
+def clean_for_speech(text: str) -> str:
+    """Strip markdown and stray reasoning tags while keeping natural punctuation for TTS cadence."""
+    s = _THINK_TAG_RE.sub(" ", text)
+    s = _MD_LINK_RE.sub(r"\1", s)
+    s = _MD_CODEFENCE_RE.sub(" ", s)
+    s = _MD_HEADING_RE.sub("", s)
+    s = _MD_LIST_RE.sub("", s)
+    s = _MD_INLINE_RE.sub("", s)
+    s = _MD_EMPH_RE.sub(r"\1", s)
+    s = s.replace("\n", " ")
+    s = _WHITESPACE_RE.sub(" ", s)
+    return s.strip()
+
+
+class ThinkStripper:
+    """Streaming state machine stripping <think>...</think> blocks and logging stray </think> tags."""
+
+    _OPEN_TAG = "<think>"
+    _CLOSE_TAG = "</think>"
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._pending = ""
+        self._last_emitted_char = ""
+        self._need_space = False
+        self.unopened_close_count = 0
+
+    def _append_visible(self, out_parts: list[str], chunk: str) -> None:
+        if not chunk:
+            return
+        if self._need_space:
+            if not chunk[0].isspace():
+                out_parts.append(" ")
+            self._need_space = False
+        out_parts.append(chunk)
+        self._last_emitted_char = chunk[-1]
+
+    def feed(self, text: str) -> str:
+        if not text:
+            return ""
+        buf = self._pending + text
+        self._pending = ""
+        out_parts: list[str] = []
+
+        while buf:
+            lower = buf.lower()
+            if self._in_think:
+                idx = lower.find(self._CLOSE_TAG)
+                if idx != -1:
+                    buf = buf[idx + len(self._CLOSE_TAG) :]
+                    self._in_think = False
+                    if self._last_emitted_char and not self._last_emitted_char.isspace():
+                        self._need_space = True
+                    continue
+                keep = self._longest_tag_prefix(lower, self._CLOSE_TAG)
+                if keep:
+                    self._pending = buf[-keep:]
+                break
+
+            open_idx = lower.find(self._OPEN_TAG)
+            close_idx = lower.find(self._CLOSE_TAG)
+
+            if open_idx != -1 and (close_idx == -1 or open_idx < close_idx):
+                if open_idx > 0:
+                    self._append_visible(out_parts, buf[:open_idx])
+                buf = buf[open_idx + len(self._OPEN_TAG) :]
+                self._in_think = True
+                continue
+
+            if close_idx != -1:
+                self.unopened_close_count += 1
+                if self.unopened_close_count == 1:
+                    logger.warning("ThinkStripper encountered unopened </think> tag in model output; stripping")
+                if close_idx > 0:
+                    self._append_visible(out_parts, buf[:close_idx])
+                buf = buf[close_idx + len(self._CLOSE_TAG) :]
+                if self._last_emitted_char and not self._last_emitted_char.isspace():
+                    self._need_space = True
+                continue
+
+            keep = max(
+                self._longest_tag_prefix(lower, self._OPEN_TAG),
+                self._longest_tag_prefix(lower, self._CLOSE_TAG),
+            )
+            if keep:
+                if len(buf) > keep:
+                    self._append_visible(out_parts, buf[:-keep])
+                self._pending = buf[-keep:]
+            else:
+                self._append_visible(out_parts, buf)
+            break
+
+        return "".join(out_parts)
+
+    def flush(self) -> str:
+        if self._in_think or not self._pending:
+            self._pending = ""
+            return ""
+        out_parts: list[str] = []
+        self._append_visible(out_parts, self._pending)
+        self._pending = ""
+        return "".join(out_parts)
+
+    @staticmethod
+    def _longest_tag_prefix(lower_buf: str, tag: str) -> int:
+        max_len = min(len(lower_buf), len(tag) - 1)
+        for length in range(max_len, 0, -1):
+            if lower_buf.endswith(tag[:length]):
+                return length
+        return 0
+
+
+class SpokenSentenceChunker:
+    """Zero-NLTK deterministic sentence/clause chunker tuned for smooth, low-TTFA TTS."""
+
+    _SUBSEQUENT_MIN_CHARS = 12
+
+    def __init__(self, *, first_chunk_min_chars: int = 32, max_chunk_chars: int = 220) -> None:
+        self._first_min = max(8, first_chunk_min_chars)
+        self._max_chars = max(self._first_min, max_chunk_chars)
+        self._buf = ""
+        self._emitted_first = False
+
+    def feed(self, delta: str) -> list[str]:
+        if not delta:
+            return []
+        self._buf += delta
+        chunks: list[str] = []
+
+        while True:
+            split_idx = self._find_split_index()
+            if split_idx is None:
+                break
+            raw = self._buf[:split_idx]
+            self._buf = self._buf[split_idx:].lstrip()
+            cleaned = clean_for_speech(raw)
+            if cleaned:
+                chunks.append(cleaned)
+                self._emitted_first = True
+
+        return chunks
+
+    def flush(self) -> list[str]:
+        cleaned = clean_for_speech(self._buf)
+        self._buf = ""
+        if not cleaned:
+            return []
+        self._emitted_first = True
+        return [cleaned]
+
+    def _find_split_index(self) -> int | None:
+        buf = self._buf
+        n = len(buf)
+        if n == 0:
+            return None
+
+        min_sentence_chars = self._first_min if not self._emitted_first else self._SUBSEQUENT_MIN_CHARS
+
+        # 1. Paragraph / explicit newline break once minimum substantive length is reached.
+        nl = buf.find("\n")
+        if nl != -1 and len(buf[:nl].strip()) >= min_sentence_chars:
+            return nl + 1
+
+        # 2. Sentence boundary (. ! ? …) followed by whitespace (guarding abbreviations, decimals,
+        #    and merging short 1-word openers like "Sure." into the following sentence on chunk 0).
+        for idx in range(n - 1):
+            ch = buf[idx]
+            if ch not in ".!?…":
+                continue
+            nxt_idx = idx + 1
+            while nxt_idx < n and buf[nxt_idx] in "\"')]}":
+                nxt_idx += 1
+            if nxt_idx >= n or not buf[nxt_idx].isspace():
+                continue
+            if ch == "." and self._is_non_terminal_period(buf, idx):
+                continue
+            if len(buf[:nxt_idx].strip()) >= min_sentence_chars:
+                return nxt_idx
+
+        # 3. Fast first-chunk clause boundary (, ; : —) once first_chunk_min_chars is reached.
+        if not self._emitted_first and n >= self._first_min:
+            for idx in range(self._first_min - 1, n - 1):
+                ch = buf[idx]
+                if ch in ",;:—" and buf[idx + 1].isspace():
+                    return idx + 1
+
+        # 4. Hard ceiling split at last clause or word boundary.
+        if n >= self._max_chars:
+            window = buf[: self._max_chars]
+            for punct in ("; ", ": ", ", ", " — ", " - "):
+                pos = window.rfind(punct)
+                if pos >= self._max_chars // 3:
+                    return pos + len(punct)
+            space_pos = window.rfind(" ")
+            if space_pos > 0:
+                return space_pos + 1
+            return self._max_chars
+
+        return None
+
+    @staticmethod
+    def _is_non_terminal_period(buf: str, dot_idx: int) -> bool:
+        if (dot_idx > 0 and buf[dot_idx - 1] == ".") or (dot_idx + 1 < len(buf) and buf[dot_idx + 1] == "."):
+            return True
+        if dot_idx > 0 and buf[dot_idx - 1].isdigit() and dot_idx + 1 < len(buf) and buf[dot_idx + 1].isdigit():
+            return True
+        start = dot_idx - 1
+        while start >= 0 and (buf[start].isalnum() or buf[start] == "."):
+            start -= 1
+        token = buf[start + 1 : dot_idx].lower()
+        if not token:
+            return False
+        if token in _ABBREVIATIONS:
+            return True
+        if len(token) == 1 and (token.isalpha() or token.isdigit()):
+            return True
+        return False
+
+
+# === Llama LLM Client (Stdlib HTTP SSE + Instant Socket-Shutdown Barge-In) ===
+
+
+class LlamaLLMClient:
+    """Streams /v1/chat/completions from local llama-server with instant barge-in socket abort."""
+
+    def __init__(
+        self,
+        cfg: DuskyConfig,
+        llama_mgr: LlamaServerManager,
+        history: ConversationHistory,
+    ) -> None:
+        self._cfg = cfg
+        self._llama_mgr = llama_mgr
+        self._history = history
+        self._conn_lock = threading.Lock()
+        self._active_conn: http.client.HTTPConnection | None = None
+
+    def update_config(self, cfg: DuskyConfig) -> None:
+        self._cfg = cfg
+        self._history.set_max_turns(cfg.generation.max_history_turns)
+
+    def abort_active(self) -> None:
+        """Forcibly shut down the active SSE TCP socket so llama-server cancels slot 0 decoding immediately."""
+        with self._conn_lock:
+            conn = self._active_conn
+            self._active_conn = None
+        if conn is None:
+            return
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def _set_active_conn(self, conn: http.client.HTTPConnection | None) -> None:
+        with self._conn_lock:
+            self._active_conn = conn
+
+    def stream_turn(
+        self,
+        transcription: Transcription,
+        *,
+        cancel_scope: CancelScope,
+        speculative_turns: SpeculativeTurnTracker,
+        stop_event: threading.Event,
+        on_delta: Callable[[str], None] | None = None,
+        on_reaped_turn: Callable[[str, str, float], None] | None = None,
+    ) -> Iterator[TTSChunk | EndOfResponse]:
+        turn_id = transcription.turn_id
+        turn_rev = transcription.turn_revision
+        gen = transcription.cancel_generation
+
+        def is_aborted() -> bool:
+            return (
+                stop_event.is_set()
+                or cancel_scope.is_stale(gen)
+                or not speculative_turns.is_latest(turn_id, turn_rev)
+            )
+
+        if is_aborted():
+            yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True)
+            return
+
+        try:
+            host, port = self._llama_mgr.ensure_running(stop_event=stop_event)
+        except Exception as exc:
+            logger.error("Failed to start llama-server: %s", exc)
+            yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, error=str(exc))
+            return
+
+        if is_aborted():
+            yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True)
+            return
+
+        reaped = self._history.stage_turn(
+            turn_id,
+            turn_rev,
+            gen,
+            transcription.text,
+            keep_interrupted_prefix=self._cfg.generation.keep_interrupted_prefix,
+        )
+        if reaped and on_reaped_turn is not None:
+            now_ts = time.time()
+            for u_text, a_text in reaped:
+                on_reaped_turn(u_text, a_text, now_ts)
+
+        messages = self._history.build_messages(self._cfg.prompt.system_prompt, transcription.text)
+
+        payload: dict[str, Any] = {
+            "model": "local",
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": self._cfg.generation.temperature,
+            "top_p": self._cfg.generation.top_p,
+            "min_p": self._cfg.generation.min_p,
+            "max_tokens": self._cfg.generation.max_tokens,
+        }
+        if self._cfg.generation.repeat_penalty > 0.0 and self._cfg.generation.repeat_penalty != 1.0:
+            payload["repeat_penalty"] = self._cfg.generation.repeat_penalty
+        if self._cfg.generation.presence_penalty != 0.0:
+            payload["presence_penalty"] = self._cfg.generation.presence_penalty
+        if self._cfg.generation.reasoning_effort != "none":
+            payload["reasoning_effort"] = self._cfg.generation.reasoning_effort
+
+        body = json.dumps(payload).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "Connection": "close",
+        }
+
+        resp: http.client.HTTPResponse | None = None
+        conn: http.client.HTTPConnection | None = None
+        retry_deadline = time.monotonic() + 3.5
+        backoff_s = 0.03
+
+        # Open SSE stream with brief 503 retry (slot 0 may still be draining after a barge-in abort).
+        while True:
+            if is_aborted():
+                yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True)
+                return
+            try:
+                conn = http.client.HTTPConnection(host, port, timeout=60.0)
+                self._set_active_conn(conn)
+                conn.request("POST", "/v1/chat/completions", body=body, headers=headers)
+                resp = conn.getresponse()
+            except (OSError, http.client.HTTPException) as exc:
+                self._set_active_conn(None)
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                if is_aborted():
+                    yield EndOfResponse(
+                        turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, cancelled=True
+                    )
+                    return
+                logger.error("llama-server request failed: %s", exc)
+                yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, error=str(exc))
+                return
+
+            if resp.status == 503 and time.monotonic() < retry_deadline:
+                try:
+                    resp.read()
+                except OSError:
+                    pass
+                self._set_active_conn(None)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                logger.debug("llama-server returned 503 (slot busy); retrying in %.0fms", backoff_s * 1000)
+                time.sleep(backoff_s)
+                backoff_s = min(0.12, backoff_s * 1.5)
+                continue
+
+            if resp.status != 200:
+                err_body = ""
+                try:
+                    err_body = resp.read(2048).decode("utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+                self._set_active_conn(None)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                msg = f"llama-server HTTP {resp.status}: {err_body}"
+                logger.error("%s", msg)
+                yield EndOfResponse(turn_id=turn_id, turn_revision=turn_rev, cancel_generation=gen, error=msg)
+                return
+            break
+
+        stripper = ThinkStripper()
+        chunker = SpokenSentenceChunker(
+            first_chunk_min_chars=self._cfg.tts.first_chunk_min_chars,
+            max_chunk_chars=self._cfg.tts.max_chunk_chars,
+        )
+        full_spoken_parts: list[str] = []
+        chunk_idx = 0
+        cancelled = False
+        error_msg: str | None = None
+        finish_reason: str | None = None
+        reasoning_chars = 0
+        usage_summary: dict[str, Any] | None = None
+
+        try:
+            self._llama_mgr.mark_activity()
+            while True:
+                if is_aborted():
+                    cancelled = True
+                    break
+                try:
+                    raw_line = resp.readline()
+                except (OSError, http.client.HTTPException) as exc:
+                    if is_aborted():
+                        cancelled = True
+                    else:
+                        error_msg = f"SSE stream error: {exc}"
+                        logger.warning("%s", error_msg)
+                    break
+
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line.startswith(":") or not line.startswith("data:"):
+                    continue
+                data_str = line[5:].strip()
+                if data_str == "[DONE]":
+                    break
+
+                try:
+                    event = json.loads(data_str)
+                except ValueError:
+                    continue
+
+                if isinstance(event.get("usage"), dict):
+                    usage_summary = event["usage"]
+
+                choices = event.get("choices") or []
+                if not choices:
+                    continue
+                choice0 = choices[0]
+                if choice0.get("finish_reason"):
+                    finish_reason = str(choice0["finish_reason"])
+                delta = choice0.get("delta") or {}
+
+                # Track but never speak provider reasoning_content / reasoning fields.
+                r_piece = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(r_piece, str) and r_piece:
+                    reasoning_chars += len(r_piece)
+
+                piece = delta.get("content")
+                if not isinstance(piece, str) or not piece:
+                    continue
+
+                visible = stripper.feed(piece)
+                if not visible:
+                    continue
+                if on_delta is not None:
+                    on_delta(visible)
+
+                for spoken_chunk in chunker.feed(visible):
+                    if is_aborted():
+                        cancelled = True
+                        break
+                    full_spoken_parts.append(spoken_chunk)
+                    yield TTSChunk(
+                        text=spoken_chunk,
+                        chunk_index=chunk_idx,
+                        turn_id=turn_id,
+                        turn_revision=turn_rev,
+                        cancel_generation=gen,
+                        speech_end_at_s=transcription.speech_end_at_s,
+                    )
+                    chunk_idx += 1
+                if cancelled:
+                    break
+
+            if not cancelled and error_msg is None:
+                tail = stripper.flush()
+                if tail and on_delta is not None:
+                    on_delta(tail)
+                for spoken_chunk in chunker.feed(tail) + chunker.flush():
+                    if is_aborted():
+                        cancelled = True
+                        break
+                    full_spoken_parts.append(spoken_chunk)
+                    yield TTSChunk(
+                        text=spoken_chunk,
+                        chunk_index=chunk_idx,
+                        turn_id=turn_id,
+                        turn_revision=turn_rev,
+                        cancel_generation=gen,
+                        speech_end_at_s=transcription.speech_end_at_s,
+                    )
+                    chunk_idx += 1
+        finally:
+            self._set_active_conn(None)
+            try:
+                conn.close()
+            except OSError:
+                pass
+            self._llama_mgr.mark_activity()
+            full_text = " ".join(full_spoken_parts).strip()
+            logger.debug(
+                "LLM turn complete (turn=%s rev=%d, finish=%s, chunks=%d, chars=%d, reasoning_chars=%d, usage=%s, cancelled=%s)",
+                turn_id,
+                turn_rev,
+                finish_reason,
+                chunk_idx,
+                len(full_text),
+                reasoning_chars,
+                usage_summary,
+                cancelled,
+            )
+
+        yield EndOfResponse(
+            turn_id=turn_id,
+            turn_revision=turn_rev,
+            cancel_generation=gen,
+            full_text=" ".join(full_spoken_parts).strip(),
+            error=error_msg,
+            cancelled=cancelled,
+        )
+
+
+# === Phonon TTS Client (SOCK_STREAM Multiplexer + Strict response_playing Invariant) ===
+
+
+_TERMINAL_TTS_EVENTS = frozenset(
+    {
+        "done",
+        "finished",
+        "completed",
+        "deduplicated",
+        "interrupted",
+        "cancelled",
+        "canceled",
+        "stopped",
+        "error",
+        "rejected",
+    }
+)
+_ACTIVE_TTS_EVENTS = frozenset({"accepted", "queued", "synthesizing", "playing", "started", "speaking"})
+
+
+@dataclass(slots=True)
+class _ActiveSpeakReq:
+    sock: socket.socket
+    chunk: TTSChunk
+    buf: bytearray = field(default_factory=bytearray)
+    deadline: float = 0.0
+    acknowledged_playing: bool = False
+
+
+class PhononTTSClient:
+    """Integrates with untouched socket-activated dusky_phonon over AF_UNIX SOCK_STREAM JSON."""
+
+    def __init__(
+        self,
+        cfg: DuskyConfig,
+        *,
+        response_playing: threading.Event,
+        history: ConversationHistory,
+    ) -> None:
+        self._cfg = cfg
+        self.response_playing = response_playing
+        self._history = history
+        self._active_lock = threading.Lock()
+        self._active_reqs: dict[int, _ActiveSpeakReq] = {}
+
+    def update_config(self, cfg: DuskyConfig) -> None:
+        self._cfg = cfg
+
+    @staticmethod
+    def _send_oneshot(payload: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
+        sock_path = phonon_socket_path()
+        raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(sock_path))
+            sock.sendall(raw)
+            buf = bytearray()
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                buf.extend(data)
+                if b"\n" in data:
+                    break
+        line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            return {"ok": True}
+        parsed = json.loads(line)
+        return parsed if isinstance(parsed, dict) else {"ok": True, "raw": parsed}
+
+    def stop_playback(self, *, force: bool = False) -> None:
+        """Immediately halt dusky_phonon playback without waking an idle socket-activated service."""
+        with self._active_lock:
+            active_reqs = list(self._active_reqs.values())
+        was_active = self.response_playing.is_set() or bool(active_reqs)
+
+        # Shut down active sockets without closing fds so TTSWorker's selector unregisters safely.
+        for req in active_reqs:
+            try:
+                req.sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        self.response_playing.clear()
+
+        if not was_active:
+            if not force:
+                return
+            if shutil.which("systemctl"):
+                res = subprocess.run(
+                    ["systemctl", "--user", "is-active", "--quiet", "dusky_phonon.service"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    return
+
+        try:
+            self._send_oneshot({"cmd": "stop"}, timeout=2.0)
+        except (OSError, ValueError) as exc:
+            logger.debug("dusky_phonon stop RPC skipped/failed: %s", exc)
+
+    def _close_all_active(self) -> None:
+        """Close all tracked speak sockets (called exclusively by TTSWorker's finally block)."""
+        with self._active_lock:
+            reqs = list(self._active_reqs.values())
+            self._active_reqs.clear()
+        for req in reqs:
+            try:
+                req.sock.close()
+            except OSError:
+                pass
+
+    def _open_speak_request(self, chunk: TTSChunk, queued_chars_ahead: int) -> _ActiveSpeakReq | None:
+        sock_path = phonon_socket_path()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        try:
+            sock.settimeout(5.0)
+            sock.connect(str(sock_path))
+            payload = {
+                "cmd": "speak",
+                "text": chunk.text,
+                "mode": "enqueue",
+                "wait": "done",
+                "client": "dusky_model",
+            }
+            sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+            sock.setblocking(False)
+        except OSError as exc:
+            logger.error("Failed to send speak chunk to dusky_phonon: %s", exc)
+            try:
+                sock.close()
+            except OSError:
+                pass
+            return None
+
+        # Conservative per-chunk watchdog accounts for audio queued ahead in lookahead.
+        watchdog_s = max(20.0, len(chunk.text) * 0.25 + queued_chars_ahead * 0.14)
+        return _ActiveSpeakReq(sock=sock, chunk=chunk, deadline=time.monotonic() + watchdog_s)
+
+    def _handle_json_line(self, req: _ActiveSpeakReq, line: str) -> bool:
+        """Process one newline-delimited JSON event from dusky_phonon. Returns True if terminal."""
+        if not line:
+            return False
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            logger.debug("Ignoring non-JSON line from dusky_phonon: %r", line)
+            return False
+
+        if not isinstance(msg, dict):
+            return False
+
+        event = str(msg.get("event") or msg.get("status") or "").casefold()
+        ok = msg.get("ok")
+
+        if ok is False or "error" in msg:
+            logger.warning("dusky_phonon chunk %d error: %s", req.chunk.chunk_index, msg)
+            return True
+
+        if event == "deduplicated":
+            logger.debug("dusky_phonon deduplicated chunk %d: %r", req.chunk.chunk_index, req.chunk.text)
+            return True
+
+        if event in _ACTIVE_TTS_EVENTS or (ok is True and event not in _TERMINAL_TTS_EVENTS):
+            if not req.acknowledged_playing:
+                req.acknowledged_playing = True
+                self.response_playing.set()
+                self._history.record_spoken_chunk(
+                    req.chunk.turn_id,
+                    req.chunk.turn_revision,
+                    req.chunk.cancel_generation,
+                    req.chunk.text,
+                )
+
+        if event in _TERMINAL_TTS_EVENTS:
+            if event in {"done", "finished", "completed"} and not req.acknowledged_playing:
+                req.acknowledged_playing = True
+                self._history.record_spoken_chunk(
+                    req.chunk.turn_id,
+                    req.chunk.turn_revision,
+                    req.chunk.cancel_generation,
+                    req.chunk.text,
+                )
+            return True
+
+        return False
+
+    def serve_response(
+        self,
+        first_item: TTSChunk | EndOfResponse,
+        *,
+        queue_in: Queue[Any],
+        cancel_scope: CancelScope,
+        speculative_turns: SpeculativeTurnTracker,
+        stop_event: threading.Event,
+        on_turn_complete: Callable[[str, str, float], None] | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> Any | None:
+        """Consume one full LLM response (TTSChunks + EndOfResponse), multiplexing up to lookahead_chunks.
+
+        Returns any deferred control sentinel (SESSION_END / PIPELINE_END) OR any non-stale
+        item belonging to a newer turn encountered while reading/draining, so newer turns are
+        never dropped. Guarantees response_playing is cleared in finally on every exit path.
+        """
+        turn_id = first_item.turn_id
+        turn_rev = first_item.turn_revision
+        gen = first_item.cancel_generation
+
+        def is_aborted() -> bool:
+            return (
+                stop_event.is_set()
+                or cancel_scope.is_stale(gen)
+                or not speculative_turns.is_latest(turn_id, turn_rev)
+            )
+
+        def is_same_response(item: TTSChunk | EndOfResponse) -> bool:
+            return (
+                item.cancel_generation == gen
+                and item.turn_id == turn_id
+                and item.turn_revision == turn_rev
+            )
+
+        def is_valid_newer_item(item: TTSChunk | EndOfResponse) -> bool:
+            return (
+                not stop_event.is_set()
+                and not cancel_scope.is_stale(item.cancel_generation)
+                and speculative_turns.is_latest(item.turn_id, item.turn_revision)
+            )
+
+        pending_chunks: deque[TTSChunk] = deque()
+        end_item: EndOfResponse | None = None
+        deferred_item: Any | None = None
+
+        if isinstance(first_item, TTSChunk):
+            pending_chunks.append(first_item)
+        else:
+            end_item = first_item
+
+        committed = False
+        first_audio_logged = False
+        aborted = False
+        sel = selectors.DefaultSelector()
+
+        def unregister_and_close(fd: int) -> None:
+            try:
+                sel.unregister(fd)
+            except (KeyError, ValueError):
+                pass
+            with self._active_lock:
+                req = self._active_reqs.pop(fd, None)
+            if req is not None:
+                try:
+                    req.sock.close()
+                except OSError:
+                    pass
+
+        try:
+            # Gate chunk 0 behind speculative reopen grace BEFORE sending anything to dusky_phonon.
+            if pending_chunks:
+                allowed = speculative_turns.wait_for_gate(
+                    turn_id,
+                    turn_rev,
+                    hold_for_grace=True,
+                    commit=True,
+                    should_abort=is_aborted,
+                )
+                if not allowed:
+                    aborted = True
+                else:
+                    committed = True
+
+            while not aborted:
+                # 1. Pull queued chunks / EndOfResponse from LLMWorker without dropping newer turns.
+                while end_item is None and deferred_item is None:
+                    with self._active_lock:
+                        has_active = bool(self._active_reqs)
+                    try:
+                        nxt = (
+                            queue_in.get_nowait()
+                            if (has_active or pending_chunks)
+                            else queue_in.get(timeout=0.05)
+                        )
+                    except Empty:
+                        break
+
+                    if nxt is SESSION_END or nxt == PIPELINE_END:
+                        deferred_item = nxt
+                        aborted = True
+                        break
+                    if isinstance(nxt, (TTSChunk, EndOfResponse)):
+                        if is_same_response(nxt):
+                            if isinstance(nxt, TTSChunk):
+                                pending_chunks.append(nxt)
+                            else:
+                                end_item = nxt
+                                break
+                        elif is_valid_newer_item(nxt):
+                            deferred_item = nxt
+                            aborted = True
+                            break
+
+                if aborted or is_aborted():
+                    aborted = True
+                    break
+
+                # 2. Dispatch up to lookahead_chunks concurrent speak requests.
+                lookahead = max(1, self._cfg.tts.lookahead_chunks)
+                while pending_chunks:
+                    if is_aborted():
+                        aborted = True
+                        break
+                    with self._active_lock:
+                        active_count = len(self._active_reqs)
+                        queued_chars = sum(len(r.chunk.text) for r in self._active_reqs.values())
+                    if active_count >= lookahead:
+                        break
+                    chunk = pending_chunks.popleft()
+                    req = self._open_speak_request(chunk, queued_chars)
+                    if req is None:
+                        continue
+
+                    # Close TOCTOU window: re-check abort under _active_lock before registering.
+                    raced_abort = False
+                    with self._active_lock:
+                        if is_aborted():
+                            raced_abort = True
+                        else:
+                            fd = req.sock.fileno()
+                            self._active_reqs[fd] = req
+                            sel.register(fd, selectors.EVENT_READ)
+                            self.response_playing.set()
+
+                    if raced_abort:
+                        try:
+                            req.sock.close()
+                        except OSError:
+                            pass
+                        self.stop_playback(force=True)
+                        aborted = True
+                        break
+
+                    if not first_audio_logged:
+                        first_audio_logged = True
+                        ttfa_ms = (time.perf_counter() - chunk.speech_end_at_s) * 1000.0
+                        logger.info(
+                            "TTS dispatched first chunk (turn=%s rev=%d, ttfa=%.0fms): %r",
+                            turn_id,
+                            turn_rev,
+                            ttfa_ms,
+                            chunk.text[:80],
+                        )
+                        if on_event is not None:
+                            on_event(
+                                {
+                                    "event": "tts_start",
+                                    "ts": time.time(),
+                                    "turn_id": turn_id,
+                                    "turn_revision": turn_rev,
+                                    "chunk_index": chunk.chunk_index,
+                                    "text": chunk.text,
+                                    "ttfa_ms": round(ttfa_ms, 1),
+                                }
+                            )
+
+                if aborted:
+                    break
+
+                # 3. Check completion condition.
+                with self._active_lock:
+                    active_fds = list(self._active_reqs.keys())
+                if end_item is not None and not pending_chunks and not active_fds:
+                    break
+
+                if not active_fds:
+                    continue
+
+                # 4. Poll active dusky_phonon sockets & enforce per-chunk watchdogs.
+                events = sel.select(timeout=0.05)
+                for key, _ in events:
+                    fd = int(key.fd)
+                    with self._active_lock:
+                        req = self._active_reqs.get(fd)
+                    if req is None:
+                        unregister_and_close(fd)
+                        continue
+
+                    done = False
+                    try:
+                        data = req.sock.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError as exc:
+                        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                            done = True
+                        data = b""
+
+                    if data:
+                        req.buf.extend(data)
+                        while b"\n" in req.buf:
+                            raw_line, _, rest = req.buf.partition(b"\n")
+                            req.buf = bytearray(rest)
+                            if self._handle_json_line(req, raw_line.decode("utf-8", errors="replace").strip()):
+                                done = True
+                                break
+                    elif not done:
+                        tail = req.buf.decode("utf-8", errors="replace").strip()
+                        if tail:
+                            self._handle_json_line(req, tail)
+                        done = True
+
+                    if done:
+                        unregister_and_close(fd)
+
+                now = time.monotonic()
+                with self._active_lock:
+                    expired = [fd for fd, req in self._active_reqs.items() if now >= req.deadline]
+                for fd in expired:
+                    logger.warning("dusky_phonon speak socket watchdog expired (fd=%d); closing", fd)
+                    unregister_and_close(fd)
+
+            # Drain any remaining stale items for THIS aborted response while preserving newer turns.
+            while end_item is None and deferred_item is None:
+                try:
+                    nxt = queue_in.get_nowait()
+                except Empty:
+                    break
+                if nxt is SESSION_END or nxt == PIPELINE_END:
+                    deferred_item = nxt
+                    break
+                if isinstance(nxt, (TTSChunk, EndOfResponse)):
+                    if is_same_response(nxt):
+                        if isinstance(nxt, EndOfResponse):
+                            end_item = nxt
+                            break
+                    elif is_valid_newer_item(nxt):
+                        deferred_item = nxt
+                        break
+        finally:
+            sel.close()
+            self._close_all_active()
+            # Invariant: response_playing is ALWAYS cleared when a response exits.
+            self.response_playing.clear()
+            if first_audio_logged and on_event is not None:
+                on_event(
+                    {
+                        "event": "tts_done",
+                        "ts": time.time(),
+                        "turn_id": turn_id,
+                        "turn_revision": turn_rev,
+                        "cancelled": bool(aborted or (end_item is not None and end_item.cancelled)),
+                    }
+                )
+
+            if aborted or (end_item is not None and (end_item.cancelled or end_item.error)):
+                pair = self._history.abort_turn(
+                    turn_id,
+                    turn_rev,
+                    gen,
+                    keep_interrupted_prefix=self._cfg.generation.keep_interrupted_prefix,
+                )
+                if pair is not None and on_turn_complete is not None:
+                    on_turn_complete(pair[0], pair[1], time.time())
+            else:
+                full_text = end_item.full_text if end_item is not None else ""
+                pair = self._history.commit_turn(turn_id, turn_rev, gen, full_text)
+                if pair is not None and on_turn_complete is not None:
+                    on_turn_complete(pair[0], pair[1], time.time())
+
+            if committed:
+                speculative_turns.close(turn_id, turn_rev)
+
+        return deferred_item
+
+
+def unload_phonon() -> dict[str, Any]:
+    """Unload dusky_phonon ONLY if its service is currently active (never wakes stopped socket unit)."""
+    active = False
+    if shutil.which("systemctl"):
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "dusky_phonon.service"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+            check=False,
+        )
+        active = res.returncode == 0
+    if not active:
+        return {"ok": True, "event": "already_unloaded"}
+    try:
+        return PhononTTSClient._send_oneshot({"cmd": "unload"}, timeout=10.0)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}

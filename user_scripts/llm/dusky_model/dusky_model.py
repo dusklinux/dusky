@@ -1,0 +1,697 @@
+#!/usr/bin/env python3
+"""Lightweight stdlib-only CLI trigger & controller for dusky_model (Python 3.15+).
+
+Uses a non-blocking O_RDONLY flock probe on daemon.lock so read-only/stop/config commands
+never wake a socket-activated idle daemon or dGPU.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Resolve sibling modules even when invoked via ~/.local/bin/dusky_model symlink.
+_APP_DIR = Path(__file__).resolve().parent
+if str(_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(_APP_DIR))
+
+from backends import unload_granite, unload_phonon
+from config import (
+    config_path,
+    control_socket_path,
+    daemon_lock_path,
+    detect_cpu_topology,
+    detect_gpus,
+    detect_pipewire_sources,
+    gpu_runtime_status,
+    llama_log_path,
+    load_config,
+    match_gpu,
+    resolve_llama_backend,
+    runtime_log_path,
+    update_config_values,
+    verify_gguf_file,
+)
+
+
+# === Zero-Wake Liveness Probe & Socket RPC ===
+
+
+def probe_running_daemon() -> tuple[bool, int | None]:
+    """Check if daemon.py is live WITHOUT touching control.sock (never triggers socket activation)."""
+    lock_file = daemon_lock_path()
+    if not lock_file.exists():
+        return False, None
+    try:
+        fd = os.open(lock_file, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False, None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                raw = os.pread(fd, 32, 0).decode("ascii", errors="replace").strip()
+                pid = int(raw) if raw.isdigit() else None
+            except OSError:
+                pid = None
+            return True, pid
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False, None
+    finally:
+        os.close(fd)
+
+
+def _spawn_standalone_daemon(cfg_file: Path) -> None:
+    """Fallback launcher when systemd user socket activation is unavailable."""
+    sock_file = control_socket_path()
+    sock_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+    env.pop("NOTIFY_SOCKET", None)
+    env.pop("LISTEN_PID", None)
+    env.pop("LISTEN_FDS", None)
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            "-X",
+            "utf8",
+            "-u",
+            str(_APP_DIR / "daemon.py"),
+            "--config",
+            str(cfg_file),
+            "--socket",
+            str(sock_file),
+        ],
+        cwd=str(_APP_DIR),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        running, _ = probe_running_daemon()
+        if running and sock_file.exists():
+            return
+        time.sleep(0.03)
+    raise TimeoutError(f"Standalone daemon failed to become ready (see {runtime_log_path()})")
+
+
+def send_rpc(
+    payload: dict[str, Any],
+    *,
+    cfg_file: Path,
+    wake: bool,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    sock_path = control_socket_path()
+    raw = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+
+    def _connect_and_exchange() -> dict[str, Any]:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as sock:
+            sock.settimeout(timeout)
+            sock.connect(str(sock_path))
+            sock.sendall(raw)
+            buf = bytearray()
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if b"\n" in chunk:
+                    break
+        line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            raise RuntimeError("Daemon closed control socket without a reply")
+        parsed = json.loads(line)
+        if not isinstance(parsed, dict):
+            raise ValueError("Daemon reply must be a JSON object")
+        return parsed
+
+    try:
+        return _connect_and_exchange()
+    except (FileNotFoundError, ConnectionRefusedError):
+        if not wake:
+            raise
+        if shutil.which("systemctl") and os.environ.get("XDG_RUNTIME_DIR"):
+            subprocess.run(
+                ["systemctl", "--user", "start", "dusky_model.socket"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+                check=False,
+            )
+            try:
+                return _connect_and_exchange()
+            except (FileNotFoundError, ConnectionRefusedError):
+                pass
+        _spawn_standalone_daemon(cfg_file)
+        return _connect_and_exchange()
+
+
+def _offline_status(cfg_file: Path) -> dict[str, Any]:
+    cfg = load_config(cfg_file)
+    gpus = detect_gpus()
+    target = resolve_llama_backend(cfg, gpus=gpus)
+    gpu_info = target.get("gpu")
+    return {
+        "ok": True,
+        "running": False,
+        "pid": None,
+        "state": "idle",
+        "config_path": str(cfg_file),
+        "vad_engine": cfg.vad.engine,
+        "duplex_mode": cfg.audio.duplex_mode,
+        "playing": False,
+        "turn_count": 0,
+        "llama": {
+            "running": False,
+            "ready": False,
+            "pid": None,
+            "url": None,
+            "model_path": cfg.model.path,
+            "configured_backend": cfg.llama.backend,
+            "resolved_backend": target["backend"],
+            "accelerator": target.get("accelerator", "cpu"),
+            "gpu_pci_id": gpu_info["pci_id"] if isinstance(gpu_info, dict) else None,
+            "uptime_s": 0.0,
+            "idle_remaining_s": None,
+            "gpu_runtime_status": gpu_runtime_status(gpus),
+        },
+        "gpu_runtime_status": gpu_runtime_status(gpus),
+    }
+
+
+def _print_result(resp: dict[str, Any], *, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps(resp, indent=2))
+    else:
+        if not resp.get("ok", True):
+            print(f"error: {resp.get('error', 'unknown error')}", file=sys.stderr)
+            return 1
+        for key, value in resp.items():
+            if key == "llama" and isinstance(value, dict):
+                if value.get("running"):
+                    llama_state = "running" if value.get("ready", True) else "starting"
+                else:
+                    llama_state = "stopped"
+                print(
+                    f"{'llama':22}: {llama_state} "
+                    f"[{value.get('resolved_backend')}/{value.get('accelerator')}] "
+                    f"model={Path(value['model_path']).name if value.get('model_path') else '(unset)'}"
+                )
+                if value.get("url"):
+                    print(f"{'llama_url':22}: {value['url']} (pid={value.get('pid')})")
+                if value.get("idle_remaining_s") is not None:
+                    print(f"{'llama_idle_remaining':22}: {value['idle_remaining_s']}s")
+            else:
+                print(f"{key:22}: {value}")
+    return 0 if resp.get("ok") else 1
+
+
+def _cmd_devices(cfg_file: Path, *, as_json: bool) -> int:
+    cfg = load_config(cfg_file)
+    gpus = detect_gpus()
+    target = resolve_llama_backend(cfg, gpus=gpus)
+    topo = detect_cpu_topology()
+    pw = detect_pipewire_sources()
+
+    payload = {
+        "ok": True,
+        "configured_backend": cfg.llama.backend,
+        "configured_gpu_device": cfg.llama.gpu_device,
+        "resolved": target,
+        "gpus": gpus,
+        "cpu_topology": {
+            "logical_count": topo.logical_count,
+            "hybrid_pcores": topo.hybrid_pcores,
+            "decode_threads": topo.decode_threads,
+            "decode_mask": topo.decode_mask,
+            "prefill_threads": topo.prefill_threads,
+            "prefill_mask": topo.prefill_mask,
+        },
+        "pipewire": pw,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"Configured : backend={cfg.llama.backend}  gpu_device={cfg.llama.gpu_device}")
+    print(f"Resolved   : {target['backend']} ({target['reason']})")
+    print(
+        f"CPU        : {topo.logical_count} logical | decode={topo.decode_threads}t ({topo.decode_mask}) "
+        f"| prefill={topo.prefill_threads}t ({topo.prefill_mask}) | hybrid_pcores={topo.hybrid_pcores}"
+    )
+    print("\nGPUs (passive sysfs, zero dGPU wake):")
+    if not gpus:
+        print("  (none detected)")
+    else:
+        print(f"  {'PCI ID':10} {'TYPE':5} {'VENDOR':8} {'DRIVER':10} {'POWER':11} {'CUDA':5} {'VK':4} {'VRAM'}")
+        for g in gpus:
+            vram = f"{g['vram_mib']} MiB" if g["vram_mib"] else "-"
+            print(
+                f"  {g['pci_id']:10} {g['device_type']:5} {g['vendor']:8} {g['driver'] or '-':10} "
+                f"{g['runtime_status']:11} {'yes' if g['cuda_capable'] else 'no':5} "
+                f"{'yes' if g['vulkan_capable'] else 'no':4} {vram}"
+            )
+    print("\nPipeWire capture sources:")
+    print(f"  AEC pair ready: {'yes (' + str(pw['aec_source']) + ')' if pw['aec_pair_ready'] else 'no'}")
+    for src in pw["sources"]:
+        print(f"  [{src['id']}] {src['name']} — {src['description']}")
+    return 0
+
+
+def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) -> int:
+    """Attach to daemon's NDJSON subscribe stream and render live mic, STT, LLM, and TTS feedback."""
+    is_tty = sys.stdout.isatty() and not as_json
+    sock_path = control_socket_path()
+    waited_notice = False
+
+    try:
+        while True:
+            running, _ = probe_running_daemon()
+            if not running or not sock_path.exists():
+                if stop_on_exit:
+                    return 0
+                if not waited_notice and not as_json:
+                    print("Waiting for dusky_model daemon... (Ctrl+C to exit)", file=sys.stderr, flush=True)
+                    waited_notice = True
+                time.sleep(0.25)
+                continue
+
+            waited_notice = False
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+            try:
+                sock.settimeout(5.0)
+                sock.connect(str(sock_path))
+                sock.sendall(b'{"cmd":"subscribe"}\n')
+                sock.settimeout(0.5)
+            except OSError:
+                sock.close()
+                time.sleep(0.25)
+                continue
+
+            status_visible = False
+            streaming_llm = False
+            tts_playing = False
+            seen_active = False
+            cur_state = "active"
+            cur_phase = "listening"
+            buf = bytearray()
+
+            def idle_phase() -> str:
+                if cur_state == "paused":
+                    return "paused"
+                if cur_state != "active":
+                    return "idle"
+                return "speaking" if tts_playing else "listening"
+
+            def clear_status() -> None:
+                nonlocal status_visible
+                if is_tty and status_visible:
+                    sys.stdout.write("\r\033[K")
+                    sys.stdout.flush()
+                    status_visible = False
+
+            def draw_status(line: str) -> None:
+                nonlocal status_visible
+                if is_tty and not streaming_llm:
+                    sys.stdout.write(f"\r\033[K{line}")
+                    sys.stdout.flush()
+                    status_visible = True
+
+            try:
+                while True:
+                    try:
+                        chunk = sock.recv(4096)
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    while b"\n" in buf:
+                        raw_line, _, rest = buf.partition(b"\n")
+                        buf = bytearray(rest)
+                        text_line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not text_line:
+                            continue
+                        if as_json:
+                            print(text_line, flush=True)
+                            if stop_on_exit:
+                                try:
+                                    ev_j = json.loads(text_line)
+                                    if ev_j.get("event") == "state":
+                                        st = str(ev_j.get("state") or "idle")
+                                        if st in {"active", "paused"}:
+                                            seen_active = True
+                                        elif seen_active and st == "idle":
+                                            return 0
+                                except ValueError:
+                                    pass
+                            continue
+                        try:
+                            ev = json.loads(text_line)
+                        except ValueError:
+                            continue
+                        kind = ev.get("event")
+
+                        if kind == "state":
+                            cur_state = str(ev.get("state") or "idle")
+                            tts_playing = bool(ev.get("playing", False))
+                            if cur_state in {"active", "paused"}:
+                                seen_active = True
+                            cur_phase = idle_phase()
+                            clear_status()
+                            vad_name = ev.get("vad_engine", "auto")
+                            llama_info = ev.get("llama") or {}
+                            model_name = Path(llama_info["model_path"]).name if llama_info.get("model_path") else "unset"
+                            print(
+                                f"[{cur_state}] vad={vad_name} model={model_name} "
+                                f"(Ctrl+C to {'stop' if stop_on_exit else 'detach'})",
+                                flush=True,
+                            )
+                            if stop_on_exit and seen_active and cur_state == "idle":
+                                return 0
+                        elif kind == "mic_level":
+                            db = float(ev.get("db", -70.0))
+                            prob = float(ev.get("prob", 0.0))
+                            triggered = bool(ev.get("triggered"))
+                            playing = bool(ev.get("playing")) or tts_playing
+                            norm = max(0.0, min(1.0, (db + 65.0) / 50.0))
+                            filled = int(round(norm * 10))
+                            bar = "█" * filled + "░" * (10 - filled)
+                            label = "SPEAKING" if triggered else ("PLAYING" if playing else cur_phase)
+                            draw_status(f"[{label:12}] mic [{bar}] {db:5.1f} dB  vad={prob:.2f}")
+                        elif kind == "vad_speech_start":
+                            cur_phase = "speaking"
+                            if ev.get("barge_in"):
+                                tts_playing = False
+                                if streaming_llm:
+                                    sys.stdout.write(" [interrupted]\n")
+                                    sys.stdout.flush()
+                                    streaming_llm = False
+                                clear_status()
+                                print("⚡ Barge-in detected", flush=True)
+                            else:
+                                draw_status("[SPEAKING    ] listening...")
+                        elif kind == "vad_speech_cancelled":
+                            cur_phase = idle_phase()
+                            draw_status(f"[{cur_phase:12}] ready")
+                        elif kind == "stt_start":
+                            cur_phase = "transcribing"
+                            draw_status("[transcribing] running dusky_granite...")
+                        elif kind == "stt_empty":
+                            cur_phase = idle_phase()
+                            draw_status(f"[{cur_phase:12}] (no speech recognized)")
+                        elif kind == "stt_aborted":
+                            if not streaming_llm:
+                                cur_phase = idle_phase()
+                                draw_status(f"[{cur_phase:12}] ready")
+                        elif kind == "stt_done":
+                            cur_phase = "thinking"
+                            clear_status()
+                            ms = ev.get("elapsed_ms", 0)
+                            print(f"\nYou ({ms:.0f}ms): {ev.get('text', '')}", flush=True)
+                        elif kind == "llm_start":
+                            clear_status()
+                            sys.stdout.write("Assistant: ")
+                            sys.stdout.flush()
+                            streaming_llm = True
+                        elif kind == "llm_delta":
+                            if not streaming_llm:
+                                clear_status()
+                                sys.stdout.write("Assistant: ")
+                                streaming_llm = True
+                            sys.stdout.write(str(ev.get("text", "")))
+                            sys.stdout.flush()
+                        elif kind == "llm_done":
+                            if streaming_llm:
+                                if ev.get("cancelled"):
+                                    sys.stdout.write(" [interrupted]")
+                                sys.stdout.write("\n")
+                                sys.stdout.flush()
+                                streaming_llm = False
+                            cur_phase = idle_phase()
+                        elif kind == "tts_start":
+                            tts_playing = True
+                            cur_phase = "speaking"
+                            ttfa = ev.get("ttfa_ms", 0)
+                            draw_status(f"[PLAYING     ] ♪ Speaking (TTFA {ttfa:.0f}ms)...")
+                        elif kind == "tts_done":
+                            tts_playing = False
+                            cur_phase = idle_phase()
+                            draw_status(f"[{cur_phase:12}] ready")
+                        elif kind == "barge_in" and ev.get("manual"):
+                            tts_playing = False
+                            if streaming_llm:
+                                sys.stdout.write(" [interrupted]\n")
+                                sys.stdout.flush()
+                                streaming_llm = False
+                            clear_status()
+                            cur_phase = idle_phase()
+                            print("⚡ Manual interrupt", flush=True)
+                        elif kind == "error":
+                            if streaming_llm:
+                                sys.stdout.write("\n")
+                                streaming_llm = False
+                            clear_status()
+                            cur_phase = idle_phase()
+                            print(
+                                f"[error:{ev.get('stage', 'daemon')}] {ev.get('message', '')}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+            finally:
+                clear_status()
+                if streaming_llm:
+                    sys.stdout.write("\n")
+                    sys.stdout.flush()
+                sock.close()
+
+            if stop_on_exit:
+                return 0
+            if not as_json:
+                print("[disconnected from daemon]", file=sys.stderr, flush=True)
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        if is_tty:
+            sys.stdout.write("\r\033[K")
+            sys.stdout.flush()
+        if stop_on_exit:
+            running, _ = probe_running_daemon()
+            if running:
+                try:
+                    send_rpc({"cmd": "stop"}, cfg_file=cfg_file, wake=False)
+                except OSError:
+                    pass
+            if not as_json:
+                print("\nVoice session stopped (llama-server stays warm until idle timeout).", file=sys.stderr)
+        elif not as_json:
+            print("\nDetached (voice session still running; run 'dusky_model stop' to end).", file=sys.stderr)
+        return 0
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    root_common = argparse.ArgumentParser(add_help=False)
+    root_common.add_argument("--config", type=Path, default=None, help="Path to config.toml")
+    root_common.add_argument("--json", action="store_true", help="Emit structured JSON output")
+
+    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="Path to config.toml")
+    sub_common.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit structured JSON output")
+
+    ap = argparse.ArgumentParser(
+        prog="dusky_model",
+        parents=[root_common],
+        description="Dusky Model — Local Arch/Hyprland voice-to-voice orchestrator controller",
+    )
+    sub = ap.add_subparsers(dest="command")
+
+    p_toggle = sub.add_parser("toggle", parents=[sub_common], help="Start or stop a voice session (default hotkey action)")
+    p_toggle.add_argument("-w", "--watch", action="store_true", help="Attach live terminal view when starting")
+
+    p_start = sub.add_parser("start", parents=[sub_common], help="Start a voice conversation session")
+    p_start.add_argument("-w", "--watch", action="store_true", help="Attach live terminal view after starting")
+
+    sub.add_parser("watch", parents=[sub_common], help="Stream live mic/VAD/STT/LLM/TTS feedback in terminal")
+    sub.add_parser("chat", parents=[sub_common], help="Start voice session with live terminal view (Ctrl+C stops session)")
+    sub.add_parser("stop", parents=[sub_common], help="Stop the active voice session (zero-wake when idle)")
+    sub.add_parser("pause", parents=[sub_common], help="Pause or resume microphone capture")
+    sub.add_parser("interrupt", parents=[sub_common], help="Manual barge-in: abort LLM and flush TTS")
+    sub.add_parser("reset", parents=[sub_common], help="Clear conversation history for the current session")
+    sub.add_parser("status", parents=[sub_common], help="Show daemon, llama-server, and dGPU status (zero-wake)")
+    sub.add_parser("reload", parents=[sub_common], help="Reload config.toml (zero-wake no-op when stopped)")
+    sub.add_parser("devices", parents=[sub_common], help="Show passive GPU D3 state, CPU topology, and PipeWire sources")
+
+    p_backend = sub.add_parser("backend", parents=[sub_common], help="Switch llama-server backend (auto | gpu | cpu)")
+    p_backend.add_argument("mode", choices=("auto", "gpu", "cpu"))
+    p_backend.add_argument("--gpu-device", default=None, help="Optional PCI ID or vendor filter (e.g. 01:00.0, nvidia)")
+
+    p_model = sub.add_parser("model", parents=[sub_common], help="Validate and switch active GGUF model")
+    p_model.add_argument("path", type=Path, help="Path to GGUF model file")
+
+    p_unload = sub.add_parser("unload", parents=[sub_common], help="Stop session and immediately evict llama-server VRAM")
+    p_unload.add_argument(
+        "--all",
+        action="store_true",
+        help="Also unload dusky_granite (STT) and active dusky_phonon (TTS)",
+    )
+
+    p_logs = sub.add_parser("logs", parents=[sub_common], help="Follow runtime logs (tail -F)")
+    p_logs.add_argument("--llama", action="store_true", help="Follow llama-server.log instead of runtime.log")
+
+    p_update = sub.add_parser("update", parents=[sub_common], help="Run setup.sh to check/rebuild latest llama.cpp")
+    p_update.add_argument("setup_args", nargs=argparse.REMAINDER, help="Arguments forwarded to setup.sh")
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = _build_parser()
+    args = ap.parse_args(argv)
+    cmd = args.command or "toggle"
+    cfg_file = config_path(args.config)
+    as_json = bool(args.json)
+
+    if cmd == "devices":
+        return _cmd_devices(cfg_file, as_json=as_json)
+
+    if cmd == "logs":
+        log_file = llama_log_path() if args.llama else runtime_log_path()
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.touch(exist_ok=True)
+        os.execvp("tail", ["tail", "-n", "50", "-F", str(log_file)])
+
+    if cmd == "update":
+        setup_script = _APP_DIR / "setup.sh"
+        if not setup_script.is_file():
+            print(f"setup.sh not found at {setup_script}", file=sys.stderr)
+            return 1
+        os.execv(str(setup_script), [str(setup_script), *args.setup_args])
+
+    running, _pid = probe_running_daemon()
+
+    if cmd == "status":
+        if not running:
+            return _print_result(_offline_status(cfg_file), as_json=as_json)
+        return _print_result(send_rpc({"cmd": "status"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+
+    if cmd == "watch":
+        return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=False)
+
+    if cmd == "chat":
+        resp = send_rpc({"cmd": "start"}, cfg_file=cfg_file, wake=True)
+        if not resp.get("ok"):
+            return _print_result(resp, as_json=as_json)
+        return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=True)
+
+    if cmd in {"toggle", "start"}:
+        resp = send_rpc({"cmd": cmd}, cfg_file=cfg_file, wake=True)
+        if not resp.get("ok"):
+            return _print_result(resp, as_json=as_json)
+        if getattr(args, "watch", False) and resp.get("state") in {"active", "paused"}:
+            return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=False)
+        rc = _print_result(resp, as_json=as_json)
+        if cmd == "start" and not as_json and sys.stdout.isatty():
+            print("Tip: run 'dusky_model watch' (or 'dusky_model chat') for live mic/transcript feedback.")
+        return rc
+
+    if cmd == "stop":
+        if not running:
+            return _print_result({**_offline_status(cfg_file), "event": "already_stopped"}, as_json=as_json)
+        return _print_result(send_rpc({"cmd": "stop"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+
+    if cmd == "pause":
+        if not running:
+            return _print_result({"ok": False, "error": "No active voice session", "state": "idle"}, as_json=as_json)
+        return _print_result(send_rpc({"cmd": "pause"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+
+    if cmd in {"interrupt", "reset"}:
+        if not running:
+            return _print_result({**_offline_status(cfg_file), "event": "not_running"}, as_json=as_json)
+        return _print_result(send_rpc({"cmd": cmd}, cfg_file=cfg_file, wake=False), as_json=as_json)
+
+    if cmd == "reload":
+        load_config(cfg_file)
+        if not running:
+            return _print_result({**_offline_status(cfg_file), "event": "config_validated_idle"}, as_json=as_json)
+        return _print_result(send_rpc({"cmd": "reload"}, cfg_file=cfg_file, wake=False), as_json=as_json)
+
+    if cmd == "backend":
+        gpu_dev = args.gpu_device
+        if gpu_dev is not None and gpu_dev.lower() != "auto":
+            gpus = detect_gpus()
+            matched = match_gpu(gpus, gpu_dev)
+            if matched is None:
+                return _print_result(
+                    {
+                        "ok": False,
+                        "error": f"No GPU matched {gpu_dev!r}",
+                        "available_gpus": [f"{g['pci_id']} ({g['vendor']} {g['device_type']})" for g in gpus],
+                    },
+                    as_json=as_json,
+                )
+            gpu_dev = matched["pci_id"]
+
+        if running:
+            payload: dict[str, Any] = {"cmd": "set_backend", "backend": args.mode}
+            if gpu_dev is not None:
+                payload["gpu_device"] = gpu_dev
+            return _print_result(send_rpc(payload, cfg_file=cfg_file, wake=False), as_json=as_json)
+
+        updates: dict[tuple[str, str], Any] = {("llama", "backend"): args.mode}
+        if gpu_dev is not None:
+            updates[("llama", "gpu_device")] = gpu_dev
+        elif args.mode == "auto":
+            updates[("llama", "gpu_device")] = "auto"
+        update_config_values(updates, path=cfg_file)
+        return _print_result({**_offline_status(cfg_file), "event": "backend_updated_offline"}, as_json=as_json)
+
+    if cmd == "model":
+        resolved = verify_gguf_file(args.path, "GGUF model")
+        if running:
+            return _print_result(
+                send_rpc({"cmd": "set_model", "path": str(resolved)}, cfg_file=cfg_file, wake=False),
+                as_json=as_json,
+            )
+        update_config_values({("model", "path"): str(resolved)}, path=cfg_file)
+        return _print_result(
+            {**_offline_status(cfg_file), "event": "model_updated_offline", "model_path": str(resolved)},
+            as_json=as_json,
+        )
+
+    if cmd == "unload":
+        if running:
+            resp = send_rpc({"cmd": "unload"}, cfg_file=cfg_file, wake=False)
+        else:
+            resp = {**_offline_status(cfg_file), "event": "already_unloaded", "llama_evicted": False}
+        if args.all:
+            cfg = load_config(cfg_file)
+            resp["dusky_granite"] = unload_granite(cfg.stt.trigger_bin)
+            resp["dusky_phonon"] = unload_phonon()
+        return _print_result(resp, as_json=as_json)
+
+    ap.error(f"Unhandled command: {cmd}")
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        print(f"dusky_model: {exc}", file=sys.stderr)
+        sys.exit(1)
