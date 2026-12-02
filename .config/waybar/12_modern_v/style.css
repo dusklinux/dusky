@@ -34,7 +34,9 @@
     font-family: "JetBrainsMono Nerd Font", "JetBrains Mono NF", "JetBrains Mono", "Symbols Nerd Font", sans-serif;
     font-size: 13px;
     font-weight: bold;
+    min-width: 0;
     min-height: 0;
+    padding: 0;
     border: none;
     border-radius: 0;
     margin: 0;
@@ -49,11 +51,12 @@ window#waybar {
     color: @on_surface;
 }
 
-/* Force all Waybar v0.16.0 custom module labels inside horizontal boxes to span
- * the full 29px inner capsule width (31px bar width - 2px horizontal margin). */
+/* Waybar v0.16.0 AIconLabel (custom-* modules) packs label_ inside a horizontal
+ * Gtk::Box with expand=false, so labels shrink to natural width and left-align
+ * unless forced to span the 24px inner capsule width (26px bar - 2px margin). */
 widget > box > label.module,
 box.module > label {
-    min-width: 29px;
+    min-width: 24px;
 }
 
 /* --- TOOLTIP STYLING --- */
@@ -126,7 +129,6 @@ tooltip label,
     padding: 0;
     font-size: 10px;
     color: @on_surface_variant;
-    min-width: 29px;
 }
 
 #cpu.critical,
@@ -142,8 +144,9 @@ tooltip label,
 }
 
 #workspaces button {
+    min-width: 0;
     padding: 2px 0;
-    margin: 1px 2px;
+    margin: 1px 1px;
     border-radius: 9px;
     color: @on_surface_variant;
     background: transparent;
@@ -182,10 +185,11 @@ tooltip label,
     background-color: transparent;
     color: @error;
     font-size: 16px;
+    min-width: 22px;
     margin: 6px 1px;
     /* the power glyph overflows its advance width to the right; pad the
-       right side so it lines up with the capsules above */
-    padding: 3px 3px 3px 0px;
+       right side so it lines up with the capsules above (22 + 2 + 2 = 26px) */
+    padding: 3px 2px 3px 0px;
     transition: all 0.2s ease;
 }
 
