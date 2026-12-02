@@ -34,7 +34,6 @@ winetricks = ["dxvk"]
 
 [graphics]
 gpu = "auto"
-wayland_native = true
 
 [graphics.gamescope]
 enabled = false

@@ -38,12 +38,10 @@ type = "native"
 
 [graphics]
 gpu = "auto"
-wayland_native = true
-prefer_xwayland = true  # Unity 2017 X11-only, needs XWayland — system xwayland now enabled, gamescope caused SIGSEGV/XWAYLAND sync fail
 
 [graphics.gamescope]
 enabled = false
-mode = "embedded"
+mode = "borderless"
 
 [performance]
 gamemode = true

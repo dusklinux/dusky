@@ -1,84 +1,132 @@
 # ==============================================================================
-# Master Game Runner Engine - Global Configuration
+# Master Game Runner Engine -- Global Configuration
+# Target: Arch Linux (rolling) / Kernel >= 7.3 / Wayland + Hyprland
+# Every key here can be overridden by a preset, a profile, or `--set k.v=x`.
 # ==============================================================================
 
 schema = 3
+config_patches = []
 
 [runner]
-auto_mount = true
-auto_unmount_on_exit = true
-mount_timeout_s = 20.0
-use_systemd_scope = true
-scope_slice = "app-games.slice"
-inhibit_idle = true
-inhibit_sleep = true
-notifications = true
-kill_grace_s = 8.0
+auto_mount            = true
+auto_unmount_on_exit  = true
+mount_timeout_s       = 20.0
+use_systemd_scope     = true
+scope_slice           = "app-games.slice"
+inhibit_idle          = true
+inhibit_sleep         = true
+notifications         = true
+kill_grace_s          = 8.0
+enable_io_shim        = true
+shim_readonly_assets  = false
 
 [storage]
-dwarfs_cache_percent = 25
-dwarfs_workers = 0
-dwarfs_tidy_strategy = "time"
-dwarfs_tidy_interval = "5m"
-dwarfs_tidy_max_age = "10m"
-auto_clean_workdir = true
-union_backend = "fuse-overlayfs"
+dwarfs_cache_percent    = 25
+dwarfs_workers          = 0
+dwarfs_tidy_strategy    = "time"
+dwarfs_tidy_interval    = "5m"
+dwarfs_tidy_max_age     = "10m"
+dwarfs_seq_detector     = 4
+dwarfs_readahead        = "0"
+dwarfs_preload_all      = false
+dwarfs_preload_category = ""
+dwarfs_block_allocator  = "mmap"
+auto_clean_workdir      = true
 
 [graphics]
-gpu = "auto"
-prefer_xwayland = false
-gl_threaded = true
-vsync = "default"
-hdr = false
-shader_cache = true
+gpu                  = "auto"
+vulkan_icd           = "auto"
+radv_perftest        = ""
+raytracing           = false
+hdr                  = false
+gl_threaded          = true
+vsync                = "default"
+shader_cache         = true
 shader_cache_size_gb = 12
 
 [graphics.gamescope]
-enabled = false
-backend = "wayland"
-mode = "borderless"
-width = 0
-height = 0
-output_width = 0
-output_height = 0
-refresh_rate = 0
-fsr_sharpness = 5
-adaptive_sync = false
-immediate_flips = false
-realtime = true
-hdr = false
-expose_wayland = true
-mangoapp = true
-extra_args = []
+enabled           = false
+backend           = "wayland"
+mode              = "borderless"
+width             = 0
+height            = 0
+output_width      = 0
+output_height     = 0
+refresh_rate      = 0
+unfocused_refresh = 0
+scaler            = ""
+filter            = ""
+fsr_sharpness     = 5
+adaptive_sync     = false
+immediate_flips   = false
+force_grab_cursor = false
+grab_keyboard     = false
+realtime          = true
+hdr               = false
+hdr_itm           = false
+mangoapp          = true
+extra_args        = []
 
 [performance]
-gamemode = true
-mangohud = false
-fps_limit = 0
-cpu_affinity = ""
+gamemode          = true
+mangohud          = false
+mangohud_preset   = ""
+fps_limit         = 0
+cpu_affinity      = ""
+scope_cpu_weight  = 0
+scope_io_weight   = 0
+scope_memory_high = ""
 
 [audio]
-driver = "pipewire"
-quantum = 1024
-rate = 48000
-openal_driver = ""  # let bundled OpenAL choose a supported client
+driver        = "pipewire"
+quantum       = 1024
+rate          = 48000
+openal_driver = ""
+
+[input]
+sdl_gamecontrollerconfig = ""
+raw_input                = true
+
+[runtime]
+type = "native"
 
 [runtime.wine]
-wine_binary = "wine"
-arch = "win64"
-sync_mode = "auto"
+wine_binary         = "wine"
+arch                = "win64"
+prefix_dir          = "prefix"
+sync_mode           = "auto"
+debug               = "-all"
 large_address_aware = true
-dxvk = true
-vkd3d = true
-dxvk_nvapi = false
+dxvk                = true
+vkd3d               = true
+vkd3d_config        = ""
+dxvk_nvapi          = false
+hide_wine           = false
+reprovision         = false
 disable_menubuilder = true
-debug = "fixme-all"
-dll_overrides = { "winemenubuilder.exe" = "d", "mshtml" = "d", "dxgi" = "n,b", "d3d11" = "n,b", "d3d12" = "n,b", "d3d9" = "n,b" }
+dll_overrides       = { "winemenubuilder.exe" = "", "mscoree" = "", "mshtml" = "" }
+redistributables    = []
+winetricks          = []
+
+[runtime.umu]
+game_id     = ""
+store       = "none"
+proton      = "GE-Proton"
+verb        = "waitforexitandrun"
+protonfixes = true
 
 [sandbox]
-enabled = false
+enabled      = false
+sandbox_home = ""
 isolate_home = true
-bind_gpu = true
-bind_audio = true
+bind_gpu     = true
+bind_audio   = true
 bind_wayland = true
 bind_network = false
+
+[hooks]
+pre_mount    = []
+post_mount   = []
+pre_launch   = []
+post_launch  = []
+post_unmount = []

@@ -37,8 +37,6 @@ type = "native"
 
 [graphics]
 gpu = "auto"
-wayland_native = true
-prefer_xwayland = true
 
 [graphics.gamescope]
 enabled = false
@@ -53,3 +51,4 @@ pre_launch = ["bash -c 'if [ ! -f \"$HOME/.local/lib32/libmeminfo_fix32.so\" ]; 
 
 [env]
 LD_PRELOAD = "$HOME/.local/lib32/libmeminfo_fix32.so"
+SDL_DYNAMIC_API = "/usr/$LIB/libSDL2-2.0.so.0"

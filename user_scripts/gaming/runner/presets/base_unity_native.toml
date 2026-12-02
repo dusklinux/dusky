@@ -1,6 +1,6 @@
 # ==============================================================================
 # Base Unity Native Linux Preset
-# Optimized for Unity Engine titles on modern Linux / Wayland.
+# Optimized for native Linux Unity Engine titles on Wayland / Hyprland.
 # ==============================================================================
 
 extends = "base_native"
@@ -10,6 +10,9 @@ type = "native"
 
 [graphics]
 gl_threaded = true
+
+[input]
+raw_input = true
 
 [env]
 UNITY_DISABLE_AUTOREDUCE = "1"

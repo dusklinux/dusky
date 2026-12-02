@@ -49,8 +49,6 @@ winetricks = []
 
 [graphics]
 gpu = "auto"
-wayland_native = true
-prefer_xwayland = false
 vulkan_icd = "auto"
 
 [performance]

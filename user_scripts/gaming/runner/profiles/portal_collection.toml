@@ -86,8 +86,6 @@ winetricks       = []
 # Use --set graphics.gpu=discrete to force dGPU if needed.
 gpu = "integrated"
 
-wayland_native      = true                         # Wine waylanddrv - native Wayland
-prefer_xwayland     = true                         # CRITICAL for Source 32-bit SDL2: native SDL2 has no Wayland backend, pure Wayland SEGVs without gamescope XWayland (see portal_2.toml:10)
 vulkan_icd          = "auto"                       # auto picks libGLX_nvidia for discrete, intel for integrated (master_runner.py:1042)
 gl_threaded         = true
 vsync               = "default"                    # "default" = let game/compositor decide; "off" for max FPS
@@ -111,7 +109,6 @@ adaptive_sync   = false
 immediate_flips = false
 realtime        = true
 hdr             = false
-expose_wayland  = true
 mangoapp        = true
 extra_args      = []
 
@@ -161,7 +158,6 @@ dwarfs_block_allocator  = "mmap"
 dwarfs_preload_category = ""
 dwarfs_preload_all      = false
 auto_clean_workdir      = true
-union_backend           = "fuse-overlayfs"
 
 # ------------------------------------------------------------------------------
 # 11. Runner Lifecycle & Session Safety [runner]

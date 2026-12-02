@@ -1,7 +1,7 @@
-#!/usr/bin/env python3.15
+#!/usr/bin/env python3
 """Lifecycle regression tests. RUNNER_INTEGRATION=1 enables real rootless FUSE/scope tests.
 
-Run: RUNNER_INTEGRATION=1 python3.15 -m unittest discover -s tests -v
+Run: RUNNER_INTEGRATION=1 python3 -m unittest discover -s tests -v
 Add RUNNER_WINE_INTEGRATION=1 to exercise the disposable Wine prefix as well.
 Integration tests create disposable games/prefixes and never touch installed games.
 """
@@ -168,6 +168,50 @@ class MountTransactions(unittest.TestCase):
         self.assertIn('--expand-environment=no', argv)
         self.assertIn('--unit=' + pipe.scope_unit, argv)
         self.assertTrue(pipe.scope_unit.endswith('.scope'))
+
+    def test_existing_nonempty_workdir_purged_without_owner_marker(self):
+        work = self.paths.overlay_work
+        work.mkdir(parents=True)
+        (work / 'work').mkdir()
+        (work / 'leftover').write_text('stale', encoding='utf-8')
+        r.MountEngine._purge_workdir(work)
+        self.assertEqual(list(work.iterdir()), [])
+
+    def test_cgroup_pids_reads_each_procs_file_once(self):
+        cg = Path(self.temp.name) / 'cg'
+        sub = cg / 'child'
+        sub.mkdir(parents=True)
+        (cg / 'cgroup.procs').write_text('100\n200\n', encoding='utf-8')
+        (sub / 'cgroup.procs').write_text('300\n', encoding='utf-8')
+        seen: list[Path] = []
+        orig = r.read_text
+        def spy(path, limit=1 << 20):
+            seen.append(Path(path))
+            return orig(path, limit)
+        with patch.object(r, 'read_text', side_effect=spy):
+            self.assertEqual(r.cgroup_pids(cg), [100, 200, 300])
+        self.assertEqual(len(seen), len(set(seen)))
+
+    def test_logind_inhibitor_closes_bus_immediately_and_keeps_fd(self):
+        rfd, wfd = os.pipe()
+        self.addCleanup(lambda: os.close(wfd))
+        closed_bus = []
+        class FakeConn:
+            def __init__(self, _addr):
+                pass
+            def call(self, *a, **kw):
+                return (rfd,)
+            def close(self):
+                closed_bus.append(True)
+        inh = r.IdleInhibitor()
+        with patch.object(r, 'DBusConnection', FakeConn):
+            inh._logind('test', 'reason', True)
+        self.assertEqual(closed_bus, [True])
+        # Inhibitor fd remains open until release() closes it.
+        os.fstat(rfd)
+        inh.release()
+        with self.assertRaises(OSError):
+            os.fstat(rfd)
 
 
 class SessionResults(unittest.TestCase):

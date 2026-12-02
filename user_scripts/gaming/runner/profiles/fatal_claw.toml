@@ -44,8 +44,6 @@ d3d9 = "n,b"
 
 [graphics]
 gpu = "integrated"
-wayland_native = true
-prefer_xwayland = false
 
 [graphics.gamescope]
 enabled = false

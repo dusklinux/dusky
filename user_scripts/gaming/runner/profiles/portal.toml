@@ -25,14 +25,15 @@ type = "native"
 
 [graphics]
 gpu = "auto"
-wayland_native = true
-prefer_xwayland = true
 
 [graphics.gamescope]
 enabled = false
-mode = "embedded"
+mode = "borderless"
 
 [performance]
 gamemode = true
 mangohud = false
 fps_limit = 60
+
+[env]
+SDL_DYNAMIC_API = "/usr/$LIB/libSDL2-2.0.so.0"

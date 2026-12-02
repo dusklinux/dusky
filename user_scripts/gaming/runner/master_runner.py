@@ -1,4 +1,4 @@
-#!/usr/bin/env python3.15
+#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # ==============================================================================
 #  MASTER GAME RUNNER ENGINE
@@ -29,6 +29,7 @@ import math
 import os
 import re
 import resource
+import select
 import selectors
 lazy import shlex
 import shutil
@@ -106,12 +107,11 @@ ROOT_DIR: Final = _resolve_root()
 GLOBAL_CONFIG_PATH: Final = ROOT_DIR / "config.toml"
 PRESETS_DIR: Final = ROOT_DIR / "presets"
 PROFILES_DIR: Final = ROOT_DIR / "profiles"
-DUSKY_SETTINGS_DIR: Final = XDG_CONFIG_HOME / "dusky" / "settings" / "dusky_game_runner"
 LIB_DIR: Final = SELF_DIR / "lib"
 RUNNER_SHIM_SRC: Final = LIB_DIR / "runner_shim.c"
-RUNNER_SHIM_BIN: Final = DUSKY_SETTINGS_DIR / "runner_shim.so"
 STATE_DIR: Final = XDG_STATE_HOME / ENGINE_SLUG
 CACHE_DIR: Final = XDG_CACHE_HOME / ENGINE_SLUG
+RUNNER_SHIM_BIN: Final = CACHE_DIR / "runner_shim.so"
 RUNTIME_DIR: Final = XDG_RUNTIME_DIR / ENGINE_SLUG
 
 SYSFS_DRM: Final = Path("/sys/class/drm")
@@ -307,8 +307,8 @@ def ensure_runner_shim() -> Path | None:
         if needs_compile:
             if not have("gcc"):
                 return None
-            DUSKY_SETTINGS_DIR.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(prefix="runner_shim-", suffix=".so", dir=DUSKY_SETTINGS_DIR)
+            RUNNER_SHIM_BIN.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(prefix="runner_shim-", suffix=".so", dir=RUNNER_SHIM_BIN.parent)
             os.close(fd)
             try:
                 cmd = ["gcc", "-O3", "-fPIC", "-shared", "-Wall", "-Wextra",
@@ -431,6 +431,17 @@ class MountTable:
     def fstype(self, path: Path) -> str:
         e = self.get(path)
         return e.fstype if e else ""
+
+    def fstype_for(self, path: Path) -> str:
+        """Return the filesystem type backing `path` via longest mount-prefix match."""
+        cur = Path(os.path.realpath(str(path)))
+        while True:
+            entry = self._by_target.get(str(cur))
+            if entry is not None:
+                return entry.fstype
+            if cur.parent == cur:
+                return ""
+            cur = cur.parent
 
     def children_of(self, path: Path) -> list[MountEntry]:
         prefix = os.path.normpath(str(path)).rstrip("/") + "/"
@@ -560,7 +571,7 @@ def cgroup_kill(cg: Path) -> bool:
 
 def cgroup_pids(cg: Path) -> list[int]:
     pids: list[int] = []
-    for procs in [cg / "cgroup.procs", *cg.rglob("cgroup.procs")]:
+    for procs in cg.rglob("cgroup.procs"):
         for tok in read_text(procs, 1 << 20).split():
             with suppress(ValueError):
                 pids.append(int(tok))
@@ -1060,7 +1071,6 @@ class IdleInhibitor:
         except (DBusError, OSError, TimeoutError) as exc:
             Log.trace(f"logind unreachable: {exc}")
             return
-        self._stack.callback(conn.close)
         try:
             (fd,) = conn.call(
                 "org.freedesktop.login1", "/org/freedesktop/login1",
@@ -1070,9 +1080,11 @@ class IdleInhibitor:
         except (DBusError, OSError, TimeoutError) as exc:
             Log.trace(f"logind Inhibit refused: {exc}")
             return
+        finally:
+            conn.close()
         if isinstance(fd, int) and fd >= 0:
             os.set_inheritable(fd, False)
-            self._stack.callback(lambda: os.close(fd))
+            self._stack.callback(lambda fd_=fd: _close_fd(fd_))
             self._active.append(f"logind[{what}]")
 
     def _screensaver(self, who: str, why: str) -> None:
@@ -1104,6 +1116,11 @@ class IdleInhibitor:
     def release(self) -> None:
         self._stack.close()
         self._active.clear()
+
+
+def _close_fd(fd: int) -> None:
+    with suppress(OSError):
+        os.close(fd)
 
 
 def _uninhibit(conn: DBusConnection, dest: str, path: str, cookie: int) -> None:
@@ -1442,40 +1459,69 @@ def _atomic_write_cache(target: Path, content: str) -> None:
         raise
 
 
-def _read_cached_vulkan_devices() -> dict[tuple[int, int], tuple[str, str]]:
+def _gpu_driver_stamp(gpu: Gpu) -> str:
+    """Zero-subprocess driver fingerprint to invalidate cached Vulkan info on upgrades."""
+    if gpu.is_nvidia:
+        ver = read_first_line("/sys/module/nvidia/version")
+        if ver:
+            return f"nvidia:{ver}"
+    parts: list[str] = [gpu.driver]
+    for icd in gpu.icds(include_32bit=False) or gpu.icds():
+        with suppress(OSError):
+            parts.append(f"{icd.manifest.name}:{icd.manifest.stat().st_mtime_ns}")
+        for libdir in ("/usr/lib", "/usr/lib64"):
+            lib = Path(libdir) / icd.library
+            if lib.is_file():
+                with suppress(OSError):
+                    parts.append(f"{icd.library}:{lib.stat().st_mtime_ns}")
+                break
+    return "|".join(parts)
+
+
+def _read_cached_vulkan_devices() -> dict[tuple[int, int], tuple[str, str, str]]:
     if not VULKAN_DEVICE_CACHE.is_file():
         return {}
     try:
         doc = json.loads(VULKAN_DEVICE_CACHE.read_text(encoding="utf-8"))
-        out: dict[tuple[int, int], tuple[str, str]] = {}
+        out: dict[tuple[int, int], tuple[str, str, str]] = {}
         for k, v in doc.items():
             if ":" in k and isinstance(v, (list, tuple)) and len(v) >= 2:
                 vid_s, did_s = k.split(":", 1)
-                out[(int(vid_s, 16), int(did_s, 16))] = (str(v[0]), str(v[1]))
+                stamp = str(v[2]) if len(v) >= 3 else ""
+                out[(int(vid_s, 16), int(did_s, 16))] = (str(v[0]), str(v[1]), stamp)
         return out
     except (OSError, ValueError):
         return {}
 
 
-def _write_cached_vulkan_device(vid: int, did: int, name: str, uuid: str) -> None:
+def _write_cached_vulkan_device(vid: int, did: int, name: str, uuid: str, stamp: str) -> None:
     data = _read_cached_vulkan_devices()
-    data[(vid, did)] = (name, uuid)
-    doc = {f"{k[0]:04x}:{k[1]:04x}": [v[0], v[1]] for k, v in sorted(data.items())}
+    data[(vid, did)] = (name, uuid, stamp)
+    doc = {f"{k[0]:04x}:{k[1]:04x}": [v[0], v[1], v[2]] for k, v in sorted(data.items())}
     with suppress(OSError):
         _atomic_write_cache(VULKAN_DEVICE_CACHE, json.dumps(doc, indent=2) + "\n")
+
+
+def _log_vulkan_loader_errors(stderr_text: str) -> None:
+    """Surface genuine Vulkan loader errors while dropping noisy non-host ICD warnings."""
+    for line in stderr_text.splitlines():
+        line = line.strip()
+        if "ERROR" in line:
+            Log.debug(f"vulkaninfo: {line}")
 
 
 def resolve_gpu_vulkan_info(gpu: Gpu) -> tuple[str, str]:
     """Resolve Vulkan device name and UUID for a concrete GPU without waking suspended devices.
 
-    First checks persistent on-disk cache. If absent, runs `vulkaninfo --summary`
-    isolated strictly to this GPU's driver ICDs via `VK_DRIVER_FILES`, ensuring
-    non-targeted (e.g. sleeping dGPU) hardware is never accessed.
+    First checks persistent on-disk cache (validated against the active driver stamp).
+    If absent or stale, runs `vulkaninfo --summary` isolated strictly to this GPU's
+    driver ICDs via `VK_DRIVER_FILES`, ensuring sleeping dGPUs are never woken.
     """
     key = (gpu.vendor_id, gpu.device_id)
+    stamp = _gpu_driver_stamp(gpu)
     cached = _read_cached_vulkan_devices()
-    if key in cached:
-        return cached[key]
+    if key in cached and cached[key][2] == stamp and stamp:
+        return (cached[key][0], cached[key][1])
     if not have("vulkaninfo"):
         return ("", "")
 
@@ -1490,13 +1536,14 @@ def resolve_gpu_vulkan_info(gpu: Gpu) -> tuple[str, str]:
         env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
         env["DISABLE_LAYER_NV_PRESENT_1"] = "1"
         env["__NV_PRIME_RENDER_OFFLOAD"] = "0"
-        env["__GLX_VENDOR_LIBRARY_NAME"] = "mesa"
         for cand in ("/usr/share/glvnd/egl_vendor.d/50_mesa.json", "/etc/glvnd/egl_vendor.d/50_mesa.json"):
             if os.path.isfile(cand):
                 env["__EGL_VENDOR_LIBRARY_FILENAMES"] = cand
                 break
 
     res = run_cmd(["vulkaninfo", "--summary"], env=env, timeout=4.0)
+    if res.err:
+        _log_vulkan_loader_errors(res.err)
     if not res.ok:
         return ("", "")
 
@@ -1523,16 +1570,10 @@ def resolve_gpu_vulkan_info(gpu: Gpu) -> tuple[str, str]:
             cur_uuid = line.split("=", 1)[1].strip().replace("-", "")
 
     if cur_vid == gpu.vendor_id and cur_did == gpu.device_id and cur_name:
-        _write_cached_vulkan_device(cur_vid, cur_did, cur_name, cur_uuid)
+        _write_cached_vulkan_device(cur_vid, cur_did, cur_name, cur_uuid, stamp)
         return (cur_name, cur_uuid)
 
     return ("", "")
-
-
-@cache
-def _vulkan_devices_info() -> dict[tuple[int, int], tuple[str, str]]:
-    """Parse cached Vulkan device info or return empty dict (subprocess deprecated to protect dGPU sleep)."""
-    return _read_cached_vulkan_devices()
 
 
 @cache
@@ -1545,7 +1586,9 @@ def gpus() -> tuple[Gpu, ...]:
         model = db.get((g.vendor_id, g.device_id), "")
         if not model:
             model = f"{g.vendor_name} display {g.device_id:04x}"
-        vk_name, vk_uuid = cached_vk.get((g.vendor_id, g.device_id), ("", ""))
+        entry = cached_vk.get((g.vendor_id, g.device_id))
+        stamp = _gpu_driver_stamp(g) if entry is not None else ""
+        vk_name, vk_uuid = (entry[0], entry[1]) if (entry is not None and entry[2] == stamp and stamp) else ("", "")
         out.append(replace(g, model=model, vulkan_name=vk_name, device_uuid=vk_uuid))
     # Deterministic ordering: boot VGA first, then PCI address.
     out.sort(key=lambda g: (not g.boot_vga, g.pci_addr))
@@ -1880,13 +1923,10 @@ dwarfs_preload_all    = false
 dwarfs_preload_category = ""      # e.g. "hotness" for mkdwarfs --categorize=hotness
 dwarfs_block_allocator = "mmap"
 auto_clean_workdir    = true
-union_backend         = "fuse-overlayfs"
 
 [graphics]
 gpu                   = "auto"    # auto: primary with gamescope, otherwise discrete; explicit roles/vendors supported
-wayland_native        = true      # Wine waylanddrv pure Wayland presentation
-prefer_xwayland       = false     # pure Wayland by default
-vulkan_icd            = "auto"    # auto|nvidia|radv|intel
+vulkan_icd            = "auto"    # auto|nvidia|radv|anv|intel
 radv_perftest         = ""        # RADV debugging/tuning (e.g. sam, rt, aco)
 raytracing            = false     # DXR / raytracing via VKD3D / RADV
 hdr                   = false
@@ -1897,7 +1937,7 @@ shader_cache_size_gb  = 12
 
 [graphics.gamescope]
 enabled               = false
-backend               = "wayland" # wayland|sdl|drm|headless
+backend               = "wayland" # wayland|drm|headless
 mode                  = "borderless"  # borderless|fullscreen|windowed
 width                 = 0         # 0 -> follow output
 height                = 0
@@ -1915,7 +1955,6 @@ grab_keyboard         = false     # -g
 realtime              = true      # --rt
 hdr                   = false
 hdr_itm               = false     # --hdr-itm-enabled (SDR to HDR inverse tone mapping)
-expose_wayland        = true      # --expose-wayland to nested clients
 mangoapp              = true      # use --mangoapp instead of MANGOHUD=1 inside
 extra_args            = []
 
@@ -1984,16 +2023,33 @@ post_launch = []
 post_unmount = []
 '''
 
+@cache
+def _default_config() -> TomlDict:
+    return tomllib.loads(DEFAULT_CONFIG_TOML)
+
+
 DEFAULT_PRESETS: Final[frozendict[str, str]] = frozendict({
     "base_native": '''\
-# Native ELF game: no translation layer, Wayland-first.
+# Native ELF game: no translation layer, pure Wayland.
 [runtime]
 type = "native"
 
 [performance]
 gamemode = true
 ''',
-    "base_wine": '''\
+    "base_unity_native": '''\
+extends = "base_native"
+
+[graphics]
+gl_threaded = true
+
+[input]
+raw_input = true
+
+[env]
+UNITY_DISABLE_AUTOREDUCE = "1"
+''',
+    "base_wine_dxvk": '''\
 # Wine-Staging / DXVK baseline for Win64 titles.
 [runtime]
 type = "wine"
@@ -2001,6 +2057,7 @@ type = "wine"
 [runtime.wine]
 arch = "win64"
 sync_mode = "auto"
+large_address_aware = true
 dxvk = true
 vkd3d = true
 disable_menubuilder = true
@@ -2009,8 +2066,23 @@ dll_overrides = { "winemenubuilder.exe" = "", "mscoree" = "", "mshtml" = "" }
 [performance]
 gamemode = true
 ''',
+    "base_unreal_engine_5": '''\
+extends = "base_wine_dxvk"
+
+# UE5 hammers vm.max_map_count and benefits from a large shader cache.
+[graphics]
+shader_cache_size_gb = 24
+
+[runtime.wine]
+vkd3d = true
+vkd3d_config = "force_static_cbv"
+large_address_aware = true
+
+[performance]
+gamemode = true
+''',
     "base_proton_umu": '''\
-extends = "base_wine"
+extends = "base_wine_dxvk"
 
 # UMU (Open Wine Components) runs Proton inside the Steam Linux Runtime without
 # Steam. GAMEID/STORE drive umu-database protonfixes.
@@ -2024,29 +2096,6 @@ wine_binary = "umu-run"
 proton = "GE-Proton"
 store = "none"
 game_id = ""
-''',
-    "base_unity": '''\
-extends = "base_native"
-
-[graphics]
-gl_threaded = true
-
-[input]
-raw_input = true
-''',
-    "base_unreal5": '''\
-extends = "base_wine"
-
-# UE5 hammers vm.max_map_count and benefits from a large shader cache.
-[graphics]
-shader_cache_size_gb = 24
-
-[runtime.wine]
-vkd3d = true
-large_address_aware = true
-
-[performance]
-gamemode = true
 ''',
     "handheld_720p": '''\
 [graphics.gamescope]
@@ -2132,9 +2181,8 @@ class ProfileManager:
     @property
     def global_config(self) -> TomlDict:
         if self._global is None:
-            base = tomllib.loads(DEFAULT_CONFIG_TOML)
             user = load_toml(self.root / "config.toml")
-            self._global = deep_merge(base, user)
+            self._global = deep_merge(_default_config(), user)
         return self._global
 
     def discover_profiles(self) -> dict[str, Path]:
@@ -2244,7 +2292,7 @@ class ProfileManager:
                     raise ConfigError(f"[{pid}] {field_name} must be a string")
                 elif isinstance(expected, list) and not isinstance(value, list):
                     raise ConfigError(f"[{pid}] {field_name} must be an array")
-        check_types(cfg, tomllib.loads(DEFAULT_CONFIG_TOML))
+        check_types(cfg, _default_config())
         runtime = cfg["runtime"]["type"]
         if runtime not in ("native", "script", "wine", "proton", "umu"):
             raise ConfigError(f"[{pid}] unsupported runtime.type {runtime!r}")
@@ -2261,6 +2309,25 @@ class ProfileManager:
                 raise ConfigError(f"[{pid}] Proton/UMU requires runtime.wine.arch='win64'")
             if wine_cfg["redistributables"] or wine_cfg["winetricks"]:
                 raise ConfigError(f"[{pid}] automatic redistributables/winetricks provisioning is only supported for runtime.type='wine'; provision the UMU prefix separately")
+            if cfg["sandbox"]["enabled"]:
+                raise ConfigError(f"[{pid}] sandbox.enabled is incompatible with runtime.type={runtime!r} (UMU/Proton uses Steam pressure-vessel; use [env] HOME for save isolation)")
+        for idx, patch_entry in enumerate(cfg.get("config_patches") or []):
+            if not isinstance(patch_entry, Mapping):
+                raise ConfigError(f"[{pid}] config_patches[{idx}] must be a table")
+            if unknown_p := set(patch_entry) - {"file", "format", "set", "delete"}:
+                raise ConfigError(f"[{pid}] unknown config_patches[{idx}] key(s): {', '.join(sorted(unknown_p))}")
+            if "file" in patch_entry and not isinstance(patch_entry["file"], str):
+                raise ConfigError(f"[{pid}] config_patches[{idx}].file must be a string")
+            if "format" in patch_entry and str(patch_entry["format"]).lower() not in {"json", "ini", "cfg"}:
+                raise ConfigError(f"[{pid}] invalid config_patches[{idx}].format: {patch_entry['format']!r}")
+            if "set" in patch_entry:
+                pset = patch_entry["set"]
+                if not isinstance(pset, Mapping) or not all(isinstance(k, str) for k in pset):
+                    raise ConfigError(f"[{pid}] config_patches[{idx}].set must be a table")
+            if "delete" in patch_entry:
+                pdel = patch_entry["delete"]
+                if not isinstance(pdel, str) and not (isinstance(pdel, list) and all(isinstance(x, str) for x in pdel)):
+                    raise ConfigError(f"[{pid}] config_patches[{idx}].delete must be a string or array of strings")
         for section in ("meta", "paths", "env"):
             if section in cfg and not isinstance(cfg[section], Mapping):
                 raise ConfigError(f"[{pid}] {section} must be a table")
@@ -2291,8 +2358,8 @@ class ProfileManager:
             raise ConfigError(f"[{pid}] invalid runtime.wine.sync_mode")
         for field_name, allowed in (
             ("graphics.vsync", {"default", "on", "off"}),
-            ("graphics.gamescope.backend", {"wayland", "sdl", "drm", "headless"}),
-            ("graphics.gamescope.mode", {"borderless", "fullscreen", "windowed", "embedded", "nested"}),
+            ("graphics.gamescope.backend", {"wayland", "drm", "headless"}),
+            ("graphics.gamescope.mode", {"borderless", "fullscreen", "windowed"}),
             ("runtime.wine.arch", {"win32", "win64"}),
         ):
             node: Any = cfg
@@ -2325,7 +2392,6 @@ class ProfileManager:
             "ROOT": str(self.root),
             "HOME": str(HOME),
             "USER": os.environ.get("USER") or HOME.name,
-            "ZRAM": "/mnt/zram1",
             "XDG_DATA_HOME": str(XDG_DATA_HOME),
             "XDG_CONFIG_HOME": str(XDG_CONFIG_HOME),
             "XDG_CACHE_HOME": str(XDG_CACHE_HOME),
@@ -2334,6 +2400,8 @@ class ProfileManager:
             "STATE_DIR": str(STATE_DIR),
             "CACHE_DIR": str(CACHE_DIR),
         }
+        if zram := os.environ.get("ZRAM", "").strip():
+            base_ctx["ZRAM"] = zram
         ctx = dict(base_ctx)
         ctx["PROFILE_ID"] = pid
         ctx["GAME_ID"] = pid
@@ -2353,14 +2421,12 @@ class ProfileManager:
           when.hybrid / when.single_gpu
           when.ntsync                            -- /dev/ntsync usable
           when.hdr_output                        -- focused output reports HDR
-          when.hyprland / when.kwin
-          when.kernel_ge_7_1
+          when.hyprland / when.gamescope
         """
         when = cfg.pop("when", None)
         if not isinstance(when, Mapping):
             return cfg
         devs = gpus()
-        krel = kernel_release()
         facts = {
             "nvidia": any(g.is_nvidia for g in devs),
             "amd": any(g.is_amd for g in devs),
@@ -2370,9 +2436,6 @@ class ProfileManager:
             "ntsync": ntsync_available(),
             "hdr_output": active_output().hdr,
             "hyprland": bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")),
-            "kwin": "KDE" in (os.environ.get("XDG_CURRENT_DESKTOP") or "").upper(),
-            "wayland": bool(os.environ.get("WAYLAND_DISPLAY")),
-            "kernel_ge_7_1": krel >= (7, 1),
             "gamescope": have("gamescope"),
         }
         for key, overlay in when.items():
@@ -2635,7 +2698,9 @@ class MountEngine:
 
         bundled = paths.game_dir / "files" / "dwarfs-binary"
         argv: list[str]
-        if bundled.is_file():
+        if have("dwarfs"):
+            argv = ["dwarfs"]
+        elif bundled.is_file():
             if not os.access(bundled, os.X_OK):
                 with suppress(OSError):
                     bundled.chmod(bundled.stat().st_mode | 0o111)
@@ -2643,8 +2708,6 @@ class MountEngine:
                     Log.error(f"bundled DwarFS binary is not executable: {bundled}")
                     return None
             argv = [str(bundled), "--tool=dwarfs"]
-        elif have("dwarfs"):
-            argv = ["dwarfs"]
         else:
             return None
 
@@ -2763,8 +2826,6 @@ class MountEngine:
                 Log.error(f"cannot create {d}: {exc}")
                 return False
 
-        cls._claim_workdir(paths.overlay_work)
-
         # overlayfs requires upperdir and workdir on the SAME filesystem.
         try:
             if paths.overlay_upper.stat().st_dev != paths.overlay_work.stat().st_dev:
@@ -2787,7 +2848,7 @@ class MountEngine:
             argv = cls._dwarfs_argv(paths, storage)
             if argv is None:
                 Log.error(
-                    "no DwarFS driver: install `dwarfs` (extra/dwarfs) or ship "
+                    "no DwarFS driver: install `dwarfs-bin` / `dwarfs` from AUR or ship "
                     "files/dwarfs-binary with the game"
                 )
                 return False
@@ -2853,44 +2914,14 @@ class MountEngine:
         return ok
 
     @staticmethod
-    def _work_marker(work: Path) -> Path:
-        return work.with_name(work.name + ".master-runner-owner")
-
-    @classmethod
-    def _claim_workdir(cls, work: Path) -> None:
-        """Claim an empty work directory before it can be purged automatically."""
-        marker = cls._work_marker(work)
-        identity = str(work.resolve()) + "\n"
-        if marker.is_symlink():
-            raise ConfigError(f"symlinked workdir ownership marker: {marker}")
-        if marker.exists():
-            if marker.read_text(encoding="utf-8") != identity:
-                raise ConfigError(f"workdir ownership marker does not match {work}")
-            return
-        if any(work.iterdir()):
-            raise ConfigError(f"unclaimed overlay workdir is not empty: {work}")
-        try:
-            with open(marker, "x", encoding="utf-8") as out:
-                out.write(identity)
-                out.flush()
-                os.fsync(out.fileno())
-        except FileExistsError:
-            if marker.read_text(encoding="utf-8") != identity:
-                raise ConfigError(f"workdir ownership marker does not match {work}")
-
-    @staticmethod
     def _purge_workdir(work: Path) -> None:
         """Remove the overlay workdir contents only -- never the mount point."""
-        # The caller must never be able to turn a cleanup path into the game root.
-        # A dedicated work directory is required even for manually written profiles.
+        # resolve_paths() enforces that overlay_work lives inside game_dir,
+        # has no symlink components, does not overlap other storage dirs, and
+        # ends with 'work'. Re-verify basic invariants + mount table here.
         if not work.name.endswith("work") or work.is_symlink():
             raise ConfigError(f"unsafe overlay work directory: {work}")
         if not work.is_dir():
-            return
-        marker = MountEngine._work_marker(work)
-        if marker.is_symlink() or not marker.is_file() or \
-                marker.read_text(encoding="utf-8") != str(work.resolve()) + "\n":
-            Log.warn(f"refusing to purge unclaimed overlay workdir: {work}")
             return
         table = mount_table(force=True)
         if table.is_mount(work) or table.children_of(work):
@@ -2974,9 +3005,18 @@ NVIDIA_WINE_DIRS: Final = (
     Path("/usr/lib/x86_64-linux-gnu/nvidia/wine"),
     Path("/opt/nvidia/wine"),
 )
-# nvngx.dll + _nvngx.dll implement DLSS SR/RR; nvofapi64.dll is the Optical Flow
-# API required by DLSS Frame Generation. All three ship in nvidia-utils.
-NVNGX_DLLS: Final = ("nvngx.dll", "_nvngx.dll", "nvngx_dlssg.dll", "nvofapi64.dll")
+# nvngx.dll + _nvngx.dll implement DLSS SR/RR; nvngx_dlssg.dll implements DLSS
+# Frame Generation. nvofapi64.dll is managed exclusively by dxvk-nvapi.
+NVNGX_DLLS: Final = ("nvngx.dll", "_nvngx.dll", "nvngx_dlssg.dll")
+DISALLOWED_PREFIX_FSTYPES: Final = frozenset({
+    "vfat", "exfat", "fat", "msdos", "umsdos", "ntfs", "ntfs3", "fuseblk", "iso9660",
+})
+
+
+def is_disallowed_fs(path: Path) -> str | None:
+    """Return the backing fstype if `path` resides on a FAT/exFAT/NTFS/ISO volume."""
+    fstype = mount_table().fstype_for(path)
+    return fstype if fstype in DISALLOWED_PREFIX_FSTYPES else None
 
 
 class WinePrefix:
@@ -3006,6 +3046,71 @@ class WinePrefix:
     @property
     def initialised(self) -> bool:
         return (self.pfx / "system.reg").is_file() and (self.pfx / "user.reg").is_file()
+
+    def is_wine_only_prefix(self) -> bool:
+        """True if this directory is a standalone Wine prefix never managed by Proton/UMU."""
+        if (self.path / "pfx").is_dir():
+            return False
+        if not (self.path / "user.reg").is_file():
+            return False
+        return not any((self.path / marker).exists() for marker in ("tracked_files", "version"))
+
+    def _user_reg_has(self, wanted: Mapping[tuple[str, str], str]) -> bool:
+        """Read-only fast check against user.reg to skip redundant wine reg spawns."""
+        reg_path = self.pfx / "user.reg"
+        if not reg_path.is_file():
+            return False
+        remaining = {(sec.lower(), name.lower()): val.lower() for (sec, name), val in wanted.items()}
+        current_sec = ""
+        try:
+            with open(reg_path, "r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    if line.startswith("["):
+                        close = line.find("]")
+                        if close > 1:
+                            current_sec = line[1:close].replace("\\\\", "\\").lower()
+                        continue
+                    if current_sec and line.startswith('"'):
+                        eq = line.find('"=')
+                        if eq > 1:
+                            key = (current_sec, line[1:eq].lower())
+                            if key in remaining:
+                                if line[eq + 2 :].strip().lower() == remaining[key]:
+                                    remaining.pop(key)
+                                    if not remaining:
+                                        return True
+                                else:
+                                    return False
+        except OSError:
+            return False
+        return not remaining
+
+    def _apply_reg_batch(self, entries: Sequence[tuple[str, str, str]], env: Mapping[str, str]) -> bool:
+        """Apply multiple HKCU registry values in one `wine regedit /S` invocation."""
+        sections: dict[str, list[str]] = {}
+        for section, name, formatted_val in entries:
+            sections.setdefault(section, []).append(f'"{name}"={formatted_val}')
+        body = ["REGEDIT4", ""]
+        for section, lines in sections.items():
+            body.append(f"[{section}]")
+            body.extend(lines)
+            body.append("")
+        RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="winekeys-", suffix=".reg", dir=RUNTIME_DIR)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(body))
+            res = run_cmd([self.wine_bin, "regedit", "/S", tmp], env=env, timeout=45.0)
+            if not res.ok:
+                Log.trace(f"regedit /S failed: {res.message}")
+                return False
+            self.serverwait(env)
+            return True
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     @property
     def drive_c(self) -> Path:
@@ -3096,23 +3201,20 @@ class WinePrefix:
                 mine.symlink_to("steamuser", target_is_directory=True)
 
     def suppress_crash_dialogs(self, env: Mapping[str, str]) -> None:
-        """Disable WineDbg's crash dialog and Explorer's shell-folder nagging.
-
-        Appending to `user.reg` while a wineserver is live is futile -- the
-        server owns the in-memory registry and rewrites the file on flush,
-        discarding the append. The registry must be modified through Wine.
-        """
-        keys = (
-            (r"HKCU\Software\Wine\WineDbg", "ShowCrashDialog", "REG_DWORD", "0"),
-            (r"HKCU\Software\Wine\DllOverrides", "winemenubuilder.exe", "REG_SZ", ""),
+        """Disable WineDbg's crash dialog and winemenubuilder without redundant Wine spawns."""
+        wanted = {
+            (r"Software\Wine\WineDbg", "ShowCrashDialog"): "dword:00000000",
+            (r"Software\Wine\DllOverrides", "winemenubuilder.exe"): '""',
+        }
+        if self._user_reg_has(wanted):
+            return
+        self._apply_reg_batch(
+            [
+                (r"HKEY_CURRENT_USER\Software\Wine\WineDbg", "ShowCrashDialog", "dword:00000000"),
+                (r"HKEY_CURRENT_USER\Software\Wine\DllOverrides", "winemenubuilder.exe", '""'),
+            ],
+            env,
         )
-        for key, name, typ, data in keys:
-            argv = [self.wine_bin, "reg", "add", key, "/v", name, "/t", typ, "/f"]
-            if data:
-                argv += ["/d", data]
-            r = run_cmd(argv, env=env, timeout=45.0)
-            if not r.ok:
-                Log.trace(f"reg add {key}\\{name} -> {r.message}")
 
     def clean_stale_crash_markers(self) -> int:
         """Remove lingering crash reporter markers that cause games to boot into safe mode."""
@@ -3184,7 +3286,7 @@ class WinePrefix:
                         known = (Path("/usr/share/dxvk"), Path("/usr/share/vkd3d"),
                                  Path("/usr/share/vkd3d-proton"),
                                  XDG_DATA_HOME / "lutris/runtime",
-                                 HOME / ".local/share/Steam/compatibilitytools.d",
+                                 XDG_DATA_HOME / "Steam/compatibilitytools.d",
                                  *NVIDIA_WINE_DIRS)
                         if not any(old_target.is_relative_to(base) for base in known):
                             raise ConfigError(f"unmanaged DLL symlink at {dst}; refusing to replace it")
@@ -3201,7 +3303,7 @@ class WinePrefix:
             linked += 1
             # Persist each completed replacement so a later component failure
             # cannot leave successfully installed DLLs untracked.
-            _write_atomic(manifest, json.dumps(managed, indent=2) + "\n")
+            _write_atomic(manifest, json.dumps(managed, indent=2) + "\n", backup=False)
 
         def disable(names: Sequence[str], directory: Path) -> None:
             for name in names:
@@ -3244,17 +3346,23 @@ class WinePrefix:
                         return cand
 
             # 3. Steam Proton / GE-Proton compatibility tools
-            steam_compat = HOME / ".local/share/Steam/compatibilitytools.d"
+            steam_compat = XDG_DATA_HOME / "Steam/compatibilitytools.d"
             if steam_compat.is_dir():
                 proton_dirs = sorted([d for d in steam_compat.iterdir() if d.is_dir()],
                                      key=lambda d: [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", d.name)],
                                      reverse=True)
-                proton_tech = "vkd3d-proton" if tech == "vkd3d" else tech
+                proton_techs = ("vkd3d-proton", "vkd3d") if tech == "vkd3d" else (
+                    ("nvapi", "dxvk-nvapi") if tech == "dxvk-nvapi" else (tech,)
+                )
                 win_arch = "x86_64-windows" if arch == "x64" else "i386-windows"
+                lib_dirs = ("lib64", "lib") if arch == "x64" else ("lib", "lib32")
                 for pd in proton_dirs:
-                    cand = pd / "files" / "lib" / "wine" / proton_tech / win_arch
-                    if cand.is_dir():
-                        return cand
+                    for ptech in proton_techs:
+                        for libdir in lib_dirs:
+                            for sub in (win_arch, arch):
+                                cand = pd / "files" / libdir / "wine" / ptech / sub
+                                if cand.is_dir():
+                                    return cand
 
             return None
 
@@ -3297,13 +3405,13 @@ class WinePrefix:
                         (nvapi_src / dll).is_file() for dll in ("nvapi64.dll", "nvapi.dll"))):
                     raise ConfigError(f"requested DXVK-NVAPI runtime is missing for {arch}; install it before launching")
                 if nvapi_src:
-                    for dll in ("nvapi64.dll", "nvofapi64.dll", "nvapi.dll"):
+                    for dll in ("nvapi64.dll", "nvofapi64.dll", "nvml.dll", "nvapi.dll"):
                         src = nvapi_src / dll
                         if src.is_file():
                             install(src, target_dir / dll)
         else:
             for _, directory in targets:
-                disable(("nvapi64.dll", "nvofapi64.dll", "nvapi.dll"), directory)
+                disable(("nvapi64.dll", "nvofapi64.dll", "nvml.dll", "nvapi.dll"), directory)
 
         # 4. NVIDIA DLSS (nvngx.dll / _nvngx.dll)
         if want_dlss:
@@ -3325,15 +3433,11 @@ class WinePrefix:
                 disable(NVNGX_DLLS, directory)
 
         if managed != previous_managed:
-            _write_atomic(manifest, json.dumps(managed, indent=2) + "\n")
+            _write_atomic(manifest, json.dumps(managed, indent=2) + "\n", backup=False)
 
         if linked:
             Log.debug(f"linked {linked} runtime translator libraries into the prefix")
         return linked
-
-    def link_nvidia_dlss(self) -> bool:
-        """Compatibility wrapper for link_translators(want_dlss=True)."""
-        return self.link_translators(want_dxvk=False, want_vkd3d=False, want_dlss=True) > 0
 
     # -- provisioning -----------------------------------------------------
     def provision(
@@ -3433,7 +3537,7 @@ class WinePrefix:
                 _write_atomic(self.stamp, json.dumps({
                     "hash": want_hash, "engine": ENGINE_VERSION,
                     "at": time.time(), "wine": self.wine_bin,
-                }, indent=1) + "\n")
+                }, indent=1) + "\n", backup=False)
                 Log.ok("prefix provisioning complete")
 
     def _install_redists(self, env: Mapping[str, str], root: Path,
@@ -3504,18 +3608,14 @@ class WinePrefix:
             Log.warn(f"Wine prefix shutdown incomplete: {waited.message}; kill result: {killed.message}")
 
     def set_graphics_driver(self, driver: str, env: Mapping[str, str]) -> None:
-        """Select Wine's GDI backend for this prefix when explicitly requested."""
-        key = r"HKCU\Software\Wine\Drivers"
-        query = run_cmd([self.wine_bin, "reg", "query", key, "/v", "Graphics"],
-                        env=env, timeout=30)
-        if query.ok and re.search(r"\bGraphics\s+REG_SZ\s+" + re.escape(driver) + r"\s*$",
-                                  query.out, re.MULTILINE):
+        """Select Wine's GDI backend for this prefix, fast-pathing via user.reg."""
+        if self._user_reg_has({(r"Software\Wine\Drivers", "Graphics"): f'"{driver}"'}):
             return
-        result = run_cmd([self.wine_bin, "reg", "add", key, "/v", "Graphics",
-                          "/t", "REG_SZ", "/d", driver, "/f"], env=env, timeout=45)
-        if not result.ok:
-            raise ConfigError(f"could not select Wine {driver} graphics driver: {result.message}")
-        self.serverwait(env)
+        if not self._apply_reg_batch(
+            [(r"HKEY_CURRENT_USER\Software\Wine\Drivers", "Graphics", f'"{driver}"')],
+            env,
+        ):
+            raise ConfigError(f"could not select Wine {driver} graphics driver")
 
 
 def _slug(text: str) -> str:
@@ -3535,13 +3635,16 @@ class EnvironmentBuilder:
       4. audio / input                8. overlays + frame pacing
     """
 
-    def __init__(self, prof: Profile, paths: GamePaths, *, dry_run: bool) -> None:
+    def __init__(self, prof: Profile, paths: GamePaths, *, dry_run: bool,
+                 config_root: Path = ROOT_DIR) -> None:
         self.p = prof
         self.paths = paths
         self.dry_run = dry_run
+        self.config_root = config_root
         self.env: dict[str, str] = dict(os.environ)
         self.gpu: Gpu | None = None
         self.prefix: WinePrefix | None = None
+        self.shim_path: Path | None = None
         self.notes: dict[str, str] = {}
 
     # -- helpers ----------------------------------------------------------
@@ -3563,8 +3666,8 @@ class EnvironmentBuilder:
         custom = self.p.sect("env")
         for key, raw in custom.items():
             value = expand_str(str(raw), self.env)
-            if final and key == "WINEDLLOVERRIDES":
-                # stage_wine merges and resolves this against translator policy.
+            if final and key in ("WINEDLLOVERRIDES", "VKD3D_CONFIG"):
+                # stage_wine merges these against translator / raytracing policy.
                 continue
             if key == "LD_PRELOAD":
                 if final:
@@ -3585,12 +3688,6 @@ class EnvironmentBuilder:
                 self.env[key] = value
 
     def stage_session(self, *, under_gamescope: bool) -> None:
-        if (not self.p.get("graphics.wayland_native", True) or
-                self.p.get("graphics.prefer_xwayland", False)):
-            raise ConfigError(f"[{self.p.pid}] this runner requires native Wayland presentation")
-        if under_gamescope and not self.p.get("graphics.gamescope.expose_wayland", True):
-            raise ConfigError("gamescope must expose Wayland clients")
-
         # gamescope receives the host socket, then publishes its nested socket
         # to the game. Do not replace the host socket with an invented name.
         wl = self.env.get("WAYLAND_DISPLAY")
@@ -3599,6 +3696,7 @@ class EnvironmentBuilder:
             Log.warn("WAYLAND_DISPLAY is unset -- this engine targets a Wayland session")
         self._drop("DISPLAY")
         self._set("SDL_VIDEODRIVER", "wayland")
+        self._set("SDL_VIDEO_DRIVER", "wayland")
         self._set("CLUTTER_BACKEND", "wayland")
         self._set("GDK_BACKEND", "wayland")
         self._set("QT_QPA_PLATFORM", "wayland")
@@ -3730,9 +3828,20 @@ class EnvironmentBuilder:
         icds = gpu.icds()
         icd_override = str(gfx.get("vulkan_icd", "auto") or "auto").strip().lower()
         if icd_override and icd_override != "auto":
+            alias_map = {
+                "radv": ("libvulkan_radeon", "radeon"),
+                "amd": ("libvulkan_radeon", "radeon", "amd"),
+                "anv": ("libvulkan_intel", "intel"),
+                "intel": ("libvulkan_intel", "intel"),
+                "nvidia": ("nvidia",),
+            }
+            needles = alias_map.get(icd_override, (icd_override,))
             matched = [
                 i for i in vulkan_icds()
-                if icd_override in i.vendor or icd_override in i.manifest.name.lower() or icd_override in i.library.lower()
+                if any(
+                    n in i.vendor or n in i.manifest.name.lower() or n in i.library.lower()
+                    for n in needles
+                )
             ]
             if matched:
                 icds = tuple(matched)
@@ -3790,8 +3899,6 @@ class EnvironmentBuilder:
                 self._set("__GL_SHADER_DISK_CACHE", "1")
                 self._set("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
                 self._set("NVD_BACKEND", "direct")        # NVDEC without VDPAU
-                if any(Path(p).is_file() for p in ("/usr/lib/vdpau/libvdpau_nvidia.so", "/usr/lib64/vdpau/libvdpau_nvidia.so")):
-                    self._set("VDPAU_DRIVER", "nvidia")
                 if str(gfx.get("vsync", "default")) == "off":
                     self._set("__GL_SYNC_TO_VBLANK", "0")
                 elif str(gfx.get("vsync", "default")) == "on":
@@ -3813,7 +3920,6 @@ class EnvironmentBuilder:
                     self._set("RADV_PERFTEST", perftest)
                 if has_nvidia:
                     self._set("__NV_PRIME_RENDER_OFFLOAD", "0")
-                    self._set("__GLX_VENDOR_LIBRARY_NAME", "mesa")
                     self._set("DISABLE_LAYER_NV_OPTIMUS_1", "1")
                     self._set("DISABLE_LAYER_NV_PRESENT_1", "1")
                     self._set("PROTON_HIDE_NVIDIA_GPU", "1")
@@ -3824,12 +3930,10 @@ class EnvironmentBuilder:
                 # Let Mesa choose its driver for the discovered hardware.
                 self._set("mesa_glthread",
                           "true" if gfx.get("gl_threaded", True) else "false")
-                self._set("ANV_ENABLE_PIPELINE_CACHE", "1")
                 if hybrid:
                     self._set("DRI_PRIME", gpu.dri_prime)
                 if has_nvidia:
                     self._set("__NV_PRIME_RENDER_OFFLOAD", "0")
-                    self._set("__GLX_VENDOR_LIBRARY_NAME", "mesa")
                     self._set("DISABLE_LAYER_NV_OPTIMUS_1", "1")
                     self._set("DISABLE_LAYER_NV_PRESENT_1", "1")
                     self._set("PROTON_HIDE_NVIDIA_GPU", "1")
@@ -3841,7 +3945,6 @@ class EnvironmentBuilder:
                     self._set("DRI_PRIME", gpu.dri_prime)
                 if has_nvidia:
                     self._set("__NV_PRIME_RENDER_OFFLOAD", "0")
-                    self._set("__GLX_VENDOR_LIBRARY_NAME", "mesa")
                     self._set("DISABLE_LAYER_NV_OPTIMUS_1", "1")
                     self._set("DISABLE_LAYER_NV_PRESENT_1", "1")
                     self._set("PROTON_HIDE_NVIDIA_GPU", "1")
@@ -3881,7 +3984,6 @@ class EnvironmentBuilder:
         self._set("__GL_SHADER_DISK_CACHE_SIZE", str(size_gb * (1 << 30)))
         self._set("DXVK_STATE_CACHE_PATH", str(self._mkcache(base / "dxvk")))
         self._set("VKD3D_SHADER_CACHE_PATH", str(self._mkcache(base / "vkd3d")))
-        self._set("RADV_VIDEO_DECODE", "1")
 
     def stage_wine(self, *, dry_run: bool, under_gamescope: bool) -> None:
         rt = str(self.p.get("runtime.type", "native"))
@@ -3893,6 +3995,14 @@ class EnvironmentBuilder:
             wine_bin = "umu-run"
         prefix = WinePrefix(self.paths.prefix_dir, wine_bin, str(wcfg.get("arch", "win64")))
         self.prefix = prefix if rt == "wine" else None
+
+        if bad_fs := is_disallowed_fs(prefix.path):
+            Log.warn(f"Wine prefix {prefix.path} is on {bad_fs!r}; POSIX symlinks/case semantics may fail")
+        if rt in ("proton", "umu") and prefix.is_wine_only_prefix():
+            raise ConfigError(
+                f"[{self.p.pid}] {prefix.path} is an existing standalone Wine prefix; "
+                "refusing to upgrade it in place with Proton/UMU -- set a separate prefix_dir"
+            )
 
         self._set("WINEPREFIX", str(prefix.pfx if rt == "wine" else prefix.path))
         self._set("WINEARCH", prefix.arch)
@@ -3919,7 +4029,8 @@ class EnvironmentBuilder:
         if mode is SyncMode.AUTO:
             mode = SyncMode.NTSYNC if ntsync_available() else SyncMode.FSYNC
         self._drop("WINENTSYNC", "WINEFSYNC", "WINEESYNC",
-                   "PROTON_USE_NTSYNC", "PROTON_NO_FSYNC", "PROTON_NO_ESYNC")
+                   "PROTON_USE_NTSYNC", "PROTON_NO_NTSYNC",
+                   "PROTON_NO_FSYNC", "PROTON_NO_ESYNC")
         match mode:
             case SyncMode.NTSYNC:
                 if not ntsync_available():
@@ -3927,21 +4038,15 @@ class EnvironmentBuilder:
                         "sync_mode=ntsync but /dev/ntsync is absent -- load it with "
                         "`sudo modprobe ntsync` (kernel >= 6.14) or use fsync"
                     )
-                # Upstream Wine >= 10.16 auto-enables ntsync; the variable is the
-                # explicit opt-in for builds where it is gated, and Proton needs
-                # PROTON_USE_NTSYNC for versions < 11.
                 self._set("WINENTSYNC", "1")
-                self._drop("PROTON_NO_NTSYNC")
                 self._set("PROTON_USE_NTSYNC", "1")
                 self._set("PROTON_NO_FSYNC", "1")
                 self._set("PROTON_NO_ESYNC", "1")
             case SyncMode.FSYNC:
-                self._set("PROTON_NO_NTSYNC", "1")
                 self._set("WINEFSYNC", "1")
                 self._set("PROTON_NO_FSYNC", "0")
                 self._set("PROTON_NO_ESYNC", "1")
             case SyncMode.ESYNC:
-                self._set("PROTON_NO_NTSYNC", "1")
                 self._set("WINEESYNC", "1")
                 self._set("PROTON_NO_ESYNC", "0")
                 self._set("PROTON_NO_FSYNC", "1")
@@ -3950,51 +4055,65 @@ class EnvironmentBuilder:
                     Log.warn(f"esync with RLIMIT_NOFILE={soft} will hit `eventfd: "
                              "Too many open files` in heavy titles")
             case SyncMode.SERVER:
-                self._set("PROTON_NO_NTSYNC", "1")
                 self._set("PROTON_NO_FSYNC", "1")
                 self._set("PROTON_NO_ESYNC", "1")
         self.notes["sync"] = str(mode)
 
-        # ---- DLL overrides (merged, never clobbered) ---------------------
+        nvidia_active = bool(self.gpu and self.gpu.is_nvidia)
+        want_nvapi = bool(wcfg.get("dxvk_nvapi", False)) and nvidia_active
+
+        # ---- DLL overrides (parsed, merged, grouped) ---------------------
         overrides: dict[str, str] = {}
         inherited = self.env.get("WINEDLLOVERRIDES", "")
         for chunk in inherited.split(";"):
             if "=" in chunk:
-                k, _, v = chunk.partition("=")
-                overrides[k.strip()] = v.strip()
+                lhs, _, rhs = chunk.partition("=")
+                mode_v = rhs.strip()
+                for dll_k in lhs.split(","):
+                    if dll_k.strip():
+                        overrides[dll_k.strip()] = mode_v
         if bool(wcfg.get("disable_menubuilder", True)):
             overrides["winemenubuilder.exe"] = ""
         # Default native-first overrides for translators when enabled:
+        dxvk_dlls = ("dxgi", "d3d11", "d3d9", "d3d10core", "d3d8")
+        vkd3d_dlls = ("d3d12", "d3d12core")
         if bool(wcfg.get("dxvk", True)):
-            for dll in ("dxgi", "d3d11", "d3d9", "d3d10core"):
+            for dll in dxvk_dlls:
                 overrides.setdefault(dll, "n,b")
         else:
-            for dll in ("dxgi", "d3d11", "d3d9", "d3d10core", "d3d8"):
+            for dll in dxvk_dlls:
                 overrides[dll] = "b"
         if bool(wcfg.get("vkd3d", True)):
-            for dll in ("d3d12", "d3d12core"):
+            for dll in vkd3d_dlls:
                 overrides.setdefault(dll, "n,b")
         else:
-            for dll in ("d3d12", "d3d12core"):
+            for dll in vkd3d_dlls:
                 overrides[dll] = "b"
         declared = wcfg.get("dll_overrides")
         if isinstance(declared, Mapping):
             for k, v in declared.items():
                 k_str, v_str = str(k), str(v)
-                if k_str in ("dxgi", "d3d9", "d3d10core", "d3d11", "d3d12", "d3d12core") and v_str == "n":
+                if k_str in (*dxvk_dlls, *vkd3d_dlls) and v_str == "n":
                     v_str = "n,b"
                 overrides[k_str] = v_str
         # A disabled translator must win over inherited and declared overrides.
         if not bool(wcfg.get("dxvk", True)):
-            overrides.update({dll: "b" for dll in
-                              ("dxgi", "d3d11", "d3d9", "d3d10core", "d3d8")})
+            overrides.update({dll: "b" for dll in dxvk_dlls})
         if not bool(wcfg.get("vkd3d", True)):
-            overrides.update({dll: "b" for dll in ("d3d12", "d3d12core")})
-        if bool(wcfg.get("dxvk_nvapi", False)):
-            overrides.update({"nvapi": "n", "nvapi64": "n", "nvofapi64": "n"})
+            overrides.update({dll: "b" for dll in vkd3d_dlls})
+        if want_nvapi:
+            overrides.update({"nvapi": "n", "nvapi64": "n", "nvml": "n", "nvofapi64": "n"})
         if overrides:
-            self._set("WINEDLLOVERRIDES",
-                      ";".join(f"{k}={v}" for k, v in sorted(overrides.items())))
+            buckets: dict[str, list[str]] = {}
+            for dll, val in overrides.items():
+                norm = val.replace(" ", "").replace("builtin", "b").replace("native", "n").replace("disabled", "")
+                if norm == "d":
+                    norm = ""
+                buckets.setdefault(norm, []).append(dll)
+            self._set(
+                "WINEDLLOVERRIDES",
+                ";".join(f"{','.join(sorted(dlls))}={m}" for m, dlls in sorted(buckets.items())),
+            )
 
         # ---- DXVK / VKD3D / NVAPI ---------------------------------------
         if wcfg.get("dxvk", True) is False:
@@ -4002,22 +4121,26 @@ class EnvironmentBuilder:
         else:
             self._drop("PROTON_USE_WINED3D")
         if bool(wcfg.get("vkd3d", True)):
-            cfg_tokens = [t for t in str(wcfg.get("vkd3d_config", "")).split(",") if t]
+            cfg_tokens = [t.strip() for t in self.env.get("VKD3D_CONFIG", "").split(",") if t.strip()]
+            cfg_tokens += [t.strip() for t in str(wcfg.get("vkd3d_config", "")).split(",") if t.strip()]
             if bool(self.p.get("graphics.raytracing", False)):
                 cfg_tokens += ["dxr", "dxr11"]
             if cfg_tokens:
                 self._set("VKD3D_CONFIG", ",".join(dict.fromkeys(cfg_tokens)))
         if bool(wcfg.get("dxvk_nvapi", False)):
-            nvidia_active = bool(self.gpu and self.gpu.is_nvidia)
             if not nvidia_active:
                 Log.debug("dxvk_nvapi requested but active GPU is not NVIDIA -- skipping NVAPI")
-                self._drop("DXVK_ENABLE_NVAPI", "PROTON_ENABLE_NVAPI")
+                self._drop("DXVK_ENABLE_NVAPI", "DXVK_NVAPIHACK",
+                           "PROTON_ENABLE_NVAPI", "PROTON_ENABLE_NGX_UPDATER")
                 self._set("PROTON_HIDE_NVIDIA_GPU", "1")
             else:
                 self._set("DXVK_ENABLE_NVAPI", "1")
+                self._set("DXVK_NVAPIHACK", "0")
                 self._set("PROTON_ENABLE_NVAPI", "1")
                 self._drop("DXVK_NVAPI_DRS_NGX_DLSS_SR_OVERRIDE")
                 self._set("PROTON_HIDE_NVIDIA_GPU", "0")
+                if rt in ("proton", "umu"):
+                    self._set("PROTON_ENABLE_NGX_UPDATER", "1")
         if bool(wcfg.get("hide_wine", False)):
             self._set("WINE_HIDE_VERSION", "1")
 
@@ -4037,8 +4160,12 @@ class EnvironmentBuilder:
                 self._set("PROTONPATH", proton)
             if not bool(umu.get("protonfixes", True)):
                 self._set("PROTONFIXES_DISABLE", "1")
-            if Log.level >= Verbosity.VERBOSE:
+            if Log.level >= Verbosity.VERBOSE or "+all" in debug:
                 self._set("UMU_LOG", "debug")
+            elif debug == "":
+                self._set("UMU_LOG", "warning")
+            else:
+                self._set("UMU_LOG", "1")
 
         # ---- prefix materialisation --------------------------------------
         redists = [str(x) for x in (wcfg.get("redistributables") or [])]
@@ -4074,30 +4201,38 @@ class EnvironmentBuilder:
         mangoapp = under_gamescope and bool(
             self.p.get("graphics.gamescope.mangoapp", True)
         ) and have("mangoapp")
+        preset = str(perf.get("mangohud_preset", "") or "")
+        uses_vk_translator = (
+            self.p.runtime in ("wine", "proton", "umu")
+            and (bool(self.p.get("runtime.wine.dxvk", True))
+                 or bool(self.p.get("runtime.wine.vkd3d", True)))
+        )
 
-        if mangohud and not mangoapp:
-            self._set("MANGOHUD", "1")
-            bits = []
-            preset = str(perf.get("mangohud_preset", "") or "")
+        if mangohud and mangoapp:
+            # Setting MANGOHUD=1 *and* passing --mangoapp renders two overlays.
+            # Keep MANGOHUD_PRESET so mangoapp respects user HUD configuration.
+            self._drop("MANGOHUD", "MANGOHUD_CONFIG")
             if preset:
                 self._set("MANGOHUD_PRESET", preset)
-            if fps > 0:
-                bits.append(f"fps_limit={fps}")
-            bits.append("vsync=0")
-            self._set("MANGOHUD_CONFIG", ",".join(bits))
+        elif mangohud:
+            self._set("MANGOHUD", "1")
+            if preset:
+                self._set("MANGOHUD_PRESET", preset)
+            bits = [f"fps_limit={fps}"] if (fps > 0 and not uses_vk_translator) else []
+            if bits:
+                self._set("MANGOHUD_CONFIG", ",".join(bits))
+            else:
+                self._drop("MANGOHUD_CONFIG")
         elif (fps > 0 and self.p.runtime == "native" and not under_gamescope
               and have("mangohud")):
             self._set("MANGOHUD", "1")
             self._set("MANGOHUD_CONFIG", f"fps_limit={fps},no_display")
         else:
-            # Setting MANGOHUD=1 *and* passing --mangoapp renders two overlays,
-            # one of which reports the compositor's frame times rather than the
-            # game's. mangoapp is authoritative under gamescope.
             self._drop("MANGOHUD", "MANGOHUD_CONFIG")
 
-        if fps > 0 and not under_gamescope:
-            # DXVK/VKD3D frame limiters are frame-pacing aware; the MangoHud
-            # limiter is a busy-wait and is only a fallback.
+        if fps > 0 and uses_vk_translator:
+            # DXVK/VKD3D frame limiters are frame-pacing aware and avoid
+            # Gamescope Wayland's integer refresh-rate divisor quantization.
             self._set("DXVK_FRAME_RATE", str(fps))
             self._set("VKD3D_FRAME_RATE", str(fps))
         else:
@@ -4110,10 +4245,10 @@ class EnvironmentBuilder:
         self._set("MASTER_RUNNER_GAME_DIR", str(self.paths.game_dir))
         self._set("MASTER_RUNNER_ROOT", str(self.paths.root))
         self._set("MASTER_RUNNER_GAME_ROOT", str(self.paths.root))
-        self._set("MASTER_RUNNER_CONFIG_ROOT", str(self.p.path.parent.parent))
+        self._set("MASTER_RUNNER_CONFIG_ROOT", str(self.config_root))
         self._set("MASTER_RUNNER_DIR", str(SELF_PATH.parent))
         self._set("MASTER_RUNNER_LIB_DIR", str(SELF_PATH.parent / "lib"))
-        if self.paths.prefix_dir:
+        if self.p.runtime in ("wine", "proton", "umu") and self.paths.prefix_dir:
             self._set("MASTER_RUNNER_PREFIX_DIR", str(self.paths.prefix_dir))
         self._set("MASTER_RUNNER_UNDER_GAMESCOPE", "1" if under_gamescope else "0")
 
@@ -4121,15 +4256,17 @@ class EnvironmentBuilder:
         if not bool(self.p.get("runner.enable_io_shim", True)):
             return
         mono_game = self._is_mono_game()
-        needs_shim = self.paths.uses_dwarfs or mono_game
+        readonly_assets = bool(self.p.get("runner.shim_readonly_assets", False))
+        needs_shim = mono_game or (self.paths.uses_dwarfs and readonly_assets)
         if not needs_shim:
             return
         if mono_game:
             self._set("MASTER_RUNNER_SHIM_MONO_INODES", "1")
-        if bool(self.p.get("runner.shim_readonly_assets", False)):
+        if readonly_assets:
             self._set("MASTER_RUNNER_SHIM_READONLY_ASSETS", "1")
         shim = (RUNNER_SHIM_BIN if RUNNER_SHIM_BIN.is_file() else None) if self.dry_run else ensure_runner_shim()
         if shim and shim.is_file():
+            self.shim_path = shim
             cur = self.env.get("LD_PRELOAD", "")
             if str(shim) not in cur.split(":"):
                 self.env["LD_PRELOAD"] = f"{shim}:{cur}" if cur else str(shim)
@@ -4246,15 +4383,25 @@ class ConfigPatcher:
             return
 
         out = active_output()
-        w = int(env.get("MASTER_RUNNER_DISPLAY_WIDTH") or out.width or 1920)
-        h = int(env.get("MASTER_RUNNER_DISPLAY_HEIGHT") or out.height or 1080)
+        outw = int(env.get("MASTER_RUNNER_DISPLAY_WIDTH") or out.width or 1920)
+        outh = int(env.get("MASTER_RUNNER_DISPLAY_HEIGHT") or out.height or 1080)
         r = int(env.get("MASTER_RUNNER_DISPLAY_REFRESH") or round(out.refresh_hz) or 60)
+        if under_gamescope:
+            gs = prof.sect("graphics", "gamescope")
+            gs_outw = _int0(gs.get("output_width")) or outw
+            gs_outh = _int0(gs.get("output_height")) or outh
+            w = min(_int0(gs.get("width")) or gs_outw, gs_outw)
+            h = min(_int0(gs.get("height")) or gs_outh, gs_outh)
+            r = _int0(gs.get("refresh_rate")) or r
+        else:
+            w, h = outw, outh
         selected = profile_gpu(prof, under_gamescope=under_gamescope)
         gpu = str(env.get("DXVK_FILTER_DEVICE_NAME") or env.get("VKD3D_FILTER_DEVICE_NAME")
                   or (selected.vulkan_name or selected.model if selected else "Unknown GPU"))
 
         mode_wayland = "Borderless" if under_gamescope else "Window"
         mode_wayland_lower = mode_wayland.lower()
+        is_wine = prof.runtime in ("wine", "proton", "umu")
 
         context: dict[str, str] = {
             "width": str(w),
@@ -4265,40 +4412,41 @@ class ConfigPatcher:
             "gpu_name": gpu,
             "game_dir": str(paths.game_dir),
             "root_dir": str(paths.root),
-            "prefix_dir": str(paths.prefix_dir or ""),
+            "prefix_dir": str(paths.prefix_dir if is_wine else ""),
             "user": os.environ.get("USER") or HOME.name,
         }
 
         for patch in patches:
             if not isinstance(patch, Mapping):
                 continue
-            ConfigPatcher._apply_one(patch, paths, context, dry_run=dry_run)
+            ConfigPatcher._apply_one(patch, paths, context, is_wine=is_wine, dry_run=dry_run)
 
     @staticmethod
-    def _resolve_targets(pattern: str, paths: GamePaths) -> list[Path]:
+    def _resolve_targets(pattern: str, paths: GamePaths, *, is_wine: bool) -> list[Path]:
         p = Path(pattern)
         if p.is_absolute():
             return [p]
 
-        prefix = WinePrefix(paths.prefix_dir).pfx
-        if prefix and prefix.is_dir():
-            users_dir = prefix / "drive_c" / "users"
-            norm = pattern.replace("\\", "/")
-            if norm.startswith("AppData/"):
-                sub = norm[8:].lstrip("/")
-                targets: list[Path] = []
-                if users_dir.is_dir():
-                    for u in users_dir.iterdir():
-                        if u.is_dir() and not u.is_symlink() and u.name not in ("Public", "Default"):
-                            targets.append(u / "AppData" / sub)
-                if not targets:
-                    me = os.environ.get("USER") or HOME.name
-                    targets.append(users_dir / me / "AppData" / sub)
-                return targets
-            if norm.startswith("drive_c/"):
-                return [prefix / norm]
-            if norm.startswith("users/"):
-                return [prefix / "drive_c" / norm]
+        if is_wine:
+            prefix = WinePrefix(paths.prefix_dir).pfx
+            if prefix and prefix.is_dir():
+                users_dir = prefix / "drive_c" / "users"
+                norm = pattern.replace("\\", "/")
+                if norm.startswith("AppData/"):
+                    sub = norm[8:].lstrip("/")
+                    targets: list[Path] = []
+                    if users_dir.is_dir():
+                        for u in users_dir.iterdir():
+                            if u.is_dir() and not u.is_symlink() and u.name not in ("Public", "Default"):
+                                targets.append(u / "AppData" / sub)
+                    if not targets:
+                        me = os.environ.get("USER") or HOME.name
+                        targets.append(users_dir / me / "AppData" / sub)
+                    return targets
+                if norm.startswith("drive_c/"):
+                    return [prefix / norm]
+                if norm.startswith("users/"):
+                    return [prefix / "drive_c" / norm]
 
         return [paths.game_dir / pattern]
 
@@ -4320,19 +4468,18 @@ class ConfigPatcher:
             elif isinstance(orig, float):
                 with suppress(ValueError):
                     return float(formatted)
-            elif orig is None and formatted.isdigit():
-                return int(formatted)
             return formatted
         return val
 
     @staticmethod
-    def _apply_one(patch: Mapping[str, Any], paths: GamePaths, context: dict[str, str], dry_run: bool) -> None:
+    def _apply_one(patch: Mapping[str, Any], paths: GamePaths, context: dict[str, str],
+                   *, is_wine: bool, dry_run: bool) -> None:
         file_pat = str(patch.get("file") or "")
         fmt = str(patch.get("format") or "json").lower()
         set_map = patch.get("set") or {}
 
         if file_pat and isinstance(set_map, Mapping):
-            targets = ConfigPatcher._resolve_targets(file_pat, paths)
+            targets = ConfigPatcher._resolve_targets(file_pat, paths, is_wine=is_wine)
             for target in targets:
                 if fmt == "json":
                     ConfigPatcher._patch_json(target, set_map, context, dry_run=dry_run)
@@ -4345,7 +4492,7 @@ class ConfigPatcher:
         if isinstance(del_patterns, str):
             del_patterns = [del_patterns]
         for dp in del_patterns:
-            for t in ConfigPatcher._resolve_targets(str(dp), paths):
+            for t in ConfigPatcher._resolve_targets(str(dp), paths, is_wine=is_wine):
                 if t.is_file():
                     if dry_run:
                         Log.info(f"[dry-run] delete: {t}")
@@ -4388,7 +4535,7 @@ class ConfigPatcher:
 
     @staticmethod
     def _patch_ini(target: Path, set_map: Mapping[str, Any], context: dict[str, str], dry_run: bool) -> None:
-        cp = configparser.ConfigParser(interpolation=None)
+        cp = configparser.ConfigParser(interpolation=None, strict=False)
         cp.optionxform = str
         if target.is_file():
             try:
@@ -4413,27 +4560,28 @@ class ConfigPatcher:
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 buffer = StringIO()
-                cp.write(buffer)
+                cp.write(buffer, space_around_delimiters=False)
                 _write_atomic(target, buffer.getvalue())
                 Log.debug(f"patched ini: {target}")
             except OSError as exc:
                 raise ConfigError(f"failed to patch {target}: {exc}") from exc
 
 
-def _write_atomic(target: Path, content: str) -> None:
+def _write_atomic(target: Path, content: str, *, backup: bool = True) -> None:
     """Replace a settings file without exposing a truncated intermediate file."""
     if target.is_symlink():
         raise ConfigError(f"refusing to replace symlinked settings file: {target}")
     if target.is_file():
         if target.read_text(encoding="utf-8") == content:
             return
-        backup = target.with_name(target.name + ".master-runner.bak")
-        if not backup.exists():
-            with open(target, "rb") as src, open(backup, "xb") as dst:
-                shutil.copyfileobj(src, dst)
-                dst.flush()
-                os.fsync(dst.fileno())
-            backup.chmod(stat.S_IMODE(target.stat().st_mode))
+        if backup:
+            bak = target.with_name(target.name + ".master-runner.bak")
+            if not bak.exists():
+                with open(target, "rb") as src, open(bak, "xb") as dst:
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                bak.chmod(stat.S_IMODE(target.stat().st_mode))
     fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
     try:
         if target.exists():
@@ -4485,19 +4633,19 @@ class PipelineBuilder:
         if fps > rate:
             Log.warn(f"fps_limit={fps} exceeds output refresh {rate} Hz")
 
-        argv: list[str] = ["gamescope", "--backend", backend]
-        if bool(gs.get("expose_wayland", True)):
-            # Without --expose-wayland a Wayland-native client (Proton's Wayland
-            # driver, SDL3, Godot 4) cannot bind xdg-shell inside gamescope and
-            # silently falls back to Xwayland.
-            argv.append("--expose-wayland")
+        argv: list[str] = ["gamescope", "--backend", backend, "--expose-wayland"]
         argv += ["-W", str(outw), "-H", str(outh), "-w", str(inw), "-h", str(inh)]
         argv += ["-r", str(rate)]
 
         unfocused = _int0(gs.get("unfocused_refresh"))
         if unfocused:
             argv += ["-o", str(unfocused)]
-        if fps > 0:
+        uses_vk_translator = (
+            self.p.runtime in ("wine", "proton", "umu")
+            and (bool(self.p.get("runtime.wine.dxvk", True))
+                 or bool(self.p.get("runtime.wine.vkd3d", True)))
+        )
+        if fps > 0 and not uses_vk_translator:
             divisor = max(1, round(rate / fps))
             effective = rate / divisor
             if abs(effective - fps) >= 1:
@@ -4556,13 +4704,12 @@ class PipelineBuilder:
         return argv
 
     # -- sandbox ----------------------------------------------------------
-    def bwrap_argv(self, workdir: Path) -> list[str]:
+    def bwrap_argv(self, workdir: Path, *, under_gamescope: bool = False,
+                   shim_path: Path | None = None) -> list[str]:
         sb = self.p.sect("sandbox")
         argv: list[str] = [
             "bwrap",
             "--die-with-parent",     # no orphaned sandbox if the runner dies
-            "--new-session",         # blocks TIOCSTI terminal injection
-            "--unshare-ipc",
             "--unshare-uts",
             "--unshare-cgroup-try",
             "--proc", "/proc",
@@ -4570,6 +4717,8 @@ class PipelineBuilder:
             "--tmpfs", "/tmp",
             "--ro-bind", "/usr", "/usr",
             "--ro-bind", "/etc", "/etc",
+            "--ro-bind-try", "/opt", "/opt",
+            "--ro-bind-try", "/var/cache/fontconfig", "/var/cache/fontconfig",
             # Arch's /bin /lib /lib64 /sbin are symlinks into /usr; recreating
             # them as symlinks (not binds) is the only correct representation.
             "--symlink", "usr/lib", "/lib",
@@ -4585,33 +4734,72 @@ class PipelineBuilder:
             argv += ["--bind", str(home), str(HOME)]
         else:
             argv += ["--bind", str(HOME), str(HOME)]
-        # Home isolation must precede these binds or it hides their targets.
-        for required in (self.paths.game_dir, self.paths.prefix_dir,
-                         CACHE_DIR / "shaders" / self.p.pid):
-            if required.exists() and not required.is_relative_to(self.paths.game_dir):
-                argv += ["--bind", str(required), str(required)]
-        argv += ["--bind", str(self.paths.game_dir), str(self.paths.game_dir)]
+
+        bound: set[tuple[str, str]] = set()
+
+        def add_bind(path: Path, flag: str = "--bind", *, ensure_dir: bool = False) -> None:
+            if ensure_dir and not self.dry_run:
+                with suppress(OSError):
+                    path.mkdir(parents=True, exist_ok=True)
+            targets = [path]
+            with suppress(OSError):
+                resolved = path.resolve()
+                if resolved != path:
+                    targets.append(resolved)
+            for item in targets:
+                if not item.exists() and not ensure_dir:
+                    continue
+                key = (flag, str(item))
+                if key not in bound:
+                    bound.add(key)
+                    argv.extend([flag, str(item), str(item)])
+
+        # Home isolation must precede game/prefix/cache/translator binds or it shadows them.
+        add_bind(self.paths.game_dir)
         if self.paths.uses_dwarfs:
-            argv += ["--bind", str(self.paths.overlay_dir), str(self.paths.overlay_dir)]
+            add_bind(self.paths.overlay_dir)
+        if self.p.runtime == "wine":
+            add_bind(self.paths.prefix_dir, ensure_dir=True)
+            for translator_root in (
+                XDG_DATA_HOME / "lutris/runtime",
+                XDG_DATA_HOME / "Steam/compatibilitytools.d",
+            ):
+                add_bind(translator_root, "--ro-bind-try")
+        if bool(self.p.get("graphics.shader_cache", True)):
+            add_bind(CACHE_DIR / "shaders" / self.p.pid, ensure_dir=True)
+        if shim_path is not None and shim_path.is_file():
+            add_bind(shim_path, "--ro-bind")
+
         if bool(sb.get("bind_gpu", True)):
             argv += ["--dev-bind-try", "/dev/dri", "/dev/dri"]
             for node in sorted(Path("/dev").glob("nvidia*")):
                 argv += ["--dev-bind-try", str(node), str(node)]
             if os.path.exists("/dev/ntsync"):
                 argv += ["--dev-bind-try", "/dev/ntsync", "/dev/ntsync"]
+            argv += ["--dev-bind-try", "/dev/input", "/dev/input"]
+            for node in sorted(Path("/dev").glob("hidraw*")):
+                argv += ["--dev-bind-try", str(node), str(node)]
+            argv += ["--ro-bind-try", "/sys/devices", "/sys/devices"]
+            argv += ["--ro-bind-try", "/sys/class/drm", "/sys/class/drm"]
             argv += ["--ro-bind-try", "/sys/dev/char", "/sys/dev/char"]
             argv += ["--ro-bind-try", "/sys/bus/pci/devices", "/sys/bus/pci/devices"]
-        if bool(sb.get("bind_audio", True)):
-            for endpoint in (XDG_RUNTIME_DIR / "pipewire-0", XDG_RUNTIME_DIR / "pulse"):
-                if endpoint.exists():
-                    argv += ["--ro-bind-try", str(endpoint), str(endpoint)]
-        if bool(sb.get("bind_wayland", True)):
-            wl = os.environ.get("WAYLAND_DISPLAY", "")
-            if wl:
-                sock = Path(wl) if os.path.isabs(wl) else XDG_RUNTIME_DIR / wl
-                argv += ["--ro-bind-try", str(sock), str(sock)]
-            bus = XDG_RUNTIME_DIR / "bus"
-            argv += ["--ro-bind-try", str(bus), str(bus)]
+
+        if under_gamescope and bool(sb.get("bind_wayland", True)):
+            # Gamescope runs outside bwrap and creates a dynamic Wayland socket
+            # inside XDG_RUNTIME_DIR before launching bwrap.
+            argv += ["--bind-try", str(XDG_RUNTIME_DIR), str(XDG_RUNTIME_DIR)]
+        else:
+            if bool(sb.get("bind_audio", True)):
+                for endpoint in (XDG_RUNTIME_DIR / "pipewire-0", XDG_RUNTIME_DIR / "pulse"):
+                    if endpoint.exists():
+                        argv += ["--ro-bind-try", str(endpoint), str(endpoint)]
+            if bool(sb.get("bind_wayland", True)):
+                wl = os.environ.get("WAYLAND_DISPLAY", "")
+                if wl:
+                    sock = Path(wl) if os.path.isabs(wl) else XDG_RUNTIME_DIR / wl
+                    argv += ["--ro-bind-try", str(sock), str(sock)]
+                bus = XDG_RUNTIME_DIR / "bus"
+                argv += ["--ro-bind-try", str(bus), str(bus)]
         if not bool(sb.get("bind_network", False)):
             argv.append("--unshare-net")
         argv += ["--chdir", str(workdir), "--"]
@@ -4696,7 +4884,8 @@ class PipelineBuilder:
             + (" (is the game mounted?)" if self.paths.uses_dwarfs else "")
         )
 
-    def build(self, *, under_gamescope: bool) -> tuple[list[str], Path]:
+    def build(self, *, under_gamescope: bool,
+              shim_path: Path | None = None) -> tuple[list[str], Path]:
         exe = self.resolve_executable()
         rt = str(self.p.get("runtime.type", "native"))
         args = [str(a) for a in (self.p.get("paths.arguments") or [])] + self.extra_args
@@ -4757,20 +4946,32 @@ class PipelineBuilder:
         if affinity and have("taskset"):
             pipeline = ["taskset", "-c", _cpulist(affinity), *pipeline]
 
+        # MANGOHUD=1 activates the Vulkan layer natively for DXVK/VKD3D/Proton;
+        # only wrap with `mangohud --dlsym` for native/script or WineD3D OpenGL.
+        needs_mangohud_wrapper = (
+            not under_gamescope
+            and have("mangohud")
+            and (rt in ("native", "script") or (rt == "wine" and not bool(self.p.get("runtime.wine.dxvk", True))))
+            and (bool(self.p.get("performance.mangohud", False))
+                 or (rt == "native" and _int0(self.p.get("performance.fps_limit")) > 0))
+        )
+        if needs_mangohud_wrapper:
+            pipeline = ["mangohud", "--dlsym", *pipeline]
+
+        if bool(self.p.get("sandbox.enabled", False)):
+            if rt in ("umu", "proton"):
+                raise ConfigError(f"[{self.p.pid}] sandbox.enabled is incompatible with runtime.type={rt!r}")
+            if have("bwrap"):
+                pipeline = [*self.bwrap_argv(workdir, under_gamescope=under_gamescope,
+                                             shim_path=shim_path), *pipeline]
+            else:
+                raise ConfigError(f"[{self.p.pid}] sandbox requested but bubblewrap is not installed")
+
         if under_gamescope:
             pipeline = [*self.gamescope_argv(), *pipeline]
-        elif (bool(self.p.get("performance.mangohud", False)) or
-              (rt == "native" and _int0(self.p.get("performance.fps_limit")) > 0)) and have("mangohud"):
-            pipeline = ["mangohud", "--dlsym", *pipeline]
 
         if bool(self.p.get("performance.gamemode", True)) and have("gamemoderun"):
             pipeline = ["gamemoderun", *pipeline]
-
-        if bool(self.p.get("sandbox.enabled", False)):
-            if have("bwrap"):
-                pipeline = [*self.bwrap_argv(workdir), *pipeline]
-            else:
-                raise ConfigError(f"[{self.p.pid}] sandbox requested but bubblewrap is not installed")
 
         scope = self.scope_argv()
         if scope:
@@ -4848,12 +5049,14 @@ class Supervisor:
     _own_cgroup: Path | None = None
     _child_cgroup: Path | None = None
     _cgroup_probed: bool = False
+    _probe_deadline: float = 0.0
     _pgid: int = -1
     _scope_queried: bool = False
 
     def __post_init__(self) -> None:
         self._own_cgroup = cgroup_of(os.getpid())
         self._cgroup_probed = not bool(self.scope_unit)
+        self._probe_deadline = time.monotonic() + 2.0
         with suppress(OSError):
             self._pgid = os.getpgid(self.proc.pid)
 
@@ -4868,7 +5071,7 @@ class Supervisor:
         micro-optimisation.
 
         Resolution is lazy because `systemd-run` re-parents itself into the new
-        scope a few milliseconds after exec; probing at spawn time races.
+        scope a few milliseconds after exec; probing is bounded by a 2 s deadline.
         """
         if not self._cgroup_probed:
             cg = cgroup_of(self.proc.pid)
@@ -4884,12 +5087,12 @@ class Supervisor:
                             cg = candidate
             if cg is not None and cg != self._own_cgroup and (cg / "cgroup.kill").exists():
                 self._child_cgroup = cg
-                Log.debug(f"child confined to delegated cgroup {cg}")
-            else:
-                self._child_cgroup = None
-                Log.debug("child shares the launcher cgroup; using process groups")
-            if self._child_cgroup is not None:
                 self._cgroup_probed = True
+                Log.debug(f"child confined to delegated cgroup {cg}")
+            elif self.proc.poll() is not None or time.monotonic() >= self._probe_deadline:
+                self._child_cgroup = None
+                self._cgroup_probed = True
+                Log.debug("child shares the launcher cgroup; using process groups")
         return self._child_cgroup
 
     def _workload_alive(self) -> bool:
@@ -4936,10 +5139,14 @@ class Supervisor:
             while True:
                 # Capture the scope while the leader exists; short-lived
                 # launchers may otherwise disappear before their children.
-                self.cgroup
-                # Once the scope is known, pidfd/signal readiness can wake us
-                # directly. Poll only while locating a new scope or observing
-                # descendants after their original leader has exited.
+                cg = self.cgroup
+                if leader_exited:
+                    if not self._workload_alive():
+                        return self.proc.returncode or 0
+                    if cg is not None and (cg / "cgroup.events").is_file():
+                        return self._wait_cgroup_empty(cg, rpipe)
+                # Once the scope is known, pidfd/signal readiness wakes us
+                # directly with zero polling.
                 timeout = (0.1 if leader_exited else
                            0.05 if not self._cgroup_probed else None)
                 for key, _ in sel.select(timeout=timeout):
@@ -4965,6 +5172,39 @@ class Supervisor:
             for fd in (pidfd, rpipe, wpipe):
                 with suppress(OSError):
                     os.close(fd)
+
+    def _wait_cgroup_empty(self, cg: Path, rpipe: int) -> int:
+        """Event-driven wait on cgroup v2 `cgroup.events` via POLLPRI."""
+        events_path = cg / "cgroup.events"
+        try:
+            ev_fd = os.open(events_path, os.O_RDONLY | os.O_CLOEXEC)
+        except OSError:
+            return self.proc.returncode or 0
+        poller = select.poll()
+        poller.register(ev_fd, select.POLLPRI | select.POLLERR)
+        poller.register(rpipe, select.POLLIN)
+        try:
+            while True:
+                try:
+                    os.lseek(ev_fd, 0, os.SEEK_SET)
+                    data = os.read(ev_fd, 512)
+                except OSError:
+                    if not self._workload_alive():
+                        return self.proc.returncode or 0
+                    time.sleep(0.1)
+                    continue
+                if b"populated 0" in data and not self._workload_alive():
+                    return self.proc.returncode or 0
+                for fd, _mask in poller.poll():
+                    if fd == rpipe:
+                        payload = os.read(rpipe, 512)
+                        for raw in payload:
+                            self._on_signal(raw)
+                        if self.interrupted:
+                            return self._teardown()
+        finally:
+            with suppress(OSError):
+                os.close(ev_fd)
 
     def _on_signal(self, signum: int) -> None:
         try:
@@ -5189,7 +5429,8 @@ class GameSession:
             pipe = PipelineBuilder(prof, self.paths, opts.extra_args, dry_run=opts.dry_run)
             under_gs = pipe.gamescope_enabled
 
-            envb = EnvironmentBuilder(prof, self.paths, dry_run=opts.dry_run)
+            envb = EnvironmentBuilder(prof, self.paths, dry_run=opts.dry_run,
+                                      config_root=self.mgr.root)
             self._stage = "environment"
             # Register before provisioning can start a Wine server. Looking up
             # prefix at teardown also covers interruption during env.build().
@@ -5199,7 +5440,8 @@ class GameSession:
 
             self._stage = "pipeline"
             try:
-                argv, workdir = pipe.build(under_gamescope=under_gs)
+                argv, workdir = pipe.build(under_gamescope=under_gs,
+                                           shim_path=envb.shim_path)
             except ConfigError as exc:
                 Log.error(str(exc))
                 if not opts.dry_run:
@@ -5695,9 +5937,6 @@ def validate(mgr: ProfileManager, targets: Sequence[str] | str | None, *, as_jso
                     problems.append(f"runtime launcher missing: {launcher}")
             elif prof.runtime == "wine" and shutil.which(str(prof.get("runtime.wine.wine_binary") or "wine")) is None:
                 problems.append("Wine launcher missing")
-            if (prof.get("graphics.prefer_xwayland", False) or
-                    prof.get("graphics.wayland_native", True) is False):
-                problems.append("profile requires native Wayland presentation")
             if prof.get("graphics.gamescope.enabled", False) and not have("gamescope"):
                 problems.append("gamescope requested but not installed")
             if prof.get("sandbox.enabled", False) and not have("bwrap"):
@@ -5772,17 +6011,27 @@ class Scaffolder:
             "exe": "", "vc_redist": False, "listing": "",
         }
         with suppress(OSError):
-            for dw in target.glob("**/*.dwarfs"):
-                facts["dwarfs"] = str(dw.relative_to(target))
-                break
+            for depth in (0, 1, 2):
+                pat = ("/".join(["*"] * depth) + "/*.dwarfs") if depth else "*.dwarfs"
+                for dw in sorted(target.glob(pat)):
+                    if dw.is_file():
+                        facts["dwarfs"] = str(dw.relative_to(target))
+                        break
+                if facts["dwarfs"]:
+                    break
         # DwarFS repacks ship a manifest of the packed tree; use it instead of
         # mounting the image just to look inside.
         listing = ""
         for name in ("dwarfs-tree", "filelist.txt", "contents.txt"):
             with suppress(OSError):
-                for f in target.glob(f"**/{name}"):
-                    listing = read_text(f, 1 << 20)
-                    break
+                for depth in (0, 1, 2):
+                    pat = ("/".join(["*"] * depth) + "/" + name) if depth else name
+                    for f in sorted(target.glob(pat)):
+                        if f.is_file():
+                            listing = read_text(f, 1 << 20)
+                            break
+                    if listing:
+                        break
             if listing:
                 break
         facts["listing"] = listing[:4096]
@@ -5824,6 +6073,26 @@ class Scaffolder:
             best = cands[0][2]
             facts["exe"] = str(best.relative_to(target))
             facts["native"] = best.suffix.lower() != ".exe"
+        elif listing:
+            # Extract executable candidates from DwarFS manifest listings.
+            tree_cands: list[tuple[bool, int, str]] = []
+            for raw_line in listing.splitlines():
+                rel = raw_line.strip().lstrip("./")
+                if not rel or rel.endswith("/"):
+                    continue
+                p_rel = Path(rel)
+                low = p_rel.name.lower()
+                if p_rel.suffix.lower() not in (".exe", ".x86_64", ".bin", ".sh"):
+                    continue
+                if low.startswith(("unins", "vc_redist", "vcredist", "dxsetup",
+                                   "oalinst", "crashreport", "setup", "ue4prereq", "ueprereq")):
+                    continue
+                tree_cands.append((stem not in p_rel.stem.lower(), len(p_rel.parts), rel))
+            if tree_cands:
+                tree_cands.sort()
+                best_rel = tree_cands[0][2]
+                facts["exe"] = best_rel
+                facts["native"] = Path(best_rel).suffix.lower() != ".exe"
         return facts
 
     @classmethod
@@ -5844,9 +6113,9 @@ class Scaffolder:
         engine = f["engine"]
         windows = bool(f["windows"]) and not f["native"]
         chosen = preset or {
-            "unreal5": "base_unreal5",
-            "unity": "base_unity",
-        }.get(engine, "base_wine" if windows else "base_native")
+            "unreal5": "base_unreal_engine_5",
+            "unity": "base_unity_native",
+        }.get(engine, "base_wine_dxvk" if windows else "base_native")
         runtime = "wine" if windows else "native"
         exe = f["exe"] or ("game.exe" if windows else f"{pid}.x86_64")
 
@@ -6253,17 +6522,59 @@ def _launch_many(mgr: ProfileManager, pids: Sequence[str], opts: RunOptions) -> 
 # ==============================================================================
 # SECTION 21 -- Listing / status
 # ==============================================================================
+def resolve_profile_icon(prof: Profile, paths: GamePaths | None = None) -> str:
+    """Resolve a profile's icon with a bounded 2-level game_dir fallback."""
+    icon = (prof.icon or "").strip() or "applications-games"
+    if not icon.startswith("/") or Path(icon).is_file():
+        return icon
+    game_dir = paths.game_dir if paths is not None else None
+    if game_dir is None:
+        with suppress(ConfigError):
+            game_dir = resolve_paths(prof).game_dir
+    if game_dir is not None and game_dir.is_dir():
+        for name in ("icon.png", "icon.ico", "icon.svg", "steam.png"):
+            cand = game_dir / name
+            if cand.is_file():
+                return str(cand)
+        for pat in ("*.ico", "*.png", "*.svg"):
+            with suppress(OSError):
+                for depth in (0, 1):
+                    glob_pat = f"*/{pat}" if depth else pat
+                    for match in sorted(game_dir.glob(glob_pat)):
+                        if match.is_file():
+                            return str(match)
+    return "applications-games"
+
+
 def cmd_list(mgr: ProfileManager, *, show_all: bool, as_json: bool) -> int:
     profs = catalogue(mgr, show_all=show_all)
     every = catalogue(mgr, show_all=True)
     hidden = len(every) - len([p for p in every if profile_installed(p)])
     if as_json:
-        print(json.dumps([{
-            "id": p.pid, "name": p.name, "runtime": p.runtime,
-            "extends": p.cfg.get("extends", ""),
-            "game_dir": str(p.get("paths.game_dir", "")),
-            "installed": profile_installed(p),
-        } for p in profs], indent=2))
+        mount_table(force=True)
+        rows = []
+        for p in profs:
+            paths = None
+            mstate = "unmounted"
+            uses_dwarfs = False
+            with suppress(ConfigError, OSError):
+                paths = resolve_paths(p)
+                uses_dwarfs = paths.uses_dwarfs
+                mstate = str(MountEngine.status(paths).state)
+            rows.append({
+                "id": p.pid,
+                "name": p.name,
+                "runtime": p.runtime,
+                "extends": p.cfg.get("extends", ""),
+                "game_dir": str(p.get("paths.game_dir", "")),
+                "installed": profile_installed(p),
+                "icon": resolve_profile_icon(p, paths),
+                "gpu": str(p.get("graphics.gpu", "auto") or "auto"),
+                "genre": str(p.get("meta.genre", "") or ""),
+                "mount_state": mstate,
+                "uses_dwarfs": uses_dwarfs,
+            })
+        print(json.dumps(rows, indent=2))
         return 0
     console = Log.console()
     if console is None:
@@ -6487,7 +6798,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-gamescope", action="store_false", dest="gamescope")
     r.add_argument("--res", "--gamescope-res", dest="res", metavar="WxH", help="gamescope internal render size")
     r.add_argument("--output-res", "--gamescope-out-res", dest="output_res", metavar="WxH", help="gamescope output size")
-    r.add_argument("--mode", "--gamescope-mode", dest="mode", choices=["borderless", "fullscreen", "windowed", "embedded", "nested"])
+    r.add_argument("--mode", "--gamescope-mode", dest="mode", choices=["borderless", "fullscreen", "windowed"])
     r.add_argument("--fsr", "--gamescope-fsr", dest="fsr", action="store_true", help="gamescope -F fsr")
     r.add_argument("--sharpness", "--gamescope-sharpness", dest="sharpness", type=int)
     r.add_argument("--tearing", "--gamescope-tearing", dest="tearing", action="store_true")
@@ -6577,6 +6888,9 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--set", action="append", default=[], dest="overrides")
     _add_json(e)
 
+    sub.add_parser("version", help="print engine version")
+    sub.add_parser("help", help="show CLI help")
+
     return ap
 
 
@@ -6665,13 +6979,13 @@ def cmd_env(mgr: ProfileManager, ns: argparse.Namespace) -> int:
     paths = resolve_paths(prof)
     pipe = PipelineBuilder(prof, paths, [], dry_run=True)
     under_gs = pipe.gamescope_enabled
-    builder = EnvironmentBuilder(prof, paths, dry_run=True)
+    builder = EnvironmentBuilder(prof, paths, dry_run=True, config_root=mgr.root)
     env = builder.build(under_gamescope=under_gs)
     delta = {k: v for k, v in env.items() if os.environ.get(k) != v}
     removed = sorted(set(os.environ) - set(env))
     argv: list[str] = []
     with suppress(ConfigError):
-        argv, _ = pipe.build(under_gamescope=under_gs)
+        argv, _ = pipe.build(under_gamescope=under_gs, shim_path=builder.shim_path)
     if ns.as_json:
         print(json.dumps({"env": delta, "unset": removed, "notes": builder.notes, "argv": argv,
                           "gpu": builder.gpu.describe() if builder.gpu else None}, indent=2))
@@ -6768,6 +7082,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             case "env":
                 return cmd_env(mgr, ns)
+
+            case "version":
+                print(f"{ENGINE_NAME} {ENGINE_VERSION}")
+                return 0
+
+            case "help":
+                ap.print_help()
+                return 0
 
             case "run":
                 forwarded = list(ns.args or [])

@@ -44,7 +44,6 @@ d3d9 = "n,b"
 
 [graphics]
 gpu = "discrete"
-wayland_native = true
 
 [graphics.gamescope]
 enabled = false

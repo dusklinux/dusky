@@ -1,242 +1,256 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ARCH LINUX :: UWSM :: MATUGEN & ROFI GAME RUNNER
+# MASTER GAME RUNNER ENGINE :: ROFI FRONTEND (Wayland / Hyprland)
 # ==============================================================================
-# Description: Rofi frontend for Master Game Runner Engine
-#              - Fuzzy, icon-aware game picker with mount awareness
-#              - Launch / Mount / Unmount via custom keybinds
-#              - Locking, state memory, and strict error handling
-#              - Supports both dmenu and rofi custom modi (-modi games:...)
-#
-# Engine:      ~/user_scripts/gaming/runner/master_runner.py
-# Profiles:    ~/user_scripts/gaming/runner/profiles/*.toml
+# Fuzzy, icon-aware Rofi game picker with mount awareness, iGPU launch,
+# single-instance locking, state memory, and Rofi custom modi support.
 #
 # Usage:
-#   ./rofi_game_runner.sh                 # dmenu (installed only)
+#   ./rofi_game_runner.sh                 # dmenu (installed only, or saved filter)
 #   ./rofi_game_runner.sh --all           # show all profiles
+#   ./rofi_game_runner.sh --installed     # show installed profiles only (resets filter)
+#   ./rofi_game_runner.sh --wizard        # interactive action wizard
 #   ./rofi_game_runner.sh --help          # help
 #
-# Modi:
-#   rofi -show games -modi "games:$HOME/user_scripts/gaming/runner/rofi/rofi_game_runner.sh --rofi-mode" \
-#        -kb-custom-1 "Alt+m" -kb-custom-2 "Alt+u"
-#
-# Hyprland (edit_here/source/keybinds.lua):
-#   hl.bind("SUPER + G",
-#       hl.dsp.exec_cmd("pkill rofi; $HOME/user_scripts/gaming/runner/rofi/rofi_game_runner.sh"),
-#       { description = "Game Launcher" })
-#   hl.bind("SUPER + SHIFT + G",
-#       hl.dsp.exec_cmd("pkill rofi; $HOME/user_scripts/gaming/runner/rofi/rofi_game_runner.sh --all"),
-#       { description = "Game Launcher (all)" })
+# Rofi custom modi:
+#   rofi -show games -modi "games:/path/to/rofi_game_runner.sh --rofi-mode" \
+#        -kb-custom-1 "Alt+m" -kb-custom-2 "Alt+u" -kb-custom-3 "Alt+i"
 # ==============================================================================
 
 set -Eeuo pipefail
 shopt -s inherit_errexit
 shopt -s nullglob
+shopt -u patsub_replacement
 
 SCRIPT_DIR="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
 readonly SCRIPT_DIR
 readonly DEFAULT_MASTER="$SCRIPT_DIR/../master_runner.py"
-
-# Ensure rofi launcher and catalogue process default to integrated graphics (prevent dGPU wake)
-export __NV_PRIME_RENDER_OFFLOAD=0
-export __GLX_VENDOR_LIBRARY_NAME=mesa
-
-# ------------------------------------------------------------------------------
-# Rofi custom modi provider (must run BEFORE locking)
-# Protocol: ROFI_RETV == 0 → initial list, 1 → selection (ROFI_INFO=pid),
-#           10/11 → Alt+m/u if caller passes -kb-custom-*
-# This is invoked as: rofi -show games -modi "games:rofi_game_runner.sh --rofi-mode"
-# ------------------------------------------------------------------------------
-if [[ "${1:-}" == "--rofi-mode" ]]; then
-    _MASTER_MODI="${MASTER_RUNNER:-$DEFAULT_MASTER}"
-    if [[ ! -f "$_MASTER_MODI" ]]; then
-        echo -en "\0message\x1f<span color='#cc6666'>master_runner not found: $_MASTER_MODI</span>\n"
-        exit 0
-    fi
-    _python_modi() {
-        python3 - "$_MASTER_MODI" <<'PY' 2>/dev/null || true
-import sys, importlib.util
-from pathlib import Path
-master_path = Path(sys.argv[1]).expanduser()
-spec = importlib.util.spec_from_file_location("master_runner", str(master_path))
-try:
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # type: ignore
-except SystemExit:
-    sys.exit(1)
-except Exception as e:
-    print(f"import failed: {e}", file=sys.stderr)
-    sys.exit(1)
-mgr = mod.ProfileManager()
-profs = mod.catalogue(mgr, show_all=False)
-if not profs:
-    profs = mod.catalogue(mgr, show_all=True)
-for p in profs:
-    try:
-        paths = mod.resolve_paths(p)
-        st = mod.MountEngine.status(paths)
-        mstate = str(st.state)
-    except Exception:
-        mstate = "unknown"
-    icon = p.icon or "applications-games"
-    def esc(s):
-        return s.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
-    name = esc(p.name)
-    detail = esc(f"{p.runtime} • {p.get('graphics.gpu','auto')} • {mstate}")
-    if p.get("meta.genre"):
-        detail = esc(f"{p.runtime} • {p.get('meta.genre','')}")
-    display = f"{name} <span size='small' alpha='55%'> {detail}</span>"
-    sys.stdout.write(f"{display}\0icon\x1f{icon}\x1finfo\x1f{p.pid}\n")
-PY
-    }
-    case "${ROFI_RETV:-0}" in
-        0)
-            echo -en "\0prompt\x1f🎮 Games\n"
-            echo -en "\0message\x1f<span alpha='70%'>Enter</span> launch  <span alpha='40%'>•</span>  <span alpha='70%'>Alt+i</span> iGPU  <span alpha='40%'>•</span>  <span alpha='70%'>Alt+m</span> mount  <span alpha='40%'>•</span>  <span alpha='70%'>Alt+u</span> unmount\n"
-            echo -en "\0markup-rows\x1ftrue\n"
-            echo -en "\0use-hot-keys\x1ftrue\n"
-            _python_modi
-            ;;
-        1|10|11|12)
-            pid="${ROFI_INFO:-}"
-            [[ -z "$pid" ]] && exit 0
-            action="launch"
-            gpu_override=""
-            [[ "${ROFI_RETV}" == "10" ]] && action="mount"
-            [[ "${ROFI_RETV}" == "11" ]] && action="unmount"
-            if [[ "${ROFI_RETV}" == "12" ]]; then
-                action="launch"
-                gpu_override="integrated"
-            fi
-            # minimal notify + detach (no lock needed for this ephemeral call)
-            if command -v notify-send >/dev/null 2>&1; then
-                case "$action" in
-                    launch)
-                        if [[ -n "$gpu_override" ]]; then
-                            notify-send -a "Game Runner" -i "input-gaming" "Launching $pid (iGPU)" >/dev/null 2>&1 || true
-                        else
-                            notify-send -a "Game Runner" -i "input-gaming" "Launching $pid" >/dev/null 2>&1 || true
-                        fi
-                        ;;
-                    mount)   notify-send -a "Game Runner" -i "drive-harddisk" "Mounting $pid" >/dev/null 2>&1 || true ;;
-                    unmount) notify-send -a "Game Runner" -i "media-eject" "Unmounting $pid" >/dev/null 2>&1 || true ;;
-                esac
-            fi
-            case "$action" in
-                launch)
-                    local -a extra_args=()
-                    [[ -n "$gpu_override" ]] && extra_args=(--gpu "$gpu_override")
-                    if command -v dusky-run >/dev/null 2>&1; then
-                        dusky-run python3 "$_MASTER_MODI" run "$pid" "${extra_args[@]}" >/dev/null 2>&1 &
-                    elif command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-                        if [[ -n "$gpu_override" ]]; then
-                            _cmd=$(printf 'python3 %q run %q --gpu %q' "$_MASTER_MODI" "$pid" "$gpu_override")
-                        else
-                            _cmd=$(printf 'python3 %q run %q' "$_MASTER_MODI" "$pid")
-                        fi
-                        hyprctl dispatch exec -- "$_cmd" >/dev/null 2>&1 &
-                    else
-                        nohup python3 "$_MASTER_MODI" run "$pid" "${extra_args[@]}" >/dev/null 2>&1 &
-                    fi
-                    disown 2>/dev/null || true
-                    ;;
-                mount)
-                    if command -v dusky-run >/dev/null 2>&1; then
-                        dusky-run python3 "$_MASTER_MODI" mount "$pid" >/dev/null 2>&1 &
-                    else
-                        nohup python3 "$_MASTER_MODI" mount "$pid" >/dev/null 2>&1 &
-                    fi
-                    disown 2>/dev/null || true
-                    ;;
-                unmount)
-                    if command -v dusky-run >/dev/null 2>&1; then
-                        dusky-run python3 "$_MASTER_MODI" unmount "$pid" >/dev/null 2>&1 &
-                    else
-                        nohup python3 "$_MASTER_MODI" unmount "$pid" >/dev/null 2>&1 &
-                    fi
-                    disown 2>/dev/null || true
-                    ;;
-            esac
-            ;;
-        *) exit 0 ;;
-    esac
-    exit 0
-fi
-
-# --- LOCKING TO PREVENT CONCURRENT DMENU INSTANCES ---
-# FD 9 holds the lock; must be CLOEXEC so games launched via dusky-run/systemd-run don't inherit it
-# (otherwise the lock stays held while the game runs and the keybind appears dead)
-readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rofi_game_runner.lock"
-umask 077
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    exit 0
-fi
-# Ensure lock is released on exit and not inherited by game children
-release_lock() { exec 9>&- 2>/dev/null || true; }
-trap 'release_lock' EXIT
-
-# ------------------------------------------------------------------------------
-# Configuration
-# ------------------------------------------------------------------------------
 readonly MASTER_RUNNER="${MASTER_RUNNER:-$DEFAULT_MASTER}"
-readonly ROFI_CONFIG="${ROFI_CONFIG:-$HOME/.config/rofi/config.rasi}"
-readonly MEMORY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dusky/settings/rofi_game_runner/memory"
-readonly APP_NAME="game-runner"
-# Fixed height: 10 visible rows, scrollable + searchable (fuzzy). Prevents tall overflow beyond screen.
-readonly ROFI_THEME_STR='window { width: 720px; height: 500px; } listview { lines: 10; fixed-height: true; scrollbar: true; } element-text { markup: true; }'
+readonly ROFI_CONFIG="${ROFI_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/rofi/config.rasi}"
+readonly MEMORY_FILE="${XDG_STATE_HOME:-$HOME/.local/state}/master-runner/rofi_memory"
+readonly APP_NAME="master-runner-rofi"
+readonly ROFI_THEME_BASE='window { width: 720px; height: 500px; } listview { lines: 10; fixed-height: true; scrollbar: true; } element-text { markup: true; }'
 
-readonly -a REQUIRED_CMDS=(rofi python3)
+# Keep the launcher UI and profile catalogue off the discrete GPU (pure Wayland).
+export __NV_PRIME_RENDER_OFFLOAD=0
+export DISABLE_LAYER_NV_OPTIMUS_1=1
+export DISABLE_LAYER_NV_PRESENT_1=1
 
-# ------------------------------------------------------------------------------
-# Error handling & logging (mirrors rofi_theme.sh)
-# ------------------------------------------------------------------------------
+PYTHON_BIN=""
+if command -v python3 >/dev/null 2>&1; then
+    PYTHON_BIN="python3"
+fi
+readonly PYTHON_BIN
+
+declare -a TMP_FILES=()
+
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
-log_info()  { have_cmd logger && logger -p user.info  -t "$APP_NAME" -- "$1" || true; }
-log_error() { have_cmd logger && logger -p user.err   -t "$APP_NAME" -- "$1" || true; }
+log_info()  { have_cmd logger && logger -p user.info -t "$APP_NAME" -- "$1" || true; }
+log_error() { have_cmd logger && logger -p user.err  -t "$APP_NAME" -- "$1" || true; }
 
 notify() {
-    local urgency="$1" title="$2" body="${3:-}"
+    local urgency="$1" title="$2" body="${3:-}" icon="${4:-input-gaming}"
     if have_cmd notify-send; then
-        notify-send -u "$urgency" -a "Game Runner" -- "$title" "$body" >/dev/null 2>&1 || true
+        notify-send -u "$urgency" -a "Master Game Runner" -i "$icon" -- "$title" "$body" >/dev/null 2>&1 || true
     fi
 }
 
 fatal() {
     local msg="$1" body="${2:-$1}"
     log_error "$msg"
-    notify critical "Game Runner — Error" "$body"
+    notify critical "Master Game Runner — Error" "$body" "dialog-error"
     printf 'x %s\n' "$msg" >&2
     exit 1
 }
 
+cleanup_all() {
+    exec 9>&- 2>/dev/null || true
+    if (( ${#TMP_FILES[@]} > 0 )); then
+        rm -f -- "${TMP_FILES[@]}" 2>/dev/null || true
+    fi
+}
+
+release_lock() {
+    exec 9>&- 2>/dev/null || true
+}
+
+escape_pango() {
+    local s="$1" dq='"' sq="'"
+    s="${s//&/&amp;}"
+    s="${s//</&lt;}"
+    s="${s//>/&gt;}"
+    s="${s//$dq/&quot;}"
+    s="${s//$sq/&apos;}"
+    printf '%s' "$s"
+}
+
+# Fetch profiles from `master_runner.py list --json` as unit-separator records:
+#   pid \x1f name \x1f icon \x1f runtime \x1f gpu \x1f genre \x1f mount_state \x1f installed(1|0)
+fetch_profiles_tsv() {
+    local show_all="$1"
+    local -a cmd=("$PYTHON_BIN" "$MASTER_RUNNER" --plain -q list --json)
+    [[ "$show_all" == "true" ]] && cmd+=(--all)
+
+    local json
+    json="$("${cmd[@]}" 2>/dev/null)" || return 1
+    [[ -n "$json" ]] || return 1
+
+    if have_cmd jq; then
+        jq -r '
+            .[] | [
+                .id,
+                .name,
+                (.icon // "applications-games"),
+                (.runtime // "native"),
+                (.gpu // "auto"),
+                (.genre // ""),
+                (.mount_state // "unmounted"),
+                (if .installed then "1" else "0" end)
+            ] | map(tostring | gsub("[\r\n\t\u001f]"; " ")) | join("\u001f")
+        ' <<<"$json"
+    else
+        "$PYTHON_BIN" -c '
+import json, sys
+def clean(v):
+    return str(v).replace("\r", " ").replace("\n", " ").replace("\t", " ").replace("\x1f", " ").strip()
+for p in json.load(sys.stdin):
+    fields = (
+        clean(p.get("id", "")),
+        clean(p.get("name", "")),
+        clean(p.get("icon") or "applications-games"),
+        clean(p.get("runtime") or "native"),
+        clean(p.get("gpu") or "auto"),
+        clean(p.get("genre") or ""),
+        clean(p.get("mount_state") or "unmounted"),
+        "1" if p.get("installed") else "0",
+    )
+    sys.stdout.write("\x1f".join(fields) + "\n")
+' <<<"$json"
+    fi
+}
+
+_spawn_detached() {
+    release_lock
+    local -a argv=("$@")
+    if have_cmd uwsm && [[ -n "${UWSM_ID:-}" ]]; then
+        setsid -f uwsm app -- "${argv[@]}" </dev/null >/dev/null 2>&1 || true
+    elif have_cmd hyprctl && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+        local cmd_str=""
+        printf -v cmd_str '%q ' "${argv[@]}"
+        hyprctl dispatch exec -- "${cmd_str% }" >/dev/null 2>&1 || \
+            setsid -f "${argv[@]}" </dev/null >/dev/null 2>&1 || true
+    else
+        setsid -f "${argv[@]}" </dev/null >/dev/null 2>&1 || true
+    fi
+}
+
+# ------------------------------------------------------------------------------
+# Rofi custom modi provider (runs BEFORE single-instance dmenu locking)
+# Protocol: ROFI_RETV == 0 -> initial list, 1 -> launch, 10 -> mount,
+#           11 -> unmount, 12 -> launch on iGPU (ROFI_INFO=pid)
+# ------------------------------------------------------------------------------
+rofi_mode_main() {
+    if [[ -z "$PYTHON_BIN" || ! -r "$MASTER_RUNNER" ]]; then
+        printf '\0message\x1f<span color="#cc6666">master_runner.py unavailable: %s</span>\n' \
+            "$(escape_pango "$MASTER_RUNNER")"
+        exit 0
+    fi
+
+    case "${ROFI_RETV:-0}" in
+        0)
+            printf '\0prompt\x1f🎮 Games\n'
+            printf '\0message\x1f<span alpha="70%%">Enter</span> launch  <span alpha="40%%">•</span>  <span alpha="70%%">Alt+i</span> iGPU  <span alpha="40%%">•</span>  <span alpha="70%%">Alt+m</span> mount  <span alpha="40%%">•</span>  <span alpha="70%%">Alt+u</span> unmount\n'
+            printf '\0markup-rows\x1ftrue\n'
+            printf '\0use-hot-keys\x1ftrue\n'
+
+            local raw=""
+            raw="$(fetch_profiles_tsv "false" || true)"
+            if [[ -z "$raw" ]]; then
+                raw="$(fetch_profiles_tsv "true" || true)"
+            fi
+            local pid name icon runtime gpu genre mstate installed
+            while IFS=$'\x1f' read -r pid name icon runtime gpu genre mstate installed; do
+                [[ -z "$pid" ]] && continue
+                local esc_name detail display
+                esc_name="$(escape_pango "$name")"
+                if [[ -n "$genre" ]]; then
+                    detail="$(escape_pango "$runtime • $genre • $mstate")"
+                else
+                    detail="$(escape_pango "$runtime • $gpu • $mstate")"
+                fi
+                display="${esc_name} <span size='small' alpha='55%'>${detail}</span>"
+                printf '%s\0icon\x1f%s\x1finfo\x1f%s\n' "$display" "${icon:-applications-games}" "$pid"
+            done <<<"$raw"
+            ;;
+        1|10|11|12)
+            local pid="${ROFI_INFO:-}"
+            [[ -z "$pid" ]] && exit 0
+            local action="launch" gpu_override=""
+            case "${ROFI_RETV}" in
+                10) action="mount" ;;
+                11) action="unmount" ;;
+                12) action="launch"; gpu_override="integrated" ;;
+            esac
+            case "$action" in
+                launch)
+                    local -a extra_args=()
+                    if [[ -n "$gpu_override" ]]; then
+                        extra_args=(--gpu "$gpu_override")
+                        notify normal "Launching $pid (iGPU)" "" "input-gaming"
+                    else
+                        notify normal "Launching $pid" "" "input-gaming"
+                    fi
+                    _spawn_detached "$PYTHON_BIN" "$MASTER_RUNNER" run "$pid" "${extra_args[@]}"
+                    ;;
+                mount)
+                    notify normal "Mounting $pid" "" "drive-harddisk"
+                    _spawn_detached "$PYTHON_BIN" "$MASTER_RUNNER" mount "$pid"
+                    ;;
+                unmount)
+                    notify normal "Unmounting $pid" "" "media-eject"
+                    _spawn_detached "$PYTHON_BIN" "$MASTER_RUNNER" unmount "$pid"
+                    ;;
+            esac
+            ;;
+        *) exit 0 ;;
+    esac
+    exit 0
+}
+
+if [[ "${1:-}" == "--rofi-mode" ]]; then
+    rofi_mode_main
+fi
+
+# ------------------------------------------------------------------------------
+# Locking & error traps (dmenu / wizard modes)
+# ------------------------------------------------------------------------------
+readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/master_runner_rofi.lock"
+umask 077
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+    exit 0
+fi
+trap 'cleanup_all' EXIT
+
 on_unexpected_error() {
     local code=$1 line=$2
     log_error "Unhandled error at line $line (exit $code)."
-    notify critical "Game Runner — Error" "Unexpected failure at line $line."
+    notify critical "Master Game Runner — Error" "Unexpected failure at line $line." "dialog-error"
     exit "$code"
 }
 trap 'on_unexpected_error $? $LINENO' ERR
 
 require_commands() {
-    local c
-    for c in "${REQUIRED_CMDS[@]}"; do
-        have_cmd "$c" || fatal "Missing required command: $c" "Missing dependency: $c (pacman -S $c)"
-    done
-    [[ -f "$MASTER_RUNNER" && -r "$MASTER_RUNNER" ]] || fatal "Controller missing: $MASTER_RUNNER" "master_runner.py not found at $MASTER_RUNNER"
+    have_cmd rofi || fatal "Missing required command: rofi" "Install rofi (pacman -S rofi-wayland)"
+    [[ -n "$PYTHON_BIN" ]] || fatal "Missing required command: python3" "CPython >= 3.15 is required"
+    [[ -f "$MASTER_RUNNER" && -r "$MASTER_RUNNER" ]] || \
+        fatal "Controller missing: $MASTER_RUNNER" "master_runner.py not found at $MASTER_RUNNER"
 }
 
 # ------------------------------------------------------------------------------
-# Memory persistence (last selected game)
+# Memory persistence (atomic updates in XDG_STATE_HOME)
 # ------------------------------------------------------------------------------
-ensure_memory_file() {
-    if [[ ! -f "$MEMORY_FILE" ]]; then
-        mkdir -p -- "$(dirname "$MEMORY_FILE")"
-        touch -- "$MEMORY_FILE"
-    fi
-}
-
 read_memory() {
     local key="$1"
     [[ -f "$MEMORY_FILE" ]] || return 0
@@ -245,38 +259,32 @@ read_memory() {
 
 write_memory() {
     local key="$1" val="$2"
-    ensure_memory_file
-    # shellcheck disable=SC2016
-    sed -i "/^${key}=/d" "$MEMORY_FILE" 2>/dev/null || true
-    printf '%s=%s\n' "$key" "$val" >> "$MEMORY_FILE"
+    local dir tmp
+    dir="$(dirname -- "$MEMORY_FILE")"
+    mkdir -p -- "$dir"
+    tmp="$(mktemp "$dir/.rofi_memory.XXXXXX")"
+    if [[ -f "$MEMORY_FILE" ]]; then
+        grep -Ev "^${key}=" "$MEMORY_FILE" > "$tmp" 2>/dev/null || true
+    fi
+    printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    mv -f -- "$tmp" "$MEMORY_FILE"
 }
 
 # ------------------------------------------------------------------------------
-# Rofi helpers (mirrors rofi_theme.sh)
+# Generic string menu (wizard)
 # ------------------------------------------------------------------------------
-is_rofi_abort_exit() {
-    local code=$1
-    [[ $code -eq 1 || $code -eq 130 || $code -eq 143 ]] && return 0
-    (( code >= 10 && code <= 28 )) && return 1
-    return 1
-    # 1/130/143 are user aborts; 10-28 are custom keybinds which we handle as success
-}
-
-# Generic string menu (for main options) — strict index matching like rofi_theme.sh
 run_menu() {
     local prompt="$1" allow_custom="$2" default_selection="${3:-}"
     shift 3
     local options=("$@")
     local selected exit_code=0
 
-    local -a rofi_cmd=(rofi -dmenu -i -p "$prompt" -theme-str "$ROFI_THEME_STR" -format s)
+    local -a rofi_cmd=(rofi -dmenu -i -p "$prompt" -theme-str "$ROFI_THEME_BASE" -format s)
     [[ "$allow_custom" == "false" ]] && rofi_cmd+=(-no-custom)
-    if [[ -f "$ROFI_CONFIG" ]]; then
-        rofi_cmd+=(-theme "$ROFI_CONFIG")
-    fi
+    [[ -f "$ROFI_CONFIG" ]] && rofi_cmd+=(-theme "$ROFI_CONFIG")
 
     if (( ${#options[@]} > 0 )); then
-        local sel_row=0
+        local sel_row=0 i
         if [[ -n "$default_selection" ]]; then
             for i in "${!options[@]}"; do
                 if [[ "${options[$i]}" == "$default_selection" ]]; then
@@ -286,250 +294,124 @@ run_menu() {
             done
         fi
         rofi_cmd+=(-selected-row "$sel_row")
-        selected=$(printf '%s\n' "${options[@]}" | "${rofi_cmd[@]}") || exit_code=$?
+        selected="$(printf '%s\n' "${options[@]}" | "${rofi_cmd[@]}")" || exit_code=$?
     else
-        selected=$("${rofi_cmd[@]}" </dev/null) || exit_code=$?
+        selected="$("${rofi_cmd[@]}" </dev/null)" || exit_code=$?
     fi
 
     if [[ $exit_code -eq 0 ]]; then
         printf '%s' "$selected"
         return 0
     fi
-    if [[ $exit_code -eq 1 || $exit_code -eq 130 || $exit_code -eq 143 ]]; then
-        return 1
-    fi
-    if (( exit_code >= 10 && exit_code <= 28 )); then
-        # custom key — treat as abort for generic menu; caller should use game picker for customs
+    if [[ $exit_code -eq 1 || $exit_code -eq 130 || $exit_code -eq 143 ]] || (( exit_code >= 10 && exit_code <= 28 )); then
         return 1
     fi
     fatal "Rofi failed at '$prompt' (exit $exit_code)"
 }
 
-escape_pango() {
-    local s="$1"
-    s="${s//&/&amp;}"
-    s="${s//</&lt;}"
-    s="${s//>/&gt;}"
-    s="${s//\"/&quot;}"
-    s="${s//\'/&apos;}"
-    printf '%s' "$s"
-}
-
 usage() {
     cat <<'EOF'
-rofi_game_runner.sh — Rofi menu for Master Game Runner
+rofi_game_runner.sh — Rofi frontend for Master Game Runner Engine
 
 USAGE:
   rofi_game_runner.sh [OPTIONS]
 
 OPTIONS:
-  --all, -a          Show all profiles (default: installed only)
+  --all, -a          Show all profiles (and remember filter)
+  --installed        Show installed profiles only (resets saved filter)
   --no-toggle        Don't kill existing rofi (disable toggle behaviour)
-  --rofi-mode        Internal: rofi custom modi provider
-  --wizard           Show main wizard (Launch / Mount / Doctor ...)
+  --wizard, -w       Show main wizard (Launch / Mount / Doctor / Validate)
+  --rofi-mode        Internal: Rofi custom modi provider
   -h, --help         Show help
 
-KEYS (game picker — installed only, searchable):
+KEYS (game picker):
   Enter              Launch selected game
   Alt+i              Launch on iGPU only (battery saver)
-  Type               Fuzzy filter (fzf, case-insensitive)
-  ↑↓ / Tab           Navigate (scrollable, 10 visible)
   Alt+m              Mount game data (DwarFS + overlay)
   Alt+u              Unmount game data
   Esc                Cancel
 
 ENV:
   MASTER_RUNNER      Override path to master_runner.py
-  ROFI_CONFIG        Override rofi theme path
-
-EXAMPLES:
-  ./rofi_game_runner.sh
-  ./rofi_game_runner.sh --all
-  ./rofi_game_runner.sh --wizard
-  rofi -show games -modi "games:./rofi_game_runner.sh --rofi-mode"
-
+  ROFI_CONFIG        Override Rofi theme path
+  TERMINAL           Preferred terminal emulator for wizard diagnostics
 EOF
     exit 0
 }
 
 # ------------------------------------------------------------------------------
-# Profile catalogue (python, no subprocess forks)
+# Actions
 # ------------------------------------------------------------------------------
-generate_raw() {
-    local show_all="$1"
-    python3 - "$show_all" "$MASTER_RUNNER" <<'PY' 2>/dev/null
-import sys, importlib.util
-from pathlib import Path
-show_all = sys.argv[1] == "true"
-master_path = Path(sys.argv[2]).expanduser()
-spec = importlib.util.spec_from_file_location("master_runner", str(master_path))
-try:
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # type: ignore
-except SystemExit as e:
-    print(f"ERR SystemExit: {e}", file=sys.stderr)
-    sys.exit(2)
-except Exception as e:
-    print(f"ERR import: {e}", file=sys.stderr)
-    sys.exit(2)
-mgr = mod.ProfileManager()
-profs = mod.catalogue(mgr, show_all=show_all)
-for p in profs:
-    paths = None
-    try:
-        paths = mod.resolve_paths(p)
-        st = mod.MountEngine.status(paths)
-        mstate = str(st.state)
-    except Exception:
-        mstate = "unknown"
-    raw_icon = (p.icon or "").strip() or "applications-games"
-    # Intelligent icon fallback — dynamic, not hardcoded
-    icon = raw_icon
-    if icon.startswith("/") and not Path(icon).is_file():
-        # Probe game_dir for a usable icon (fast, 2-level bounded search, no deep walk)
-        found = None
-        try:
-            # Prefer the resolved game_dir if we have it
-            search_roots = []
-            if paths is not None and hasattr(paths, 'game_dir'):
-                search_roots.append(Path(paths.game_dir))
-                # also check one level up for cases where icon was expected at root but lives in subdir
-                search_roots.append(Path(paths.game_dir) / "BeamNG.drive")
-            # Fallback: raw game_dir from profile
-            raw_gd = str(p.get("paths.game_dir","")).strip()
-            if raw_gd:
-                gd = Path(raw_gd).expanduser()
-                if not gd.is_absolute():
-                    gd = (p.path.parent / gd).resolve() if hasattr(p, 'path') else gd
-                if gd.is_dir() and gd not in search_roots:
-                    search_roots.append(gd)
-            for root in search_roots:
-                if not root.is_dir():
-                    continue
-                # common names first (fast path)
-                for cand in [root / "icon-beamng.ico", root / "icon.png", root / "icon.ico", root / "steam.png"]:
-                    if cand.is_file():
-                        found = cand
-                        break
-                if found:
-                    break
-                # bounded glob: top level + one subdir, small & fast
-                for pat in ["*.ico", "*.png", "*.jpg"]:
-                    for m in sorted(root.glob(pat)):
-                        if m.is_file():
-                            found = m
-                            break
-                    if found:
-                        break
-                    for sub in root.iterdir():
-                        if sub.is_dir() and not sub.is_symlink():
-                            # only check immediate subdir, no recursion
-                            try:
-                                for m in sorted(sub.glob(pat)):
-                                    if m.is_file():
-                                        found = m
-                                        break
-                                if found:
-                                    break
-                            except OSError:
-                                continue
-                    if found:
-                        break
-                if found:
-                    break
-        except Exception:
-            found = None
-        if found and Path(found).is_file():
-            icon = str(found)
-        else:
-            icon = "applications-games"  # theme fallback, always available via Papirus-Dark
-    runtime = p.runtime or "native"
-    gpu = str(p.get("graphics.gpu","auto") or "auto")
-    genre = str(p.get("meta.genre","") or "")
-    def clean(s):
-        return str(s).replace("\n"," ").replace("\r"," ").replace("\x1f"," ").replace("\t"," ").strip()
-    pid = clean(p.pid)
-    name = clean(p.name)
-    icon = clean(icon)
-    # Final safety: if still absolute and missing, force theme fallback
-    if icon.startswith("/") and not Path(icon).is_file():
-        icon = "applications-games"
-    sys.stdout.write(f"{pid}\x1f{name}\x1f{icon}\x1f{runtime}\x1f{gpu}\x1f{genre}\x1f{mstate}\x1f{1 if mod.profile_installed(p) else 0}\n")
-PY
+_do_launch() {
+    local pid="$1" name="$2" icon="$3" runtime="${4:-}" gpu_override="${5:-}"
+    local gpu_note=""
+    local -a extra_run_args=()
+    if [[ -n "$gpu_override" ]]; then
+        extra_run_args=(--gpu "$gpu_override")
+        gpu_note=" • $gpu_override"
+    fi
+    log_info "Launching $name ($pid)$gpu_note"
+    notify normal "Launching $name" "$pid • $runtime$gpu_note" "$icon"
+    _spawn_detached "$PYTHON_BIN" "$MASTER_RUNNER" run "$pid" "${extra_run_args[@]}"
+    printf ':: launching %s (%s)%s\n' "$name" "$pid" "$gpu_note" >&2
+}
+
+_do_mount() {
+    local pid="$1" name="$2" icon="$3"
+    log_info "Mounting $name ($pid)"
+    notify normal "Mounting $name" "$pid" "$icon"
+    _spawn_detached "$PYTHON_BIN" "$MASTER_RUNNER" mount "$pid"
+    printf ':: mounting %s (%s)\n' "$name" "$pid" >&2
+}
+
+_do_unmount() {
+    local pid="$1" name="$2" icon="$3"
+    log_info "Unmounting $name ($pid)"
+    notify normal "Unmounting $name" "$pid" "$icon"
+    _spawn_detached "$PYTHON_BIN" "$MASTER_RUNNER" unmount "$pid"
+    printf ':: unmounting %s (%s)\n' "$name" "$pid" >&2
 }
 
 # ------------------------------------------------------------------------------
-# Game picker — icon-aware, markup, fuzzy, with memory & custom keybinds
-# Returns selected pid via stdout and exit code indicates action:
-#   0 → launch, 10 → mount, 11 → unmount, 12 → toggle filter, 1 → abort
+# Game picker — icon-aware, Pango markup, fuzzy, with memory & custom keybinds
 # ------------------------------------------------------------------------------
 pick_game() {
-    local show_all="$1" default_action="${2:-launch}"  # "true"/"false"
-    local tmp_raw
-    tmp_raw=$(mktemp)
-    # shellcheck disable=SC2064
-    trap "rm -f -- $tmp_raw 2>/dev/null" RETURN
+    local show_all="$1" default_action="${2:-launch}"
+    local tmp_raw rofi_input rofi_out
+    tmp_raw="$(mktemp)"
+    rofi_input="$(mktemp)"
+    rofi_out="$(mktemp)"
+    TMP_FILES+=("$tmp_raw" "$rofi_input" "$rofi_out")
 
-    if ! generate_raw "$show_all" > "$tmp_raw"; then
-        # Fallback via list --json (rare)
-        rm -f "$tmp_raw"; tmp_raw=$(mktemp)
-        # shellcheck disable=SC2064
-        trap "rm -f -- $tmp_raw 2>/dev/null" RETURN
-        local json
-        local -a list_args=(list --json)
-        [[ "$show_all" == "true" ]] && list_args+=(--all)
-        json=$(python3 "$MASTER_RUNNER" "${list_args[@]}" 2>/dev/null || echo "[]")
-        if [[ -z "$json" || "$json" == "[]" ]]; then
-            fatal "No profiles found" "No profiles discovered via $MASTER_RUNNER"
-        fi
-        if have_cmd jq; then
-            echo "$json" | jq -r '.[] | [.id, .name, "applications-games", .runtime, "auto", "", "unknown", (if .installed then "1" else "0" end)] | join("\u001f")' > "$tmp_raw" || fatal "Failed to parse profile list"
-        else
-            echo "$json" | python3 -c '
-import json, sys
-for p in json.load(sys.stdin):
-    print("\x1f".join((str(p.get("id", "")), str(p.get("name", "")), "applications-games", str(p.get("runtime", "native")), "auto", "", "unknown", "1" if p.get("installed") else "0")))
-' > "$tmp_raw" || fatal "Failed to generate fallback list"
-        fi
+    if ! fetch_profiles_tsv "$show_all" > "$tmp_raw"; then
+        fatal "Profile discovery failed" "Could not query profiles from $MASTER_RUNNER"
+    fi
+
+    if [[ ! -s "$tmp_raw" && "$show_all" == "false" ]]; then
+        notify normal "No installed games" "Showing all declared profiles…" "input-gaming"
+        show_all="true"
+        fetch_profiles_tsv "true" > "$tmp_raw" || true
     fi
 
     if [[ ! -s "$tmp_raw" ]]; then
-        if [[ "$show_all" == "false" ]]; then
-            notify normal "No installed games" "Showing all profiles…"
-            pick_game "true" "$default_action"
-            return $?
-        fi
-        fatal "No displayable profiles" "No profiles in $(dirname "$MASTER_RUNNER")/profiles"
+        fatal "No displayable profiles" "No profiles found via $MASTER_RUNNER"
     fi
 
-    # total/hidden kept for debug; installed-only mode uses pids count
-    # shellcheck disable=SC2034
-    local total installed_count hidden_count
-    total=$(wc -l < "$tmp_raw" | tr -d ' ')
-    installed_count=$(grep -c $'\x1f1$' "$tmp_raw" 2>/dev/null || echo "$total")
-    # shellcheck disable=SC2034
-    hidden_count=$((total - installed_count))
-
-    # Build arrays with markup
     local -a pids=() displays=() icons=() names=() runtimes=()
-    local idx=0
-    # shellcheck disable=SC2034
-    local -a mounts=()  # retained for debugging
-    # shellcheck disable=SC2034
+    local idx=0 pid name icon runtime gpu genre mstate installed
     while IFS=$'\x1f' read -r pid name icon runtime gpu genre mstate installed; do
         [[ -z "$pid" ]] && continue
         pids[idx]="$pid"
         names[idx]="$name"
         runtimes[idx]="$runtime"
-        mounts[idx]="$mstate"
         icons[idx]="${icon:-applications-games}"
 
         local esc_name esc_runtime esc_gpu esc_genre esc_state detail display state_color
-        esc_name=$(escape_pango "$name")
-        esc_runtime=$(escape_pango "$runtime")
-        esc_gpu=$(escape_pango "$gpu")
-        esc_genre=$(escape_pango "$genre")
-        esc_state=$(escape_pango "$mstate")
+        esc_name="$(escape_pango "$name")"
+        esc_runtime="$(escape_pango "$runtime")"
+        esc_gpu="$(escape_pango "$gpu")"
+        esc_genre="$(escape_pango "$genre")"
+        esc_state="$(escape_pango "$mstate")"
         case "$mstate" in
             mounted) state_color="#a6e3a1" ;;
             stale)   state_color="#f38ba8" ;;
@@ -545,16 +427,13 @@ for p in json.load(sys.stdin):
         detail="${detail} <span alpha='30%'>•</span> <span color='${state_color}'>${esc_state}</span>"
         display="<b>${esc_name}</b>  <span size='small' alpha='55%'>${detail}</span>"
         displays[idx]="$display"
-        idx=$((idx+1))
+        idx=$((idx + 1))
     done < "$tmp_raw"
 
-    if (( ${#pids[@]} == 0 )); then
-        fatal "No displayable profiles" "Profile list empty after filtering"
-    fi
+    (( ${#pids[@]} > 0 )) || fatal "No displayable profiles" "Profile list empty"
 
-    # Memory: last selected pid → row index
-    local last_pid last_idx=0
-    last_pid=$(read_memory "last_game")
+    local last_pid last_idx=0 i
+    last_pid="$(read_memory "last_game")"
     if [[ -n "$last_pid" ]]; then
         for i in "${!pids[@]}"; do
             if [[ "${pids[$i]}" == "$last_pid" ]]; then
@@ -564,45 +443,33 @@ for p in json.load(sys.stdin):
         done
     fi
 
-    # Prepare rofi input with NUL icon metadata (bash cannot store \0, so use file)
-    local rofi_input rofi_out
-    rofi_input=$(mktemp)
-    rofi_out=$(mktemp)
-    # shellcheck disable=SC2064
-    trap "rm -f -- $rofi_input $rofi_out $tmp_raw 2>/dev/null" RETURN
-
     for i in "${!displays[@]}"; do
         printf '%s\0icon\x1f%s\n' "${displays[i]}" "${icons[i]}" >> "$rofi_input"
     done
 
-    local prompt mesg add_theme placeholder
+    local placeholder mesg theme_str
     if [[ "$show_all" == "true" ]]; then
-        prompt="🎮 Games"
-        placeholder="${#pids[@]} installed — all"
+        placeholder="${#pids[@]} profiles (all)"
     else
-        prompt="🎮 Games"
         placeholder="${#pids[@]} installed"
     fi
-    # Minimal mesg: only mount/unmount/igpu (Enter/navigate/Esc are obvious, placeholder replaces filter hint)
     mesg="<span alpha='70%'>Alt+i</span> iGPU  <span alpha='40%'>•</span>  <span alpha='70%'>Alt+m</span> mount  <span alpha='40%'>•</span>  <span alpha='70%'>Alt+u</span> unmount"
-    # Placeholder appears ghosted in entry, disappears on typing; list limited to 10 visible, scrollable
-    add_theme="entry { placeholder: \"$placeholder\"; } element-text { markup: true; } window { width: 720px; height: 500px; } listview { lines: 10; fixed-height: true; scrollbar: true; }"
+    theme_str="${ROFI_THEME_BASE} entry { placeholder: \"${placeholder}\"; }"
 
-    local rofi_args=(
-        -dmenu -i -p "$prompt" -mesg "$mesg" -markup-rows
+    local -a rofi_args=(
+        -dmenu -i -p "🎮 Games" -mesg "$mesg" -markup-rows
         -matching fuzzy -sort -sorting-method fzf -no-custom -format i
         -lines 10
         -kb-custom-1 "Alt+m" -kb-custom-2 "Alt+u" -kb-custom-3 "Alt+i"
         -selected-row "$last_idx"
     )
-    if [[ -f "$ROFI_CONFIG" ]]; then
-        rofi_args+=(-theme "$ROFI_CONFIG")
-    fi
-    rofi_args+=(-theme-str "$ROFI_THEME_STR $add_theme")
+    [[ -f "$ROFI_CONFIG" ]] && rofi_args+=(-theme "$ROFI_CONFIG")
+    rofi_args+=(-theme-str "$theme_str")
 
     local exit_code=0
     set +e
-    cat "$rofi_input" | rofi "${rofi_args[@]}" > "$rofi_out" || exit_code=$?
+    rofi "${rofi_args[@]}" < "$rofi_input" > "$rofi_out"
+    exit_code=$?
     set -e
 
     if [[ $exit_code -eq 1 || $exit_code -eq 130 || $exit_code -eq 143 ]]; then
@@ -610,92 +477,66 @@ for p in json.load(sys.stdin):
     fi
 
     local sel_idx
-    sel_idx=$(head -n 1 "$rofi_out" 2>/dev/null | tr -d '[:space:]')
-    if [[ -z "$sel_idx" ]]; then
-        return 1
-    fi
-    if ! [[ "$sel_idx" =~ ^[0-9]+$ ]] || (( sel_idx < 0 || sel_idx >= ${#pids[@]} )); then
+    sel_idx="$(head -n 1 "$rofi_out" 2>/dev/null | tr -d '[:space:]')"
+    if [[ -z "$sel_idx" ]] || ! [[ "$sel_idx" =~ ^[0-9]+$ ]] || (( sel_idx < 0 || sel_idx >= ${#pids[@]} )); then
         log_error "Invalid selection index: $sel_idx"
         return 1
     fi
 
     local sel_pid="${pids[sel_idx]}"
     local sel_name="${names[sel_idx]}"
+    local sel_icon="${icons[sel_idx]}"
+    local sel_runtime="${runtimes[sel_idx]}"
     write_memory "last_game" "$sel_pid"
 
-    # Dispatch based on exit code (10/11 for mount/unmount, 12 for iGPU launch)
     case "$exit_code" in
-        10)  _do_mount "$sel_pid" "$sel_name" "${icons[sel_idx]}" ;;
-        11)  _do_unmount "$sel_pid" "$sel_name" "${icons[sel_idx]}" ;;
-        12)  _do_launch "$sel_pid" "$sel_name" "${icons[sel_idx]}" "${runtimes[sel_idx]}" "integrated" ;;
+        10) _do_mount "$sel_pid" "$sel_name" "$sel_icon" ;;
+        11) _do_unmount "$sel_pid" "$sel_name" "$sel_icon" ;;
+        12) _do_launch "$sel_pid" "$sel_name" "$sel_icon" "$sel_runtime" "integrated" ;;
         0)
             case "$default_action" in
-                mount)        _do_mount "$sel_pid" "$sel_name" "${icons[sel_idx]}" ;;
-                unmount)      _do_unmount "$sel_pid" "$sel_name" "${icons[sel_idx]}" ;;
-                launch_igpu)  _do_launch "$sel_pid" "$sel_name" "${icons[sel_idx]}" "${runtimes[sel_idx]}" "integrated" ;;
-                *)            _do_launch "$sel_pid" "$sel_name" "${icons[sel_idx]}" "${runtimes[sel_idx]}" ;;
-            esac ;;
+                mount)       _do_mount "$sel_pid" "$sel_name" "$sel_icon" ;;
+                unmount)     _do_unmount "$sel_pid" "$sel_name" "$sel_icon" ;;
+                launch_igpu) _do_launch "$sel_pid" "$sel_name" "$sel_icon" "$sel_runtime" "integrated" ;;
+                *)           _do_launch "$sel_pid" "$sel_name" "$sel_icon" "$sel_runtime" ;;
+            esac
+            ;;
         *) return 1 ;;
     esac
     return 0
 }
 
-_do_launch() {
-    local pid="$1" name="$2" icon="$3" runtime="${4:-}" gpu_override="${5:-}"
-    release_lock
-    local gpu_note=""
-    local -a extra_run_args=()
-    if [[ -n "$gpu_override" ]]; then
-        extra_run_args=(--gpu "$gpu_override")
-        gpu_note=" • $gpu_override"
-    fi
-    log_info "Launching $name ($pid)$gpu_note"
-    notify normal "Launching $name" "$pid • $runtime$gpu_note"
-    if have_cmd dusky-run; then
-        setsid dusky-run python3 "$MASTER_RUNNER" run "$pid" "${extra_run_args[@]}" >/dev/null 2>&1 & disown 2>/dev/null || true
-    elif have_cmd hyprctl && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
-        local cmd
-        if [[ -n "$gpu_override" ]]; then
-            cmd=$(printf 'python3 %q run %q --gpu %q' "$MASTER_RUNNER" "$pid" "$gpu_override")
-        else
-            cmd=$(printf 'python3 %q run %q' "$MASTER_RUNNER" "$pid")
-        fi
-        hyprctl dispatch exec -- "$cmd" >/dev/null 2>&1 || nohup python3 "$MASTER_RUNNER" run "$pid" "${extra_run_args[@]}" >/dev/null 2>&1 & disown 2>/dev/null || true
-    else
-        nohup python3 "$MASTER_RUNNER" run "$pid" "${extra_run_args[@]}" >/dev/null 2>&1 & disown 2>/dev/null || true
-    fi
-    printf ':: launching %s (%s) via %s run %s%s\n' "$name" "$pid" "$MASTER_RUNNER" "$pid" "$gpu_note" >&2
-}
-
-_do_mount() {
-    local pid="$1" name="$2" icon="$3"
-    release_lock
-    log_info "Mounting $name ($pid)"
-    notify normal "Mounting $name" "$pid"
-    if have_cmd dusky-run; then
-        setsid dusky-run python3 "$MASTER_RUNNER" mount "$pid" >/dev/null 2>&1 & disown 2>/dev/null || true
-    else
-        nohup python3 "$MASTER_RUNNER" mount "$pid" >/dev/null 2>&1 & disown 2>/dev/null || true
-    fi
-    printf ':: mounting %s (%s)\n' "$name" "$pid" >&2
-}
-
-_do_unmount() {
-    local pid="$1" name="$2" icon="$3"
-    release_lock
-    log_info "Unmounting $name ($pid)"
-    notify normal "Unmounting $name" "$pid"
-    if have_cmd dusky-run; then
-        setsid dusky-run python3 "$MASTER_RUNNER" unmount "$pid" >/dev/null 2>&1 & disown 2>/dev/null || true
-    else
-        nohup python3 "$MASTER_RUNNER" unmount "$pid" >/dev/null 2>&1 & disown 2>/dev/null || true
-    fi
-    printf ':: unmounting %s (%s)\n' "$name" "$pid" >&2
-}
-
 # ------------------------------------------------------------------------------
-# Main wizard (optional) — mirrors rofi_theme.sh structure
+# Diagnostics terminal launcher & interactive wizard
 # ------------------------------------------------------------------------------
+find_terminal() {
+    local cand
+    for cand in "${TERMINAL:-}" foot kitty alacritty wezterm ghostty rio; do
+        [[ -n "$cand" ]] && have_cmd "$cand" && { printf '%s' "$cand"; return 0; }
+    done
+    return 1
+}
+
+run_in_terminal() {
+    local title="$1"
+    shift
+    local term
+    if term="$(find_terminal)"; then
+        local -a term_cmd=("$term")
+        case "$(basename -- "$term")" in
+            foot)      term_cmd+=(--app-id="master-runner-${title}" -e) ;;
+            kitty)     term_cmd+=(--class="master-runner-${title}" -e) ;;
+            alacritty) term_cmd+=(--class="master-runner-${title}" -e) ;;
+            wezterm)   term_cmd+=(start --) ;;
+            *)         term_cmd+=(-e) ;;
+        esac
+        _spawn_detached "${term_cmd[@]}" bash -c '"$@"; printf "\n[%s] done — press Enter\n" "$0"; read -r _' "$title" "$@"
+    else
+        "$@" 2>&1 | head -n 100
+        notify normal "Master Game Runner ($title)" "No terminal emulator detected; output sent to stderr/stdout"
+    fi
+}
+
 wizard_main() {
     local choice last_main
     local -a opts=(
@@ -710,18 +551,18 @@ wizard_main() {
         "🚪  Exit"
     )
     while true; do
-        last_main=$(read_memory "wizard_main")
-        choice=$(run_menu "Game Runner" false "$last_main" "${opts[@]}") || return 0
+        last_main="$(read_memory "wizard_main")"
+        choice="$(run_menu "Master Game Runner" false "$last_main" "${opts[@]}")" || return 0
         [[ -n "$choice" && "$choice" != "🚪  Exit" ]] && write_memory "wizard_main" "$choice"
         case "$choice" in
             "🎮  Launch Game")
-                SHOW_ALL="false" pick_game "false" || true
+                pick_game "$SHOW_ALL" "launch" || true
                 ;;
             "⚡  Launch Game (iGPU)")
-                SHOW_ALL="false" pick_game "false" "launch_igpu" || true
+                pick_game "$SHOW_ALL" "launch_igpu" || true
                 ;;
             "💾  Mount Game Data")
-                pick_game "false" "mount" || true
+                pick_game "$SHOW_ALL" "mount" || true
                 ;;
             "📤  Unmount Game Data")
                 pick_game "true" "unmount" || true
@@ -729,27 +570,19 @@ wizard_main() {
             "🔍  Toggle Filter"*)
                 if [[ "$SHOW_ALL" == "true" ]]; then SHOW_ALL="false"; else SHOW_ALL="true"; fi
                 write_memory "show_all" "$SHOW_ALL"
-                notify normal "Filter toggled" "$SHOW_ALL"
+                notify normal "Filter updated" "show_all=$SHOW_ALL"
                 ;;
             "🩺  Doctor"*)
-                if have_cmd foot; then
-                    foot --app-id=game-doctor -e bash -c "python3 \"$MASTER_RUNNER\" doctor; echo \"[doctor] done — press Enter\"; read" &
-                else
-                    python3 "$MASTER_RUNNER" doctor 2>&1 | head -n 100
-                    notify normal "Doctor" "Check terminal for details"
-                fi
+                run_in_terminal "doctor" "$PYTHON_BIN" "$MASTER_RUNNER" doctor
                 ;;
             "✅  Validate"*)
-                if have_cmd foot; then
-                    foot --app-id=game-validate -e bash -c "python3 \"$MASTER_RUNNER\" validate --all; echo \"[validate] done — press Enter\"; read" &
-                else
-                    python3 "$MASTER_RUNNER" validate --all 2>&1 | head -n 100
-                fi
+                run_in_terminal "validate" "$PYTHON_BIN" "$MASTER_RUNNER" validate --all
                 ;;
             "📂  Open Profiles"*)
-                have_cmd xdg-open && xdg-open "$SCRIPT_DIR/../profiles" >/dev/null 2>&1 & disown || true
+                if have_cmd xdg-open; then
+                    _spawn_detached xdg-open "$(dirname -- "$MASTER_RUNNER")/profiles"
+                fi
                 ;;
-            "🚪  Exit"* ) return 0 ;;
             *) return 0 ;;
         esac
     done
@@ -758,19 +591,20 @@ wizard_main() {
 # ------------------------------------------------------------------------------
 # CLI & entry
 # ------------------------------------------------------------------------------
-SHOW_ALL="false"
+SHOW_ALL=""
 SHOW_WIZARD="false"
 NO_TOGGLE="false"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --all|-a)       SHOW_ALL="true"; shift ;;
-        --no-toggle)    NO_TOGGLE="true"; shift ;;
-        --wizard|-w)    SHOW_WIZARD="true"; shift ;;
-        --help|-h)      usage ;;
-        --rofi-mode)    shift ;; # already handled, ignore
+        --all|-a)    SHOW_ALL="true"; shift ;;
+        --installed) SHOW_ALL="false"; shift ;;
+        --no-toggle) NO_TOGGLE="true"; shift ;;
+        --wizard|-w) SHOW_WIZARD="true"; shift ;;
+        --help|-h)   usage ;;
+        --rofi-mode) shift ;;
         --) shift; break ;;
-        -*)  printf 'unknown option: %s\n' "$1" >&2; usage ;;
+        -*) printf 'unknown option: %s\n' "$1" >&2; usage ;;
         *) break ;;
     esac
 done
@@ -778,18 +612,17 @@ done
 main() {
     require_commands
 
-    # Restore last filter from memory if not explicitly set
-    if [[ "$SHOW_ALL" == "false" ]]; then
+    if [[ -n "$SHOW_ALL" ]]; then
+        write_memory "show_all" "$SHOW_ALL"
+    else
         local mem_filter
-        mem_filter=$(read_memory "show_all")
-        if [[ "$mem_filter" == "true" ]]; then
-            SHOW_ALL="true"
-        fi
+        mem_filter="$(read_memory "show_all")"
+        SHOW_ALL="$([[ "$mem_filter" == "true" ]] && echo "true" || echo "false")"
     fi
 
-    # Toggle behaviour: second press kills rofi
+    # Toggle behaviour: second press closes active rofi window.
     if [[ "$NO_TOGGLE" == "false" ]] && pgrep -x rofi >/dev/null 2>&1; then
-        pkill rofi 2>/dev/null || true
+        pkill -x rofi 2>/dev/null || true
         exit 0
     fi
 
@@ -798,11 +631,7 @@ main() {
         exit 0
     fi
 
-    # Direct picker (default) — single shot, respects custom keybinds inside pick_game
-    if ! pick_game "$SHOW_ALL"; then
-        # Abort or toggle already handled; exit cleanly
-        exit 0
-    fi
+    pick_game "$SHOW_ALL" || exit 0
 }
 
 main "$@"

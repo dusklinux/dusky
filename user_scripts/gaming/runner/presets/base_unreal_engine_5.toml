@@ -1,6 +1,6 @@
 # ==============================================================================
-# Base Unreal Engine 5 (Wine/Proton) Preset
-# Optimized for heavy Unreal Engine 5 Direct3D 12 titles
+# Base Unreal Engine 5 (Wine / VKD3D-Proton) Preset
+# Optimized for Direct3D 12 Unreal Engine 5 titles.
 # ==============================================================================
 
 extends = "base_wine_dxvk"
@@ -9,19 +9,17 @@ extends = "base_wine_dxvk"
 type = "wine"
 
 [runtime.wine]
-sync_mode = "auto"
-dxvk = true
-vkd3d = true
-debug = "fixme-all"
-redistributables = ["VC_redist.x64.exe"]
-winetricks = []
+sync_mode           = "auto"
+large_address_aware = true
+dxvk                = true
+vkd3d               = true
+vkd3d_config        = "force_static_cbv"
+redistributables    = []
+winetricks          = []
 
 [graphics]
-gpu = "discrete"
-prefer_xwayland = false
+gpu                  = "auto"
+shader_cache_size_gb = 24
 
 [performance]
 gamemode = true
-
-[env]
-VKD3D_CONFIG = "force_static_cbv"

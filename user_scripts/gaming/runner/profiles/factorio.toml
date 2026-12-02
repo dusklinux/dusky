@@ -24,11 +24,10 @@ type = "native"
 
 [graphics]
 gpu = "integrated"
-wayland_native = true
 
 [graphics.gamescope]
 enabled = false
-mode = "embedded"
+mode = "borderless"
 # Factorio runs directly under pure Wayland.
 # Pure Wayland with the EGL interposer shim renders smoothly as com.factorio.Factorio.
 

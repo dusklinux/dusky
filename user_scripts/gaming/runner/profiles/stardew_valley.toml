@@ -28,11 +28,10 @@ type = "native"
 
 [graphics]
 gpu = "auto"
-wayland_native = true
 
 [graphics.gamescope]
 enabled = true
-mode = "embedded"
+mode = "borderless"
 
 [performance]
 gamemode = true
