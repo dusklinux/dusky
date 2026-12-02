@@ -45,6 +45,7 @@ from backends import (
     GraniteSTTClient,
     LlamaLLMClient,
     PhononTTSClient,
+    ResetResponse,
     Transcription,
     TTSChunk,
     drain_latest_vad_audio,
@@ -563,7 +564,7 @@ class VoicePipeline:
 
                 if item == PIPELINE_END:
                     break
-                if not isinstance(item, (TTSChunk, EndOfResponse)):
+                if not isinstance(item, (TTSChunk, ResetResponse, EndOfResponse)):
                     continue
 
                 deferred = self._tts.serve_response(
