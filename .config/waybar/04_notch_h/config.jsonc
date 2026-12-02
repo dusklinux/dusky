@@ -4,7 +4,7 @@
         "height": 32,
         "layer": "top",
         "reload_style_on_change": true,
-        "margin-top": 8,
+        "margin-top": 2,
         "modules-center": [
             "custom/launcher",
             "clock",
