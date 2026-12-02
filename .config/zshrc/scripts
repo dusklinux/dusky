@@ -4,6 +4,10 @@
 # Keep this wrapper in the current shell: print -z places a command
 # into the next prompt without executing it.
 #
+# Usage:
+#   scripts [initial query...]
+#   s [initial query...]
+#
 # Optional overrides:
 #   DUSKY_SCRIPTS_ROOT
 #   DUSKY_SCRIPTS_HELPER
@@ -16,6 +20,7 @@ function scripts() {
     local helper="${DUSKY_SCRIPTS_HELPER:-$HOME/user_scripts/tools/find_scripts/scripts_finder.py}"
     local buffer_file queued
     local result=0
+    local -a args
 
     if (( ! $+commands[python] )); then
         print -ru2 -- "Error: required command not found: python"
@@ -31,11 +36,16 @@ function scripts() {
         command mktemp "${TMPDIR:-/tmp}/dusky-scripts-buffer.XXXXXXXX"
     ) || return 1
 
-    {
-        command python "$helper" \
-            --root "$root" \
-            --buffer-file "$buffer_file"
+    args=(
+        --root "$root"
+        --buffer-file "$buffer_file"
+    )
+    if (( $# > 0 )); then
+        args+=(--query="$*")
+    fi
 
+    {
+        command python "$helper" "${args[@]}"
         result=$?
 
         # Copy-and-type retains the queued command even when copying fails.
