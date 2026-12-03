@@ -5,18 +5,28 @@ use std::os::fd::RawFd;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, xdg_runtime_dir};
-use crate::dsp::{DspParams, KeyAction, KeyClass, KeyEventMsg, PresetId, SynthEngine};
+use crate::dsp::{AudioMode, DspParams, KeyAction, KeyClass, KeyEventMsg, PresetId, SynthEngine};
+use crate::sample_pack::{PackTracker, SampleBank, load_soundpack};
 
 const EVENT_RING_CAPACITY: usize = 128;
 const EVENT_RING_MASK: usize = EVENT_RING_CAPACITY - 1;
 
 const TELEMETRY_RING_CAPACITY: usize = 64;
 const TELEMETRY_RING_MASK: usize = TELEMETRY_RING_CAPACITY - 1;
+
+const RETIRE_RING_CAPACITY: usize = 16;
+const RETIRE_RING_MASK: usize = RETIRE_RING_CAPACITY - 1;
+
+/// Provenance-free sentinel address representing "no pending bank update".
+/// Guaranteed never to collide with a valid `Box<SampleBank>` allocation (align >= 8)
+/// or with `null_mut()` (which represents an explicit unload to procedural mode).
+const NO_PENDING_BANK: *mut SampleBank = std::ptr::without_provenance_mut(1);
+const _: () = assert!(std::mem::align_of::<SampleBank>() >= 2);
 
 #[repr(C)]
 struct DcPwHandle {
@@ -70,12 +80,45 @@ impl StreamState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackLoadStatus {
+    ProceduralMode,
+    Loaded {
+        pack_name: String,
+        unique_clips: usize,
+        mapped_keys: usize,
+        skipped_clips: usize,
+        ram_bytes: usize,
+    },
+    FallbackToProcedural {
+        pack_name: String,
+        reason: String,
+    },
+}
+
+impl PackLoadStatus {
+    pub fn is_soundpack_active(&self) -> bool {
+        matches!(self, Self::Loaded { .. })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TelemetrySample {
     pub code: u16,
     pub is_release: bool,
     pub latency_us: u32,
 }
+
+#[derive(Clone, Copy)]
+struct RetiredBankPtr(*mut SampleBank);
+
+impl Default for RetiredBankPtr {
+    fn default() -> Self {
+        Self(std::ptr::null_mut())
+    }
+}
+
+unsafe impl Send for RetiredBankPtr {}
 
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -95,6 +138,13 @@ impl<T: Copy + Default, const N: usize> SpscRing<T, N> {
             tail: CachePadded(AtomicUsize::new(0)),
             slots: std::array::from_fn(|_| UnsafeCell::new(T::default())),
         }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        let head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
+        head.wrapping_sub(tail) >= N
     }
 
     fn push(&self, item: T, mask: usize) -> bool {
@@ -125,6 +175,7 @@ impl<T: Copy + Default, const N: usize> SpscRing<T, N> {
 
 struct AtomicDspParams {
     seq: AtomicU64,
+    mode: AtomicU32,
     preset: AtomicU32,
     volume: AtomicU32,
     max_voices: AtomicU32,
@@ -139,6 +190,7 @@ impl AtomicDspParams {
     fn new(params: DspParams) -> Self {
         Self {
             seq: AtomicU64::new(0),
+            mode: AtomicU32::new(params.mode as u32),
             preset: AtomicU32::new(params.preset as u32),
             volume: AtomicU32::new(params.volume.to_bits()),
             max_voices: AtomicU32::new(params.max_voices as u32),
@@ -154,6 +206,7 @@ impl AtomicDspParams {
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Release);
         std::sync::atomic::fence(Ordering::SeqCst);
+        self.mode.store(params.mode as u32, Ordering::Relaxed);
         self.preset.store(params.preset as u32, Ordering::Relaxed);
         self.volume.store(params.volume.to_bits(), Ordering::Relaxed);
         self.max_voices
@@ -176,6 +229,7 @@ impl AtomicDspParams {
         if (seq1 & 1) != 0 || seq1 == *last_seen {
             return None;
         }
+        let mode_raw = self.mode.load(Ordering::Relaxed);
         let preset_raw = self.preset.load(Ordering::Relaxed);
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let max_voices = self.max_voices.load(Ordering::Relaxed) as u8;
@@ -193,6 +247,7 @@ impl AtomicDspParams {
 
         *last_seen = seq2;
         Some(DspParams {
+            mode: AudioMode::from_index(mode_raw as usize),
             preset: PresetId::from_index(preset_raw as usize),
             volume,
             max_voices,
@@ -208,6 +263,8 @@ impl AtomicDspParams {
 struct AudioShared {
     events: SpscRing<KeyEventMsg, EVENT_RING_CAPACITY>,
     telemetry: SpscRing<TelemetrySample, TELEMETRY_RING_CAPACITY>,
+    retired_banks: SpscRing<RetiredBankPtr, RETIRE_RING_CAPACITY>,
+    pending_bank: AtomicPtr<SampleBank>,
     params: AtomicDspParams,
     negotiated_rate: AtomicU32,
     debug_enabled: AtomicBool,
@@ -217,6 +274,15 @@ struct AudioShared {
 }
 
 unsafe impl Sync for AudioShared {}
+
+#[inline]
+unsafe fn free_bank_ptr(ptr: *mut SampleBank) {
+    if !ptr.is_null() && ptr != NO_PENDING_BANK {
+        unsafe {
+            drop(Box::from_raw(ptr));
+        }
+    }
+}
 
 pub fn monotonic_now_ns() -> u64 {
     let mut ts = libc::timespec {
@@ -257,6 +323,24 @@ unsafe extern "C" fn rt_process_callback(
     let rate = shared.negotiated_rate.load(Ordering::Acquire);
     if rate > 0 && (rate as f32 - engine.sample_rate()).abs() > 0.5 {
         engine.set_sample_rate(rate as f32);
+    }
+
+    // Cheap read-only Acquire check avoids exclusive cache-line RMW on normal callbacks.
+    let peek = shared.pending_bank.load(Ordering::Acquire);
+    if peek != NO_PENDING_BANK {
+        let can_adopt = !engine.has_sample_bank() || !shared.retired_banks.is_full();
+        if can_adopt {
+            let incoming = shared.pending_bank.swap(NO_PENDING_BANK, Ordering::AcqRel);
+            if incoming != NO_PENDING_BANK {
+                let old = engine.install_sample_bank(incoming as *const SampleBank);
+                if !old.is_null() {
+                    let pushed = shared
+                        .retired_banks
+                        .push(RetiredBankPtr(old as *mut SampleBank), RETIRE_RING_MASK);
+                    debug_assert!(pushed, "retired_banks capacity checked before swap");
+                }
+            }
+        }
     }
 
     if let Some(updated) = shared.params.try_load_if_changed(last_seq) {
@@ -346,10 +430,48 @@ pub fn ensure_pipewire_available() {
     }
 }
 
+fn load_pack_for_config(cfg: &Config) -> (Option<Box<SampleBank>>, Option<PackTracker>, PackLoadStatus) {
+    if cfg.audio_mode() == AudioMode::Procedural {
+        return (None, None, PackLoadStatus::ProceduralMode);
+    }
+
+    let pack_name = cfg.audio.soundpack.clone();
+    let pack_dir = match cfg.effective_soundpack_path() {
+        Ok(p) => p,
+        Err(reason) => {
+            return (
+                None,
+                None,
+                PackLoadStatus::FallbackToProcedural { pack_name, reason },
+            );
+        }
+    };
+
+    match load_soundpack(&pack_dir, &pack_name) {
+        Ok(loaded) => {
+            let status = PackLoadStatus::Loaded {
+                pack_name,
+                unique_clips: loaded.bank.unique_clip_count(),
+                mapped_keys: loaded.bank.mapped_key_count(),
+                skipped_clips: loaded.skipped_clips,
+                ram_bytes: loaded.bank.approx_ram_bytes(),
+            };
+            (Some(loaded.bank), Some(loaded.tracker), status)
+        }
+        Err(reason) => (
+            None,
+            None,
+            PackLoadStatus::FallbackToProcedural { pack_name, reason },
+        ),
+    }
+}
+
 pub struct AudioEngine {
     handle: *mut DcPwHandle,
     shared: *mut AudioShared,
     active: bool,
+    pack_tracker: Option<PackTracker>,
+    pack_status: PackLoadStatus,
 }
 
 impl AudioEngine {
@@ -359,15 +481,25 @@ impl AudioEngine {
         let initial_rate = if sample_rate > 0 { sample_rate } else { 48_000 };
         let buffer_frames = cfg.audio.buffer_size;
 
+        let (initial_bank, pack_tracker, pack_status) = load_pack_for_config(cfg);
+
+        let mut synth = SynthEngine::new(initial_rate as f32, params);
+        if let Some(bank) = initial_bank {
+            let ptr = Box::into_raw(bank);
+            let _ = synth.install_sample_bank(ptr as *const SampleBank);
+        }
+
         let shared = Box::new(AudioShared {
             events: SpscRing::new(),
             telemetry: SpscRing::new(),
+            retired_banks: SpscRing::new(),
+            pending_bank: AtomicPtr::new(NO_PENDING_BANK),
             params: AtomicDspParams::new(params),
             negotiated_rate: AtomicU32::new(initial_rate),
             debug_enabled: AtomicBool::new(cfg.general.debug),
             active_voices: AtomicUsize::new(0),
             last_param_seq: UnsafeCell::new(0),
-            engine: UnsafeCell::new(SynthEngine::new(initial_rate as f32, params)),
+            engine: UnsafeCell::new(synth),
         });
         let shared_ptr = Box::into_raw(shared);
 
@@ -389,7 +521,9 @@ impl AudioEngine {
 
         if handle.is_null() {
             unsafe {
-                drop(Box::from_raw(shared_ptr));
+                let shared_box = Box::from_raw(shared_ptr);
+                let bank = (*shared_box.engine.get()).take_sample_bank();
+                free_bank_ptr(bank as *mut SampleBank);
             }
             let detail = unsafe { CStr::from_ptr(err_buf.as_ptr()) }
                 .to_string_lossy()
@@ -406,7 +540,100 @@ impl AudioEngine {
             handle,
             shared: shared_ptr,
             active: true,
+            pack_tracker,
+            pack_status,
         })
+    }
+
+    pub fn pack_status(&self) -> &PackLoadStatus {
+        &self.pack_status
+    }
+
+    pub fn is_soundpack_active(&self) -> bool {
+        self.pack_status.is_soundpack_active()
+    }
+
+    /// Reclaims any sample banks retired by the RT thread.
+    /// Fast no-op (two atomic loads) when empty; always called off the RT thread.
+    pub fn reclaim_retired(&self) {
+        let shared = unsafe { &*self.shared };
+        while let Some(RetiredBankPtr(ptr)) = shared.retired_banks.pop(RETIRE_RING_MASK) {
+            unsafe {
+                free_bank_ptr(ptr);
+            }
+        }
+    }
+
+    /// Publishes a new bank (or `null_mut()` to unload) into the lock-free handoff slot.
+    /// Any previously unconsumed bank displaced from the slot is freed immediately here.
+    fn publish_bank_ptr(&self, new_ptr: *mut SampleBank) {
+        self.reclaim_retired();
+        let shared = unsafe { &*self.shared };
+        let displaced = shared.pending_bank.swap(new_ptr, Ordering::AcqRel);
+        unsafe {
+            free_bank_ptr(displaced);
+        }
+    }
+
+    /// Updates runtime DSP parameters and debug flag without touching the active soundpack.
+    pub fn update_params(&self, params: DspParams, debug: bool) {
+        let shared = unsafe { &*self.shared };
+        shared.params.store(params);
+        shared.debug_enabled.store(debug, Ordering::Relaxed);
+    }
+
+    /// Synchronizes DSP parameters and (when needed) reloads or unloads the active soundpack
+    /// off the RT thread using signature-gated stat checks.
+    /// Returns `true` if the soundpack bank was reloaded or unloaded.
+    pub fn apply_config(&mut self, cfg: &Config, check_pack_disk: bool) -> bool {
+        self.reclaim_retired();
+        let params = cfg.to_dsp_params();
+        let debug = cfg.general.debug;
+
+        if cfg.audio_mode() == AudioMode::Procedural {
+            let had_pack = !matches!(self.pack_status, PackLoadStatus::ProceduralMode);
+            self.pack_tracker = None;
+            self.pack_status = PackLoadStatus::ProceduralMode;
+            // Switch params to procedural BEFORE unloading the bank so RT never sees a gap.
+            self.update_params(params, debug);
+            if had_pack {
+                self.publish_bank_ptr(std::ptr::null_mut());
+            }
+            return had_pack;
+        }
+
+        if check_pack_disk
+            && matches!(self.pack_status, PackLoadStatus::Loaded { .. })
+            && let (Some(tracker), Ok(pack_dir)) =
+                (self.pack_tracker.as_ref(), cfg.effective_soundpack_path())
+            && tracker.is_unchanged(&pack_dir, &cfg.audio.soundpack)
+        {
+            self.update_params(params, debug);
+            return false;
+        }
+
+        if !check_pack_disk && !matches!(self.pack_status, PackLoadStatus::ProceduralMode) {
+            self.update_params(params, debug);
+            return false;
+        }
+
+        let (bank_opt, tracker_opt, new_status) = load_pack_for_config(cfg);
+        self.pack_tracker = tracker_opt;
+        self.pack_status = new_status;
+
+        match bank_opt {
+            Some(bank) => {
+                // Publish bank BEFORE updating params so RT has the bank ready immediately.
+                self.publish_bank_ptr(Box::into_raw(bank));
+                self.update_params(params, debug);
+            }
+            None => {
+                // Switch to procedural fallback cleanly before unloading any old bank.
+                self.update_params(params, debug);
+                self.publish_bank_ptr(std::ptr::null_mut());
+            }
+        }
+        true
     }
 
     pub fn trigger(&self, msg: KeyEventMsg) -> bool {
@@ -422,12 +649,6 @@ impl AudioEngine {
             timestamp_ns: 0,
         };
         let _ = self.trigger(msg);
-    }
-
-    pub fn update_params(&self, params: DspParams, debug: bool) {
-        let shared = unsafe { &*self.shared };
-        shared.params.store(params);
-        shared.debug_enabled.store(debug, Ordering::Relaxed);
     }
 
     pub fn set_active(&mut self, active: bool) -> Result<(), String> {
@@ -505,17 +726,99 @@ impl AudioEngine {
 
 impl Drop for AudioEngine {
     fn drop(&mut self) {
+        // 1. Destroy PipeWire handle first so the RT thread is completely stopped and joined.
         if !self.handle.is_null() {
             unsafe {
                 dc_pw_destroy(self.handle);
             }
             self.handle = std::ptr::null_mut();
         }
+        // 2. Reclaim every retired, pending, and active SampleBank off the RT thread.
         if !self.shared.is_null() {
             unsafe {
-                drop(Box::from_raw(self.shared));
+                let shared_box = Box::from_raw(self.shared);
+                while let Some(RetiredBankPtr(ptr)) =
+                    shared_box.retired_banks.pop(RETIRE_RING_MASK)
+                {
+                    free_bank_ptr(ptr);
+                }
+                let pending = shared_box
+                    .pending_bank
+                    .swap(NO_PENDING_BANK, Ordering::AcqRel);
+                free_bank_ptr(pending);
+
+                let active = (*shared_box.engine.get()).take_sample_bank();
+                free_bank_ptr(active as *mut SampleBank);
             }
             self.shared = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_dsp_params_seqlock_propagates_mode_and_fields() {
+        let initial = DspParams::default();
+        let atomic = AtomicDspParams::new(initial);
+        let mut last_seq = 0;
+
+        assert!(atomic.try_load_if_changed(&mut last_seq).is_none());
+
+        let updated = DspParams {
+            mode: AudioMode::Procedural,
+            preset: PresetId::Typewriter,
+            volume: 1.10,
+            max_voices: 16,
+            stereo_width: 0.65,
+            enable_key_release: false,
+            release_volume: 0.25,
+            randomization: 0.20,
+            stabilizer_depth: 1.30,
+        };
+        atomic.store(updated);
+
+        let loaded = atomic
+            .try_load_if_changed(&mut last_seq)
+            .expect("seqlock should yield updated params");
+        assert_eq!(loaded, updated);
+        assert!(atomic.try_load_if_changed(&mut last_seq).is_none());
+    }
+
+    #[test]
+    fn spsc_ring_respects_full_guard_and_fifo_order() {
+        let ring: SpscRing<u32, 4> = SpscRing::new();
+        let mask = 3;
+        assert!(!ring.is_full());
+        for i in 0..4u32 {
+            assert!(ring.push(i + 10, mask));
+        }
+        assert!(ring.is_full());
+        assert!(!ring.push(99, mask));
+
+        for i in 0..4u32 {
+            assert_eq!(ring.pop(mask), Some(i + 10));
+        }
+        assert!(!ring.is_full());
+        assert_eq!(ring.pop(mask), None);
+    }
+
+    #[test]
+    fn sentinel_pointer_is_distinct_from_null_and_heap_allocations() {
+        assert!(!NO_PENDING_BANK.is_null());
+        let bank = Box::new(SampleBank {
+            pack_name: "check".into(),
+            clips: Vec::new().into_boxed_slice(),
+            mappings: [crate::sample_pack::UNMAPPED_CLIP; crate::sample_pack::EVDEV_TABLE_LEN],
+            defaults: Vec::new().into_boxed_slice(),
+        });
+        let raw = Box::into_raw(bank);
+        assert_ne!(raw, NO_PENDING_BANK);
+        assert!(!raw.is_null());
+        unsafe {
+            free_bank_ptr(raw);
         }
     }
 }

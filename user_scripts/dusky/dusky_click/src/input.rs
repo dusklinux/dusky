@@ -7,7 +7,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::audio::{AudioEngine, TelemetrySample, ensure_pipewire_available, monotonic_now_ns};
+use crate::audio::{
+    AudioEngine, PackLoadStatus, TelemetrySample, ensure_pipewire_available, monotonic_now_ns,
+};
 use crate::config::{Config, xdg_runtime_dir};
 use crate::dsp::{KeyAction, KeyEventMsg, classify_keycode};
 
@@ -1047,6 +1049,53 @@ fn min_timeout(current: Option<c_int>, candidate: c_int) -> Option<c_int> {
     })
 }
 
+fn log_pack_warnings(status: &PackLoadStatus, cfg: &Config, verbose: bool) {
+    if !verbose {
+        return;
+    }
+    match status {
+        PackLoadStatus::Loaded {
+            pack_name,
+            skipped_clips,
+            ..
+        } if *skipped_clips > 0 => {
+            eprintln!(
+                "[WARN] Skipped {skipped_clips} unreadable/invalid clip(s) while loading soundpack '{pack_name}'."
+            );
+        }
+        PackLoadStatus::FallbackToProcedural { pack_name, reason } => {
+            eprintln!(
+                "[WARN] Soundpack '{pack_name}' unavailable ({reason}); falling back to procedural preset '{}'.",
+                cfg.audio.preset
+            );
+        }
+        _ => {}
+    }
+}
+
+fn format_active_engine_tag(status: &PackLoadStatus, cfg: &Config) -> String {
+    match status {
+        PackLoadStatus::Loaded {
+            pack_name,
+            unique_clips,
+            mapped_keys,
+            ram_bytes,
+            ..
+        } => {
+            let kb = (*ram_bytes as f64) / 1024.0;
+            format!(
+                "mode=soundpack | pack={pack_name} ({unique_clips} clips, {mapped_keys} keys, {kb:.0}KB)"
+            )
+        }
+        PackLoadStatus::FallbackToProcedural { .. } => {
+            format!("mode=procedural (fallback) | preset={}", cfg.audio.preset)
+        }
+        PackLoadStatus::ProceduralMode => {
+            format!("mode=procedural | preset={}", cfg.audio.preset)
+        }
+    }
+}
+
 pub fn run_daemon(
     config_path: &Path,
     mut cfg: Config,
@@ -1152,16 +1201,14 @@ pub fn run_daemon(
         return Err(err);
     }
 
-    if verbose {
-        let rate = audio
-            .as_ref()
-            .map_or(if cfg.audio.sample_rate > 0 { cfg.audio.sample_rate } else { 48_000 }, |a| {
-                a.negotiated_rate()
-            });
+    if verbose && let Some(a) = audio.as_ref() {
+        log_pack_warnings(a.pack_status(), &cfg, verbose);
+        let rate = a.negotiated_rate();
         let latency_ms = cfg.audio.buffer_size as f32 / rate.max(1) as f32 * 1000.0;
+        let engine_tag = format_active_engine_tag(a.pack_status(), &cfg);
         println!(
-            "[CORE] Dusky Click started | preset={} | rate={}Hz | buffer={} (~{:.1}ms) | devices={}",
-            cfg.audio.preset, rate, cfg.audio.buffer_size, latency_ms, monitored
+            "[CORE] Dusky Click started | {engine_tag} | rate={rate}Hz | buffer={} (~{latency_ms:.1}ms) | devices={monitored}",
+            cfg.audio.buffer_size
         );
     }
 
@@ -1213,9 +1260,11 @@ pub fn run_daemon(
                     Ok(engine) => {
                         let _ = epoll_add(epfd, engine.event_fd(), TOKEN_AUDIO);
                         if verbose {
+                            log_pack_warnings(engine.pack_status(), &cfg, verbose);
                             println!(
-                                "[AUDIO] Reconnected to PipeWire ({}Hz)",
-                                engine.negotiated_rate()
+                                "[AUDIO] Reconnected to PipeWire ({}Hz, {})",
+                                engine.negotiated_rate(),
+                                format_active_engine_tag(engine.pack_status(), &cfg)
                             );
                         }
                         audio = Some(engine);
@@ -1464,6 +1513,10 @@ pub fn run_daemon(
                         continue;
                     }
 
+                    let soundpack_active = audio.as_ref().is_some_and(|a| a.is_soundpack_active());
+                    let release_enabled = !soundpack_active && cfg.synthesis.enable_key_release;
+                    let debug = cfg.general.debug;
+
                     let mut disconnected = false;
                     let mut audio_lost = false;
                     loop {
@@ -1491,8 +1544,6 @@ pub fn run_daemon(
                         }
 
                         let count = (n as usize) / std::mem::size_of::<libc::input_event>();
-                        let debug = cfg.general.debug;
-                        let release_enabled = cfg.synthesis.enable_key_release;
 
                         for ie in &read_buf[..count] {
                             if ie.type_ != EV_KEY {
@@ -1501,7 +1552,7 @@ pub fn run_daemon(
                             let action = match ie.value {
                                 1 => KeyAction::Press,
                                 0 if release_enabled => KeyAction::Release,
-                                _ => continue, // Ignore key-repeat (value == 2) and disabled releases
+                                _ => continue, // Ignore key-repeat (value == 2), soundpack releases, and disabled releases
                             };
                             if !should_emit_keycode(ie.code, is_touchpad, &cfg) {
                                 continue;
@@ -1562,6 +1613,11 @@ pub fn run_daemon(
 
                 _ => {}
             }
+        }
+
+        // Reclaim any sample banks retired by the RT thread after all evdev batches are dispatched.
+        if let Some(a) = audio.as_ref() {
+            a.reclaim_retired();
         }
 
         if verbose
@@ -1638,6 +1694,9 @@ fn handle_reload(
         match AudioEngine::new("Dusky Click", cfg) {
             Ok(engine) => {
                 let _ = epoll_add(epfd, engine.event_fd(), TOKEN_AUDIO);
+                if verbose {
+                    log_pack_warnings(engine.pack_status(), cfg, verbose);
+                }
                 *audio = Some(engine);
                 *next_reconnect_at = None;
                 if cfg.audio.idle_suspend_ms > 0 {
@@ -1652,7 +1711,12 @@ fn handle_reload(
             }
         }
     } else if let Some(a) = audio.as_mut() {
-        a.update_params(cfg.to_dsp_params(), cfg.general.debug);
+        // Signature-gated check: skips disk decoding on pure DSP slider edits (volume, stereo, etc.)
+        // while still reloading immediately if mode, pack, config.json, or clip files changed.
+        let bank_changed = a.apply_config(cfg, true);
+        if bank_changed && verbose {
+            log_pack_warnings(a.pack_status(), cfg, verbose);
+        }
         if cfg.audio.idle_suspend_ms == 0 && !a.is_active() {
             let _ = a.set_active(true);
         }
@@ -1669,12 +1733,13 @@ fn handle_reload(
     }
 
     if verbose {
+        let engine_tag = match audio.as_ref() {
+            Some(a) => format_active_engine_tag(a.pack_status(), cfg),
+            None => format!("mode={} | preset={}", cfg.audio.mode, cfg.audio.preset),
+        };
         println!(
-            "[CORE] Reloaded config | preset={} | vol={:.2} | release={} | mouse={}",
-            cfg.audio.preset,
-            cfg.audio.volume,
-            cfg.synthesis.enable_key_release,
-            cfg.devices.enable_mouse_sounds
+            "[CORE] Reloaded config | {engine_tag} | vol={:.2} | release={} | mouse={}",
+            cfg.audio.volume, cfg.synthesis.enable_key_release, cfg.devices.enable_mouse_sounds
         );
     }
 }

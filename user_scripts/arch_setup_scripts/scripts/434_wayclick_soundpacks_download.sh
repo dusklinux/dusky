@@ -5,11 +5,11 @@ set -euo pipefail
 
 # --- Configuration -----------------------------------------------------------
 readonly ZIP_URL="https://github.com/dusklinux/wayclick_soundpacks/archive/refs/heads/main.zip"
-readonly TARGET_DIR="${HOME:?HOME not set}/.config/wayclick"
+readonly TARGET_DIR="${XDG_CONFIG_HOME:-${HOME:?HOME not set}/.config}/dusky_click"
 readonly CACHE_DIR="${TARGET_DIR}/.dusk-soundpacks-cache"
 readonly CACHE_FILE="${CACHE_DIR}/dusk-soundpacks.zip"
 readonly SETTINGS_DIR="${HOME:?HOME not set}/.config/dusky/settings"
-readonly STATE_FILE="${SETTINGS_DIR}/wayclick_soundpack_git"
+readonly STATE_FILE="${SETTINGS_DIR}/dusky_click_soundpack_git"
 
 # --- Argument Parsing --------------------------------------------------------
 AUTO_MODE=0

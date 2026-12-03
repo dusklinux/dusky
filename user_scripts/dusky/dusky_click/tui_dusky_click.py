@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Dusky TUI schema for dusky_click — Native Procedural Keyboard Sound Synthesizer.
+Dusky TUI schema for dusky_click — Native Dual-Mode Keyboard Sound Engine.
 
 Manages all scalar TOML settings in $XDG_CONFIG_HOME/dusky/click/config.toml
 (default: ~/.config/dusky/click/config.toml) via TomlEngine while preserving
@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tomllib
 from pathlib import Path
 
 _DUSKY_TUI_ROOT = Path.home() / "user_scripts" / "dusky_tui"
@@ -19,6 +20,16 @@ if str(_DUSKY_TUI_ROOT) not in sys.path:
 
 from python.frontend.core_types import ConfigItem
 
+_DEFAULT_SOUNDPACK = "audio_pack_1"
+
+
+def _xdg_config_home() -> Path:
+    """Resolve XDG_CONFIG_HOME matching dusky_click's precedence."""
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        return Path(xdg_config).expanduser()
+    return Path.home() / ".config"
+
 
 def _resolve_target_file() -> str:
     """Resolve config.toml matching dusky_click's XDG_CONFIG_HOME precedence."""
@@ -26,6 +37,83 @@ def _resolve_target_file() -> str:
     if xdg_config:
         return str(Path(xdg_config).expanduser() / "dusky" / "click" / "config.toml")
     return "~/.config/dusky/click/config.toml"
+
+
+def _is_valid_pack_name(name: str) -> bool:
+    trimmed = name.strip()
+    return (
+        bool(trimmed)
+        and trimmed not in (".", "..")
+        and "/" not in trimmed
+        and "\\" not in trimmed
+        and "\x00" not in trimmed
+    )
+
+
+def _read_configured_pack_settings(target_file: str) -> tuple[str, str]:
+    """Read current audio.soundpack and audio.soundpack_dir from config.toml if present."""
+    cfg_path = Path(target_file).expanduser()
+    if not cfg_path.is_file():
+        return _DEFAULT_SOUNDPACK, ""
+    try:
+        with cfg_path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError):
+        return _DEFAULT_SOUNDPACK, ""
+    audio = data.get("audio")
+    if not isinstance(audio, dict):
+        return _DEFAULT_SOUNDPACK, ""
+    raw_pack = audio.get("soundpack")
+    raw_dir = audio.get("soundpack_dir")
+    pack = (
+        raw_pack.strip()
+        if isinstance(raw_pack, str) and _is_valid_pack_name(raw_pack)
+        else _DEFAULT_SOUNDPACK
+    )
+    pack_dir = raw_dir.strip() if isinstance(raw_dir, str) else ""
+    return pack, pack_dir
+
+
+def _discover_soundpacks(target_file: str) -> tuple[list[str], list[str]]:
+    """Discover valid soundpacks in the active dusky_click directory while preserving defaults."""
+    configured_pack, configured_dir = _read_configured_pack_settings(target_file)
+    base_dir = (
+        Path(configured_dir).expanduser()
+        if configured_dir
+        else _xdg_config_home() / "dusky_click"
+    )
+
+    installed: set[str] = set()
+    if base_dir.is_dir():
+        try:
+            for entry in base_dir.iterdir():
+                name = entry.name
+                if not name or name.startswith(".") or not _is_valid_pack_name(name):
+                    continue
+                if entry.is_dir() and (entry / "config.json").is_file():
+                    installed.add(name)
+        except OSError:
+            pass
+
+    options_set = set(installed)
+    options_set.add(_DEFAULT_SOUNDPACK)
+    if _is_valid_pack_name(configured_pack):
+        options_set.add(configured_pack)
+
+    options = sorted(options_set, key=lambda s: (s.lower(), s))
+    hints: list[str] = []
+    for name in options:
+        if name in installed:
+            if name == _DEFAULT_SOUNDPACK:
+                hints.append("Default soundpack (installed)")
+            else:
+                hints.append("Installed soundpack")
+        elif name == _DEFAULT_SOUNDPACK:
+            hints.append("Default pack (missing on disk — falls back to procedural)")
+        else:
+            hints.append("Configured pack (missing on disk — falls back to procedural)")
+
+    return options, hints
 
 
 _BIN_RESOLVE = (
@@ -131,6 +219,8 @@ USER_PRESETS_TAB = "Presets"
 HIDE_MISSING_ITEMS = False
 REQUIRE_ROOT = False
 
+_SOUNDPACK_OPTIONS, _SOUNDPACK_HINTS = _discover_soundpacks(TARGET_FILE)
+
 TABS = [
     "Audio",
     "Synthesis",
@@ -146,7 +236,7 @@ TAB_NOTICES = {
         "message": (
             "Edits save immediately in auto mode (TomlEngine regenerates config.toml "
             "without comments). Run System -> Reload Config (SIGHUP) so changes—"
-            "especially PipeWire stream parameters—apply live."
+            "especially mode/soundpack switches and PipeWire stream parameters—apply live."
         ),
     },
     2: {
@@ -164,8 +254,8 @@ TAB_NOTICES = {
         "message": (
             "Built-in presets are strict snapshots: any unlisted PipeWire, Device, or "
             "General setting reverts to its factory default (excluded_keywords stays "
-            "intact). To swap only the sound profile, edit Audio -> Sound Profile or "
-            "save a custom profile with Ctrl+P. Reload Config afterward to apply live."
+            "intact). To swap only the soundpack or procedural profile, edit Audio tab "
+            "items directly or save a custom profile with Ctrl+P. Reload Config afterward."
         ),
     },
 }
@@ -178,6 +268,52 @@ _PRESET_CONFIRM = (
 
 SCHEMA: dict[int, list[ConfigItem]] = {
     0: [
+        ConfigItem(
+            label="Audio Mode",
+            key="mode",
+            scope="audio",
+            type_="picker",
+            default="soundpack",
+            options=[
+                "soundpack",
+                "procedural",
+            ],
+            hints=[
+                "Native .wav/.ogg packs with automatic procedural ISO fallback (default)",
+                "Zero-asset 4-layer procedural mechanical switch synthesizer",
+            ],
+            group="Sound",
+            extended_help=(
+                "**Audio Engine Mode (`audio.mode`)**\n\n"
+                "Selects between native `.wav`/`.ogg` sample packs and the built-in "
+                "procedural mechanical keyboard synthesizer.\n\n"
+                "- **`soundpack` (default):** Decodes the active pack off the RT thread "
+                "with lock-free playback and automatic fallback to `audio.preset` if the "
+                "pack is missing on a fresh ISO.\n"
+                "- **`procedural`:** Runs the zero-asset 4-layer DSP synthesizer directly.\n"
+                "- **Apply live:** Run **System -> Reload Config** (SIGHUP)."
+            ),
+        ),
+        ConfigItem(
+            label="Soundpack",
+            key="soundpack",
+            scope="audio",
+            type_="picker",
+            default=_DEFAULT_SOUNDPACK,
+            options=_SOUNDPACK_OPTIONS,
+            hints=_SOUNDPACK_HINTS,
+            group="Sound",
+            extended_help=(
+                "**Active Soundpack (`audio.soundpack`)**\n\n"
+                "Selects the soundpack directory inside `audio.soundpack_dir` "
+                "(default: `$XDG_CONFIG_HOME/dusky_click/<pack>/config.json`).\n\n"
+                "- **Dynamic discovery:** Packs containing `config.json` are scanned "
+                "automatically on launch (`audio_pack_1` is always kept selectable).\n"
+                "- **Graceful ISO fallback:** If the selected pack is absent or has no "
+                "playable clips, `dusky_click` falls back cleanly to `audio.preset`.\n"
+                "- **Apply live:** Run **System -> Reload Config** (SIGHUP)."
+            ),
+        ),
         ConfigItem(
             label="Sound Profile",
             key="preset",
@@ -203,7 +339,9 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             group="Sound",
             extended_help=(
                 "**Procedural Sound Profile (`audio.preset`)**\n\n"
-                "Selects the base acoustic model synthesized by `dusky_click`.\n\n"
+                "Selects the base acoustic model synthesized by `dusky_click` when "
+                "`audio.mode = \"procedural\"`, and serves as the automatic fallback "
+                "profile whenever a configured soundpack is missing.\n\n"
                 "- **Fallback:** Unknown names default to `thocky_linear`.\n"
                 "- **Preserves other settings:** Changing this item only updates "
                 "`audio.preset`, keeping your PipeWire, device, and synthesis tweaks intact.\n"
@@ -222,7 +360,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             group="Sound",
             extended_help=(
                 "**Master Output Gain (`audio.volume`)**\n\n"
-                "Controls overall synthesized output volume.\n\n"
+                "Controls overall output volume across both soundpack and procedural modes.\n\n"
                 "- **Range:** `0.05` to `1.50` (default `0.85`).\n"
                 "- **Protection:** Internal soft-clipping prevents harsh digital distortion "
                 "above `1.00`.\n"
@@ -242,7 +380,8 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help=(
                 "**Stereo Spatialization (`audio.stereo_width`)**\n\n"
                 "Pans keystrokes across the stereo field based on physical keyboard column.\n\n"
-                "- **Range:** `0.00` (centered mono) to `1.00` (full wide stereo).\n"
+                "- **`0.00`:** Preserves native stereo recordings untouched (or centered mono).\n"
+                "- **`> 0.00`:** Gently pans across keyboard columns up to `1.00`.\n"
                 "- **Default:** `0.35`.\n"
                 "- **Apply live:** Run **System -> Reload Config** (SIGHUP)."
             ),
@@ -261,8 +400,8 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help=(
                 "**Preferred PipeWire Sample Rate (`audio.sample_rate`)**\n\n"
                 "Sets the target sample rate in Hz for the PipeWire audio stream.\n\n"
-                "- **`0` (default):** Auto-matches the active PipeWire graph rate to avoid "
-                "resampling overhead.\n"
+                "- **`0` (default):** Auto-matches the active PipeWire graph rate; sample "
+                "packs use real-time 4-point Cubic Hermite resampling for any graph rate.\n"
                 "- **Explicit rates:** Non-zero values are clamped by `dusky_click` to "
                 "`8000`–`192000` Hz (common presets: `44100`, `48000`, `96000`, `192000`).\n"
                 "- **Stream rebuild:** Changing this triggers a PipeWire stream format update "
@@ -302,7 +441,8 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             group="PipeWire",
             extended_help=(
                 "**Maximum Polyphonic Voices (`audio.max_voices`)**\n\n"
-                "Caps how many simultaneous keystroke voices can ring out at once.\n\n"
+                "Caps how many simultaneous keystroke voices (sample and procedural combined) "
+                "can ring out at once.\n\n"
                 "- **Range:** `1` to `32` (`MAX_VOICES = 32`; recommended `8`–`32`).\n"
                 "- **Default:** `32`.\n"
                 "- **Apply live:** Run **System -> Reload Config** (SIGHUP)."
@@ -343,6 +483,9 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "**Key-Up Release Synthesis (`synthesis.enable_key_release`)**\n\n"
                 "Synthesizes softer top-out sounds when a key is released (`EV_KEY` value `0`).\n\n"
                 "- **Default:** `true`.\n"
+                "- **Mode scope:** Active in `procedural` mode and procedural fallback; "
+                "ignored while a sample pack is actively playing to prevent double-triggered "
+                "clips.\n"
                 "- **Nested control:** Expand this row to adjust **Release Volume**.\n"
                 "- **Apply live:** Run **System -> Reload Config** (SIGHUP)."
             ),
@@ -361,7 +504,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help=(
                 "**Key-Up Release Gain Scale (`synthesis.release_volume`)**\n\n"
                 "Relative volume multiplier applied to key-release top-out sounds compared to "
-                "downstroke sounds.\n\n"
+                "downstroke sounds (procedural mode and procedural fallback).\n\n"
                 "- **Range:** `0.10` to `0.80` (default `0.35`).\n"
                 "- **Dependency:** Only audible while **Key Release Sounds** is enabled."
             ),
@@ -378,10 +521,11 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             group="Character",
             extended_help=(
                 "**Micro-Randomization Intensity (`synthesis.randomization`)**\n\n"
-                "Controls per-keystroke variation in pitch, timbre, and gain to prevent "
-                "repetitive machine-gun artifacts.\n\n"
-                "- **Range:** `0.00` (identical hits) to `1.00` (maximum organic variation).\n"
-                "- **Default:** `0.50`."
+                "Controls per-keystroke variation to prevent repetitive machine-gun artifacts.\n\n"
+                "- **Procedural mode:** Varies pitch, timbre, decay, and gain.\n"
+                "- **Soundpack mode:** Applies gentle gain (±8%) and pitch (±1.5%) micro-jitter "
+                "so spoken and SFX clips stay natural. Set to `0.00` for bit-exact playback.\n"
+                "- **Range:** `0.00` to `1.00` (default `0.50`)."
             ),
         ),
         ConfigItem(
@@ -397,7 +541,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help=(
                 "**Stabilized Key Acoustic Depth (`synthesis.stabilizer_depth`)**\n\n"
                 "Scales the deeper resonant body synthesized for large stabilized keys "
-                "(Spacebar, Enter, Backspace, Shift).\n\n"
+                "(Spacebar, Enter, Backspace) in procedural mode and procedural fallback.\n\n"
                 "- **Range:** `0.50` (lighter) to `1.50` (deeper thock).\n"
                 "- **Default:** `1.00`."
             ),
@@ -413,7 +557,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             group="Touchpad",
             extended_help=(
                 "**Allow Trackpad Click Sounds (`devices.enable_trackpad_sounds`)**\n\n"
-                "Permits touchpad and trackpad click events to trigger synthesized sounds.\n\n"
+                "Permits touchpad and trackpad click events to trigger sounds.\n\n"
                 "- **Default:** `false`.\n"
                 "- **Note:** When enabled, **Auto-Detect Touchpads** and `excluded_keywords` "
                 "filtering are bypassed.\n"
@@ -444,8 +588,10 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             default=False,
             group="Mouse",
             extended_help=(
-                "**Mouse Micro-Switch Sounds (`devices.enable_mouse_sounds`)**\n\n"
-                "Synthesizes dedicated micro-switch click sounds for mouse buttons.\n\n"
+                "**Mouse Button Sounds (`devices.enable_mouse_sounds`)**\n\n"
+                "Enables click audio for mouse buttons (`0x110`–`0x11f`).\n\n"
+                "- **Soundpack mode:** Plays the mapped button clip from `config.json` if "
+                "present, otherwise falls back to the dedicated procedural micro-switch click.\n"
                 "- **Default:** `false`.\n"
                 "- **Apply live:** Run **System -> Reload Config** to rebind evdev listeners."
             ),
@@ -546,8 +692,8 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help=(
                 "**Live-Reload Configuration (`dusky_click reload`)**\n\n"
                 "Sends `SIGHUP` to the active `dusky_click` daemon so changes saved to "
-                "`config.toml` (sound profile, DSP parameters, PipeWire stream format, and "
-                "device filters) take effect immediately without a manual stop/start."
+                "`config.toml` (mode, soundpack, edited pack files, DSP parameters, PipeWire "
+                "stream format, and device filters) take effect immediately."
             ),
         ),
         ConfigItem(
@@ -560,7 +706,8 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             group="Diagnostics",
             extended_help=(
                 "**Inspect Daemon Status (`dusky_click status`)**\n\n"
-                "Suspends the TUI to display live daemon state, PID, and runtime details.\n\n"
+                "Suspends the TUI to display live daemon state, PID, active mode, soundpack, "
+                "procedural preset, and runtime paths.\n\n"
                 "Exit code `0` indicates the daemon is running; exit code `3` indicates it "
                 "is stopped cleanly."
             ),
@@ -619,6 +766,24 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             ),
         ),
         ConfigItem(
+            label="Soundpack Directory",
+            key="soundpack_dir",
+            scope="audio",
+            type_="string",
+            default="",
+            group="General",
+            extended_help=(
+                "**Soundpack Root Directory Override (`audio.soundpack_dir`)**\n\n"
+                "Optional custom root directory containing `<pack>/config.json` folders.\n\n"
+                "- **Empty string `\"\"` (default):** Dynamically resolves to "
+                "`$XDG_CONFIG_HOME/dusky_click` (`~/.config/dusky_click`).\n"
+                "- **Tilde expansion:** Leading `~/` paths are expanded automatically by "
+                "`dusky_click`.\n"
+                "- **Refresh list:** Re-open Dusky TUI after changing this path to rescan "
+                "available soundpacks."
+            ),
+        ),
+        ConfigItem(
             label="State File Override",
             key="state_file",
             scope="general",
@@ -629,8 +794,8 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "**State File Path Override (`general.state_file`)**\n\n"
                 "Optional custom path for the `True`/`False` toggle state file.\n\n"
                 "- **Empty string `\"\"` (default):** Dynamically resolves to "
-                "`$XDG_CONFIG_HOME/dusky/settings/wayclick` "
-                "(`~/.config/dusky/settings/wayclick`).\n"
+                "`$XDG_CONFIG_HOME/dusky/settings/dusky_click` "
+                "(`~/.config/dusky/settings/dusky_click`).\n"
                 "- **Tilde expansion:** Leading `~/` paths are expanded automatically by "
                 "`dusky_click`."
             ),
@@ -638,13 +803,15 @@ SCHEMA: dict[int, list[ConfigItem]] = {
     ],
     4: [
         ConfigItem(
-            label="Thocky Linear",
-            key="preset_thocky_linear",
+            label="Default Soundpack",
+            key="preset_default_soundpack",
             scope="DEFAULT",
             type_="preset",
             default=None,
             confirm_message=_PRESET_CONFIRM,
             preset_payload={
+                "audio.mode": "soundpack",
+                "audio.soundpack": _DEFAULT_SOUNDPACK,
                 "audio.preset": "thocky_linear",
                 "audio.volume": 0.85,
                 "audio.stereo_width": 0.35,
@@ -653,11 +820,38 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "synthesis.randomization": 0.50,
                 "synthesis.stabilizer_depth": 1.00,
             },
-            group="Profiles",
+            group="Soundpack",
             extended_help=(
-                "**Thocky Linear Snapshot**\n\n"
-                "Deep PBT gasket-mount linear thock matching `dusky_click`'s default acoustic "
-                "balance (`volume = 0.85`, `stereo_width = 0.35`, key release enabled).\n\n"
+                "**Default Soundpack Snapshot (`audio_pack_1`)**\n\n"
+                "Activates native sample-pack mode using `audio_pack_1` with balanced volume "
+                "(`0.85`), gentle column spatialization (`0.35`), and `thocky_linear` as "
+                "automatic ISO fallback.\n\n"
+                "- **Strict snapshot:** Unlisted PipeWire, Device, and General keys revert "
+                "to factory defaults (`excluded_keywords` is preserved)."
+            ),
+        ),
+        ConfigItem(
+            label="Thocky Linear",
+            key="preset_thocky_linear",
+            scope="DEFAULT",
+            type_="preset",
+            default=None,
+            confirm_message=_PRESET_CONFIRM,
+            preset_payload={
+                "audio.mode": "procedural",
+                "audio.preset": "thocky_linear",
+                "audio.volume": 0.85,
+                "audio.stereo_width": 0.35,
+                "synthesis.enable_key_release": True,
+                "synthesis.release_volume": 0.35,
+                "synthesis.randomization": 0.50,
+                "synthesis.stabilizer_depth": 1.00,
+            },
+            group="Procedural Profiles",
+            extended_help=(
+                "**Thocky Linear Snapshot (Procedural)**\n\n"
+                "Switches to procedural DSP with deep PBT gasket-mount linear thock "
+                "(`volume = 0.85`, `stereo_width = 0.35`, key release enabled).\n\n"
                 "- **Strict snapshot:** Unlisted PipeWire, Device, and General keys revert "
                 "to factory defaults (`excluded_keywords` is preserved)."
             ),
@@ -670,6 +864,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             default=None,
             confirm_message=_PRESET_CONFIRM,
             preset_payload={
+                "audio.mode": "procedural",
                 "audio.preset": "creamy_tactile",
                 "audio.volume": 0.85,
                 "audio.stereo_width": 0.40,
@@ -678,11 +873,12 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "synthesis.randomization": 0.55,
                 "synthesis.stabilizer_depth": 1.10,
             },
-            group="Profiles",
+            group="Procedural Profiles",
             extended_help=(
-                "**Creamy Tactile Snapshot**\n\n"
-                "Marbly, resonant lubed tactile tuning with slightly fuller key-up release "
-                "(`0.40`), gentle stereo spread (`0.40`), and richer stabilizer depth (`1.10`).\n\n"
+                "**Creamy Tactile Snapshot (Procedural)**\n\n"
+                "Switches to procedural DSP with marbly, resonant lubed tactile tuning, "
+                "fuller key-up release (`0.40`), gentle stereo spread (`0.40`), and richer "
+                "stabilizer depth (`1.10`).\n\n"
                 "- **Strict snapshot:** Unlisted PipeWire, Device, and General keys revert "
                 "to factory defaults (`excluded_keywords` is preserved)."
             ),
@@ -695,6 +891,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             default=None,
             confirm_message=_PRESET_CONFIRM,
             preset_payload={
+                "audio.mode": "procedural",
                 "audio.preset": "crisp_clicky",
                 "audio.volume": 0.75,
                 "audio.stereo_width": 0.45,
@@ -703,11 +900,11 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "synthesis.randomization": 0.45,
                 "synthesis.stabilizer_depth": 1.05,
             },
-            group="Profiles",
+            group="Procedural Profiles",
             extended_help=(
-                "**Crisp Clicky Snapshot**\n\n"
-                "Sharp click-bar mechanical snap with moderated master gain (`0.75`) and "
-                "controlled release volume (`0.30`) to minimize listening fatigue.\n\n"
+                "**Crisp Clicky Snapshot (Procedural)**\n\n"
+                "Switches to procedural DSP with sharp click-bar mechanical snap, moderated "
+                "master gain (`0.75`), and controlled release volume (`0.30`).\n\n"
                 "- **Strict snapshot:** Unlisted PipeWire, Device, and General keys revert "
                 "to factory defaults (`excluded_keywords` is preserved)."
             ),
@@ -720,6 +917,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             default=None,
             confirm_message=_PRESET_CONFIRM,
             preset_payload={
+                "audio.mode": "procedural",
                 "audio.preset": "typewriter",
                 "audio.volume": 0.90,
                 "audio.stereo_width": 0.55,
@@ -728,12 +926,12 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "synthesis.randomization": 0.65,
                 "synthesis.stabilizer_depth": 1.25,
             },
-            group="Profiles",
+            group="Procedural Profiles",
             extended_help=(
-                "**Vintage Typewriter Snapshot**\n\n"
-                "Mechanical hammer timbre with subtle steel ring, wider stereo panning "
-                "(`0.55`), expressive randomization (`0.65`), and heavier stabilizer weight "
-                "(`1.25`).\n\n"
+                "**Vintage Typewriter Snapshot (Procedural)**\n\n"
+                "Switches to procedural DSP with mechanical hammer timbre, subtle steel ring, "
+                "wider stereo panning (`0.55`), expressive randomization (`0.65`), and heavier "
+                "stabilizer weight (`1.25`).\n\n"
                 "- **Strict snapshot:** Unlisted PipeWire, Device, and General keys revert "
                 "to factory defaults (`excluded_keywords` is preserved)."
             ),
@@ -746,6 +944,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             default=None,
             confirm_message=_PRESET_CONFIRM,
             preset_payload={
+                "audio.mode": "procedural",
                 "audio.preset": "minimal_tick",
                 "audio.volume": 0.70,
                 "audio.stereo_width": 0.20,
@@ -754,11 +953,12 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "synthesis.randomization": 0.25,
                 "synthesis.stabilizer_depth": 0.80,
             },
-            group="Profiles",
+            group="Procedural Profiles",
             extended_help=(
-                "**Minimal Tick Snapshot**\n\n"
-                "Ultra-short, low-fatigue precision tick with key-release sounds disabled, "
-                "tight stereo focus (`0.20`), and clean, consistent transients (`0.25`).\n\n"
+                "**Minimal Tick Snapshot (Procedural)**\n\n"
+                "Switches to procedural DSP with an ultra-short, low-fatigue precision tick, "
+                "key-release sounds disabled, tight stereo focus (`0.20`), and clean "
+                "transients (`0.25`).\n\n"
                 "- **Strict snapshot:** Unlisted PipeWire, Device, and General keys revert "
                 "to factory defaults (`excluded_keywords` is preserved)."
             ),
@@ -771,6 +971,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             default=None,
             confirm_message=_PRESET_CONFIRM,
             preset_payload={
+                "audio.mode": "procedural",
                 "audio.preset": "silent_tactile",
                 "audio.volume": 0.65,
                 "audio.stereo_width": 0.25,
@@ -779,11 +980,11 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "synthesis.randomization": 0.40,
                 "synthesis.stabilizer_depth": 0.90,
             },
-            group="Profiles",
+            group="Procedural Profiles",
             extended_help=(
-                "**Silent Studio Tactile Snapshot**\n\n"
-                "Dampened O-ring quiet studio tactile thud tuned for late-night or "
-                "shared-room typing (`volume = 0.65`, subtle release `0.25`).\n\n"
+                "**Silent Studio Tactile Snapshot (Procedural)**\n\n"
+                "Switches to procedural DSP with dampened O-ring quiet studio tactile thud "
+                "tuned for late-night or shared-room typing (`volume = 0.65`, release `0.25`).\n\n"
                 "- **Strict snapshot:** Unlisted PipeWire, Device, and General keys revert "
                 "to factory defaults (`excluded_keywords` is preserved)."
             ),
@@ -795,7 +996,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             type_="preset",
             default=None,
             confirm_message=(
-                "Reset all 17 managed dusky_click settings to factory defaults? "
+                "Reset all 20 managed dusky_click settings to factory defaults? "
                 "(devices.excluded_keywords will remain unchanged.)"
             ),
             preset_payload={"__ALL_DEFAULTS__": True},
@@ -804,7 +1005,8 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "**Factory Reset (`__ALL_DEFAULTS__`)**\n\n"
                 "Reverts every schema-managed scalar key across `[audio]`, `[synthesis]`, "
                 "`[devices]`, and `[general]` to the upstream defaults defined in "
-                "`dusky_click/src/config.rs`.\n\n"
+                "`dusky_click/src/config.rs` (including `audio.mode = \"soundpack\"` and "
+                "`audio.soundpack = \"audio_pack_1\"`).\n\n"
                 "- **Preserved:** `devices.excluded_keywords` is untouched.\n"
                 "- **Apply live:** Run **System -> Reload Config** (SIGHUP) after resetting."
             ),

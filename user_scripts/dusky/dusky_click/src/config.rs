@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::dsp::{DspParams, MAX_VOICES, PresetId};
+use crate::dsp::{AudioMode, DspParams, MAX_VOICES, PresetId};
 
+pub const DEFAULT_SOUNDPACK: &str = "audio_pack_1";
 pub const MIN_IDLE_SUSPEND_MS: u32 = 250;
 pub const MAX_IDLE_SUSPEND_MS: u32 = 600_000;
 
@@ -24,6 +25,9 @@ pub struct Config {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AudioConfig {
+    pub mode: String,
+    pub soundpack: String,
+    pub soundpack_dir: String,
     pub preset: String,
     pub volume: f32,
     pub sample_rate: u32,
@@ -62,6 +66,9 @@ pub struct GeneralConfig {
 impl Default for AudioConfig {
     fn default() -> Self {
         Self {
+            mode: AudioMode::Soundpack.as_str().to_owned(),
+            soundpack: DEFAULT_SOUNDPACK.to_owned(),
+            soundpack_dir: String::new(),
             preset: PresetId::ThockyLinear.as_str().to_owned(),
             volume: 0.85,
             sample_rate: 0,
@@ -157,7 +164,11 @@ pub fn default_config_path() -> Result<PathBuf, String> {
 }
 
 pub fn default_state_path() -> Result<PathBuf, String> {
-    Ok(xdg_config_home()?.join("dusky").join("settings").join("wayclick"))
+    Ok(xdg_config_home()?.join("dusky").join("settings").join("dusky_click"))
+}
+
+pub fn default_soundpack_dir() -> Result<PathBuf, String> {
+    Ok(xdg_config_home()?.join("dusky_click"))
 }
 
 pub fn runtime_lock_path() -> PathBuf {
@@ -176,6 +187,25 @@ pub fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
         return Ok(user_home_dir()?.join(rest));
     }
     Ok(PathBuf::from(raw))
+}
+
+pub fn is_valid_soundpack_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && trimmed != "."
+        && trimmed != ".."
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains('\0')
+}
+
+fn sanitize_soundpack_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if is_valid_soundpack_name(trimmed) {
+        trimmed.to_owned()
+    } else {
+        DEFAULT_SOUNDPACK.to_owned()
+    }
 }
 
 fn clamp_finite(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -228,6 +258,11 @@ impl Drop for ConfigFileLock {
 
 impl Config {
     pub fn sanitize(&mut self) {
+        let mode = AudioMode::from_name(&self.audio.mode).unwrap_or(AudioMode::Soundpack);
+        self.audio.mode = mode.as_str().to_owned();
+        self.audio.soundpack = sanitize_soundpack_name(&self.audio.soundpack);
+        self.audio.soundpack_dir = self.audio.soundpack_dir.trim().to_owned();
+
         let preset = PresetId::from_name(&self.audio.preset).unwrap_or(PresetId::ThockyLinear);
         self.audio.preset = preset.as_str().to_owned();
         self.audio.volume = clamp_finite(self.audio.volume, 0.05, 1.50, 0.85);
@@ -313,12 +348,25 @@ impl Config {
             .join(", ");
 
         format!(
-            "# Dusky Click — Native Procedural Keyboard Sound Synthesizer Configuration\n\
+            "# Dusky Click — Native Dual-Mode Keyboard Sound Engine Configuration\n\
              # Location: $XDG_CONFIG_HOME/dusky/click/config.toml (default: ~/.config/dusky/click/config.toml)\n\
              # Changes apply live via `dusky_click reload` (SIGHUP) or automatically from `dusky_click tui`.\n\
              \n\
              [audio]\n\
-             # Procedural sound profile:\n\
+             # Audio engine mode:\n\
+             #   \"soundpack\"  — Native .wav/.ogg sample packs with automatic procedural fallback (default)\n\
+             #   \"procedural\" — Zero-asset 4-layer procedural mechanical switch synthesizer\n\
+             mode = {mode}\n\
+             \n\
+             # Active soundpack directory name inside soundpack_dir (default: \"audio_pack_1\").\n\
+             # If the pack is missing or unreadable (e.g. on a fresh ISO), falls back gracefully to procedural DSP.\n\
+             soundpack = {soundpack}\n\
+             \n\
+             # Optional override directory containing soundpacks (<soundpack_dir>/<soundpack>/config.json).\n\
+             # Leave empty (\"\") to dynamically use $XDG_CONFIG_HOME/dusky_click (~/.config/dusky_click).\n\
+             soundpack_dir = {soundpack_dir}\n\
+             \n\
+             # Procedural sound profile (active in \"procedural\" mode and as automatic ISO fallback):\n\
              #   \"thocky_linear\"  — Deep PBT gasket-mount linear thock (default)\n\
              #   \"creamy_tactile\" — Marbly, resonant lubed tactile\n\
              #   \"crisp_clicky\"   — Sharp click-bar mechanical snap\n\
@@ -338,10 +386,10 @@ impl Config {
              # 128 @ 48 kHz = ~2.7 ms latency. Raise to 256 if you hear crackles.\n\
              buffer_size = {buffer_size}\n\
              \n\
-             # Maximum simultaneous synthesized voices (8 to 32).\n\
+             # Maximum simultaneous voices (8 to 32).\n\
              max_voices = {max_voices}\n\
              \n\
-             # Stereo spatialization across keyboard columns (0.0 = mono, 1.0 = wide).\n\
+             # Stereo spatialization across keyboard columns (0.0 = native/mono, 1.0 = wide).\n\
              stereo_width = {stereo_width:.2}\n\
              \n\
              # Optional idle stream suspension timeout in milliseconds:\n\
@@ -351,15 +399,18 @@ impl Config {
              \n\
              [synthesis]\n\
              # Synthesize softer key-up top-out sounds on EV_KEY release (value == 0).\n\
+             # Applies in procedural mode (and procedural fallback); ignored in active soundpack mode.\n\
              enable_key_release = {enable_key_release}\n\
              \n\
              # Relative volume scale for key-up release sounds (0.10 to 0.80).\n\
              release_volume = {release_volume:.2}\n\
              \n\
-             # Per-keystroke pitch, timbre, and gain micro-randomization intensity (0.00 to 1.00).\n\
+             # Per-keystroke micro-randomization intensity (0.00 to 1.00).\n\
+             # Full pitch/timbre/gain variation in procedural mode; subtle gain/pitch jitter in soundpack mode.\n\
              randomization = {randomization:.2}\n\
              \n\
              # Acoustic depth scaling for stabilized keys like Spacebar, Enter, and Backspace (0.50 to 1.50).\n\
+             # Applies in procedural mode (and procedural fallback).\n\
              stabilizer_depth = {stabilizer_depth:.2}\n\
              \n\
              [devices]\n\
@@ -370,7 +421,8 @@ impl Config {
              # Only active when enable_trackpad_sounds is false.\n\
              auto_detect_touchpads = {auto_detect_touchpads}\n\
              \n\
-             # Play dedicated micro-switch click sounds for mouse buttons (default: false).\n\
+             # Play mouse button sounds (default: false).\n\
+             # In soundpack mode, uses mapped button clips first and falls back to procedural micro-switch clicks.\n\
              enable_mouse_sounds = {enable_mouse_sounds}\n\
              \n\
              # Case-insensitive substring blacklist matched against evdev device names.\n\
@@ -379,7 +431,7 @@ impl Config {
              \n\
              [general]\n\
              # Optional override path for the True/False state file.\n\
-             # Leave empty (\"\") to dynamically use $XDG_CONFIG_HOME/dusky/settings/wayclick.\n\
+             # Leave empty (\"\") to dynamically use $XDG_CONFIG_HOME/dusky/settings/dusky_click.\n\
              state_file = {state_file}\n\
              \n\
              # Send desktop notifications via notify-send on enable/disable toggles.\n\
@@ -387,6 +439,9 @@ impl Config {
              \n\
              # Print per-keypress dispatch latency measurements to stdout in `dusky_click run`.\n\
              debug = {debug}\n",
+            mode = toml_quote(&sanitized.audio.mode),
+            soundpack = toml_quote(&sanitized.audio.soundpack),
+            soundpack_dir = toml_quote(&sanitized.audio.soundpack_dir),
             preset = toml_quote(&sanitized.audio.preset),
             volume = sanitized.audio.volume,
             sample_rate = sanitized.audio.sample_rate,
@@ -458,12 +513,31 @@ impl Config {
         }
     }
 
+    pub fn effective_soundpack_dir(&self) -> Result<PathBuf, String> {
+        let trimmed = self.audio.soundpack_dir.trim();
+        if trimmed.is_empty() {
+            default_soundpack_dir()
+        } else {
+            expand_tilde(trimmed)
+        }
+    }
+
+    pub fn effective_soundpack_path(&self) -> Result<PathBuf, String> {
+        let pack = sanitize_soundpack_name(&self.audio.soundpack);
+        Ok(self.effective_soundpack_dir()?.join(pack))
+    }
+
+    pub fn audio_mode(&self) -> AudioMode {
+        AudioMode::from_name(&self.audio.mode).unwrap_or(AudioMode::Soundpack)
+    }
+
     pub fn preset_id(&self) -> PresetId {
         PresetId::from_name(&self.audio.preset).unwrap_or(PresetId::ThockyLinear)
     }
 
     pub fn to_dsp_params(&self) -> DspParams {
         DspParams {
+            mode: self.audio_mode(),
             preset: self.preset_id(),
             volume: self.audio.volume,
             max_voices: self.audio.max_voices.clamp(1, MAX_VOICES) as u8,
@@ -478,6 +552,12 @@ impl Config {
     pub fn stream_format_changed(&self, other: &Self) -> bool {
         self.audio.sample_rate != other.audio.sample_rate
             || self.audio.buffer_size != other.audio.buffer_size
+    }
+
+    pub fn soundpack_config_changed(&self, other: &Self) -> bool {
+        self.audio_mode() != other.audio_mode()
+            || self.audio.soundpack != other.audio.soundpack
+            || self.audio.soundpack_dir != other.audio.soundpack_dir
     }
 
     pub fn device_filters_changed(&self, other: &Self) -> bool {
@@ -495,6 +575,9 @@ mod tests {
     #[test]
     fn round_trip_commented_toml() {
         let mut cfg = Config::default();
+        cfg.audio.mode = "procedural".to_owned();
+        cfg.audio.soundpack = "cherry_blue".to_owned();
+        cfg.audio.soundpack_dir = "~/custom_packs".to_owned();
         cfg.audio.preset = "typewriter".to_owned();
         cfg.audio.volume = 1.15;
         cfg.audio.sample_rate = 0;
@@ -511,8 +594,27 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_clamps_out_of_range_values() {
+    fn legacy_config_without_dual_mode_fields_defaults_cleanly() {
+        let legacy = r#"
+[audio]
+preset = "creamy_tactile"
+volume = 0.75
+"#;
+        let mut parsed: Config = toml::from_str(legacy).expect("valid legacy TOML");
+        parsed.sanitize();
+        assert_eq!(parsed.audio_mode(), AudioMode::Soundpack);
+        assert_eq!(parsed.audio.soundpack, DEFAULT_SOUNDPACK);
+        assert_eq!(parsed.audio.soundpack_dir, "");
+        assert_eq!(parsed.audio.preset, "creamy_tactile");
+        assert!((parsed.audio.volume - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sanitize_clamps_out_of_range_values_and_rejects_bad_pack_names() {
         let mut cfg = Config::default();
+        cfg.audio.mode = "unknown_mode".to_owned();
+        cfg.audio.soundpack = "../escape".to_owned();
+        cfg.audio.soundpack_dir = "  ~/packs  ".to_owned();
         cfg.audio.preset = "nonexistent_preset".to_owned();
         cfg.audio.volume = 99.0;
         cfg.audio.sample_rate = 100;
@@ -529,6 +631,9 @@ mod tests {
         ];
 
         cfg.sanitize();
+        assert_eq!(cfg.audio.mode, "soundpack");
+        assert_eq!(cfg.audio.soundpack, DEFAULT_SOUNDPACK);
+        assert_eq!(cfg.audio.soundpack_dir, "~/packs");
         assert_eq!(cfg.audio.preset, "thocky_linear");
         assert!((cfg.audio.volume - 1.50).abs() < 1e-6);
         assert_eq!(cfg.audio.sample_rate, 8_000);
@@ -540,9 +645,11 @@ mod tests {
         assert!((cfg.synthesis.randomization - 0.50).abs() < 1e-6);
         assert_eq!(cfg.devices.excluded_keywords, vec!["Touchpad".to_owned()]);
 
+        cfg.audio.soundpack = "nested/pack".to_owned();
         cfg.audio.sample_rate = 0;
         cfg.audio.idle_suspend_ms = 0;
         cfg.sanitize();
+        assert_eq!(cfg.audio.soundpack, DEFAULT_SOUNDPACK);
         assert_eq!(cfg.audio.sample_rate, 0);
         assert_eq!(cfg.audio.idle_suspend_ms, 0);
     }

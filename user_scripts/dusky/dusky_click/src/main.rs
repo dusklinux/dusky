@@ -3,6 +3,7 @@ mod config;
 mod dsp;
 mod input;
 mod inspect;
+mod sample_pack;
 mod tui;
 
 use std::env;
@@ -18,6 +19,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{Config, default_config_path, runtime_lock_path, runtime_pid_path};
+use crate::dsp::AudioMode;
+use crate::sample_pack::pack_has_config;
 
 const APP_NAME: &str = "Dusky Click";
 const BIN_NAME: &str = "dusky_click";
@@ -177,6 +180,41 @@ pub fn daemon_is_running() -> bool {
     !find_running_daemons().is_empty()
 }
 
+pub fn configured_pack_available(cfg: &Config) -> bool {
+    cfg.effective_soundpack_path()
+        .ok()
+        .is_some_and(|p| pack_has_config(&p))
+}
+
+fn active_profile_summary(cfg: &Config) -> String {
+    match cfg.audio_mode() {
+        AudioMode::Soundpack => {
+            if configured_pack_available(cfg) {
+                format!("pack: {}", cfg.audio.soundpack)
+            } else {
+                format!(
+                    "fallback: {} (pack '{}' missing)",
+                    cfg.audio.preset, cfg.audio.soundpack
+                )
+            }
+        }
+        AudioMode::Procedural => format!("procedural: {}", cfg.audio.preset),
+    }
+}
+
+fn active_notify_summary(cfg: &Config) -> String {
+    match cfg.audio_mode() {
+        AudioMode::Soundpack => {
+            if configured_pack_available(cfg) {
+                format!("Enabled ({})", cfg.audio.soundpack)
+            } else {
+                format!("Enabled ({} fallback)", cfg.audio.preset)
+            }
+        }
+        AudioMode::Procedural => format!("Enabled ({})", cfg.audio.preset),
+    }
+}
+
 fn stop_identity(id: ProcIdentity) -> Result<(), String> {
     if !identity_alive(id) {
         unsafe {
@@ -225,7 +263,7 @@ fn update_state_file(cfg: &Config, active: bool) {
     }
     let tmp = path.with_file_name(format!(
         ".{}.{}.tmp",
-        path.file_name().and_then(|s| s.to_str()).unwrap_or("wayclick"),
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("dusky_click"),
         std::process::id()
     ));
     let body = if active { "True\n" } else { "False\n" };
@@ -400,8 +438,9 @@ fn start_locked(config_path: &Path, cfg: &Config, quiet: bool) -> Result<bool, S
     update_state_file(cfg, true);
     if !quiet {
         println!(
-            "Dusky Click enabled (PID {}, preset: {}).",
-            id.pid, cfg.audio.preset
+            "Dusky Click enabled (PID {}, {}).",
+            id.pid,
+            active_profile_summary(cfg)
         );
     }
     Ok(true)
@@ -436,7 +475,7 @@ fn start_daemon_impl(config_path: &Path, quiet: bool) -> Result<bool, String> {
     let started = start_locked(config_path, &cfg, quiet)?;
     drop(lock);
     if started {
-        notify_user(&cfg, &format!("Enabled ({})", cfg.audio.preset));
+        notify_user(&cfg, &active_notify_summary(&cfg));
     }
     Ok(started)
 }
@@ -465,7 +504,7 @@ fn toggle_daemon_impl(config_path: &Path, quiet: bool) -> Result<bool, String> {
     };
     drop(lock);
     if now_running {
-        notify_user(&cfg, &format!("Enabled ({})", cfg.audio.preset));
+        notify_user(&cfg, &active_notify_summary(&cfg));
     } else {
         notify_user(&cfg, "Disabled");
     }
@@ -568,9 +607,44 @@ fn run_foreground_or_daemon(
     run_res
 }
 
+fn print_status(config_path: &Path) -> ExitCode {
+    let cfg = Config::load_or_default(config_path).unwrap_or_default();
+    let running = find_running_daemons();
+    let state_path = cfg
+        .effective_state_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unresolved>".to_owned());
+
+    let exit_code = if let Some(first) = running.first() {
+        println!("status: running");
+        println!("pid:    {}", first.pid);
+        ExitCode::SUCCESS
+    } else {
+        println!("status: stopped");
+        ExitCode::from(3)
+    };
+
+    println!("mode:   {}", cfg.audio.mode);
+    if cfg.audio_mode() == AudioMode::Soundpack {
+        if configured_pack_available(&cfg) {
+            println!("pack:   {}", cfg.audio.soundpack);
+        } else {
+            println!(
+                "pack:   {} (missing; fallback to procedural)",
+                cfg.audio.soundpack
+            );
+        }
+    }
+    println!("preset: {}", cfg.audio.preset);
+    println!("config: {}", config_path.display());
+    println!("state:  {state_path}");
+
+    exit_code
+}
+
 fn print_help() {
     println!(
-        "{BIN_NAME} {} — Native low-latency procedural keyboard sound synthesizer\n\
+        "{BIN_NAME} {} — Native low-latency dual-mode procedural & sample-pack keyboard sound engine\n\
          \n\
          USAGE:\n\
          \x20   {BIN_NAME} [--config <PATH>] [COMMAND]\n\
@@ -579,8 +653,8 @@ fn print_help() {
          \x20   (none), toggle    Toggle the background daemon on or off\n\
          \x20   start             Start the background daemon\n\
          \x20   stop              Stop the running daemon\n\
-         \x20   status            Show running state, active preset, and paths\n\
-         \x20   reload            Live-reload configuration in the running daemon (SIGHUP)\n\
+         \x20   status            Show running state, active mode/pack/preset, and paths\n\
+         \x20   reload            Live-reload configuration and active soundpack (SIGHUP)\n\
          \x20   run [--debug]     Run in the foreground (optional per-keypress latency output)\n\
          \x20   tui               Open the interactive terminal configurator\n\
          \x20   devices           Inspect input devices and filter classification\n\
@@ -669,28 +743,7 @@ fn parse_and_dispatch() -> Result<ExitCode, String> {
             stop_daemon_impl(&config_path, false)?;
             Ok(ExitCode::SUCCESS)
         }
-        "status" => {
-            let cfg = Config::load_or_default(&config_path).unwrap_or_default();
-            let running = find_running_daemons();
-            let state_path = cfg
-                .effective_state_path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| "<unresolved>".to_owned());
-            if let Some(first) = running.first() {
-                println!("status: running");
-                println!("pid:    {}", first.pid);
-                println!("preset: {}", cfg.audio.preset);
-                println!("config: {}", config_path.display());
-                println!("state:  {state_path}");
-                Ok(ExitCode::SUCCESS)
-            } else {
-                println!("status: stopped");
-                println!("preset: {}", cfg.audio.preset);
-                println!("config: {}", config_path.display());
-                println!("state:  {state_path}");
-                Ok(ExitCode::from(3))
-            }
-        }
+        "status" => Ok(print_status(&config_path)),
         "reload" => {
             if reload_daemon_quiet()? {
                 println!("Reload signal (SIGHUP) sent to running Dusky Click daemon.");

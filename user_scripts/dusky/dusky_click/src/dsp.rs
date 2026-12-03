@@ -1,8 +1,55 @@
 use std::f32::consts::{PI, TAU};
 
+use crate::sample_pack::{DecodedClip, SampleBank};
+
 pub const MAX_VOICES: usize = 32;
 const VOICE_STOP_THRESHOLD: f32 = 1e-4; // -80 dB denormal-free gate
 const REF_SAMPLE_RATE: f32 = 48_000.0;
+const SAMPLE_STEAL_DECAY_MS: f32 = 45.0;
+const UNITY_STEP_EPSILON: f64 = 1e-6;
+
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioMode {
+    Soundpack = 0,
+    Procedural = 1,
+}
+
+impl AudioMode {
+    pub const ALL: [AudioMode; 2] = [AudioMode::Soundpack, AudioMode::Procedural];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "soundpack" | "sample" | "samples" | "pack" => Some(Self::Soundpack),
+            "procedural" | "dsp" | "synth" => Some(Self::Procedural),
+            _ => None,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        Self::ALL.get(idx).copied().unwrap_or(Self::Soundpack)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Soundpack => "soundpack",
+            Self::Procedural => "procedural",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Soundpack => "Native .wav/.ogg packs (procedural fallback)",
+            Self::Procedural => "Zero-asset 4-layer procedural synthesizer",
+        }
+    }
+
+    pub fn cycle(self, dir: i32) -> Self {
+        let len = Self::ALL.len() as i32;
+        let idx = ((self as i32 + dir) % len + len) % len;
+        Self::ALL[idx as usize]
+    }
+}
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +153,7 @@ impl Default for KeyEventMsg {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DspParams {
+    pub mode: AudioMode,
     pub preset: PresetId,
     pub volume: f32,
     pub max_voices: u8,
@@ -119,6 +167,7 @@ pub struct DspParams {
 impl Default for DspParams {
     fn default() -> Self {
         Self {
+            mode: AudioMode::Soundpack,
             preset: PresetId::ThockyLinear,
             volume: 0.85,
             max_voices: MAX_VOICES as u8,
@@ -165,6 +214,27 @@ pub fn keycode_pan_position(code: u16) -> f32 {
         | 102..=111 | 69..=83 | 96 | 98 => 0.85,
         _ => 0.0,
     }
+}
+
+/// Computes normalized equal-power stereo gains for a keystroke.
+/// Returns exact `(1.0, 1.0)` when `stereo_width == 0.0` so native stereo samples pass untouched.
+#[inline]
+fn compute_pan_gains(code: u16, class: KeyClass, stereo_width: f32) -> (f32, f32) {
+    let width = stereo_width.clamp(0.0, 1.0);
+    if width <= 1e-4 {
+        return (1.0, 1.0);
+    }
+    let pan_raw = if matches!(class, KeyClass::Mouse) {
+        0.22
+    } else {
+        keycode_pan_position(code)
+    };
+    let pan = (pan_raw * 0.32 * width).clamp(-0.6, 0.6);
+    let angle = (pan + 1.0) * (PI * 0.25);
+    (
+        angle.cos() * std::f32::consts::SQRT_2,
+        angle.sin() * std::f32::consts::SQRT_2,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -505,6 +575,16 @@ fn key_fingerprint(code: u16, salt: u32) -> f32 {
     ((x & 0xFFFF) as f32) * (2.0 / 65_535.0) - 1.0
 }
 
+/// 4-point Cubic Hermite (Catmull-Rom) interpolation.
+#[inline]
+fn hermite4(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let c0 = y1;
+    let c1 = 0.5 * (y2 - y0);
+    let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+    let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
+    ((c3 * t + c2) * t + c1) * t + c0
+}
+
 /// Fast smooth Padé tanh soft-clipper, strictly bounded in [-1.0, 1.0].
 #[inline]
 fn soft_clip(x: f32) -> f32 {
@@ -743,14 +823,107 @@ impl Voice {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct SampleVoice {
+    active: bool,
+    age: u64,
+    clip_idx: u16,
+    direct_copy: bool,
+    pos: f64,
+    step: f64,
+    pitch_mult: f64,
+    gain_l: f32,
+    gain_r: f32,
+    steal_env: f32,
+}
+
+impl SampleVoice {
+    #[inline]
+    fn configure_step(&mut self, clip_sample_rate: u32, engine_sample_rate: f32) {
+        let step = (clip_sample_rate as f64 / engine_sample_rate as f64) * self.pitch_mult;
+        self.step = step.max(1e-4);
+        self.direct_copy = (self.step - 1.0).abs() <= UNITY_STEP_EPSILON;
+    }
+
+    #[inline]
+    fn render_sample(&mut self, clip: &DecodedClip, steal_decay: f32) -> (f32, f32) {
+        let len = clip.frame_count();
+        let idx = self.pos as usize;
+        if idx >= len {
+            self.active = false;
+            self.steal_env = 0.0;
+            return (0.0, 0.0);
+        }
+
+        let (raw_l, raw_r) = if self.direct_copy {
+            self.pos += 1.0;
+            if (self.pos as usize) >= len {
+                self.active = false;
+            }
+            if clip.is_stereo() {
+                clip.sample_stereo(idx)
+            } else {
+                let s = clip.sample_mono(idx);
+                (s, s)
+            }
+        } else {
+            let last = len - 1;
+            let i0 = idx.saturating_sub(1);
+            let i1 = idx;
+            let i2 = (idx + 1).min(last);
+            let i3 = (idx + 2).min(last);
+            let t = (self.pos - idx as f64) as f32;
+
+            self.pos += self.step;
+            if self.pos >= len as f64 {
+                self.active = false;
+            }
+
+            if clip.is_stereo() {
+                let (l0, r0) = clip.sample_stereo(i0);
+                let (l1, r1) = clip.sample_stereo(i1);
+                let (l2, r2) = clip.sample_stereo(i2);
+                let (l3, r3) = clip.sample_stereo(i3);
+                (
+                    hermite4(l0, l1, l2, l3, t),
+                    hermite4(r0, r1, r2, r3, t),
+                )
+            } else {
+                let s = hermite4(
+                    clip.sample_mono(i0),
+                    clip.sample_mono(i1),
+                    clip.sample_mono(i2),
+                    clip.sample_mono(i3),
+                    t,
+                );
+                (s, s)
+            }
+        };
+
+        let out_l = raw_l * self.gain_l;
+        let out_r = raw_r * self.gain_r;
+        let peak = out_l.abs().max(out_r.abs());
+        self.steal_env = if self.active {
+            peak.max(self.steal_env * steal_decay)
+        } else {
+            0.0
+        };
+        (out_l, out_r)
+    }
+}
+
 pub struct SynthEngine {
     sample_rate: f32,
     inv_sr: f32,
     bp_noise_scale: f32,
+    sample_steal_decay: f32,
     params: DspParams,
     voices: [Voice; MAX_VOICES],
+    sample_voices: [SampleVoice; MAX_VOICES],
+    active_bank: *const SampleBank,
     voice_counter: u64,
-    active_count: usize,
+    active_proc_count: usize,
+    active_sample_count: usize,
     rng: XorShift64,
     dc_l: DcBlocker,
     dc_r: DcBlocker,
@@ -768,10 +941,14 @@ impl SynthEngine {
             sample_rate: sr,
             inv_sr: 1.0 / sr,
             bp_noise_scale: (sr / REF_SAMPLE_RATE).sqrt(),
+            sample_steal_decay: decay_coeff(SAMPLE_STEAL_DECAY_MS, sr),
             params,
             voices: [Voice::default(); MAX_VOICES],
+            sample_voices: [SampleVoice::default(); MAX_VOICES],
+            active_bank: std::ptr::null(),
             voice_counter: 0,
-            active_count: 0,
+            active_proc_count: 0,
+            active_sample_count: 0,
             rng: XorShift64::new(0xD5C1_1C00_4800_0001),
             dc_l,
             dc_r,
@@ -787,42 +964,195 @@ impl SynthEngine {
         self.sample_rate = sr;
         self.inv_sr = 1.0 / sr;
         self.bp_noise_scale = (sr / REF_SAMPLE_RATE).sqrt();
+        self.sample_steal_decay = decay_coeff(SAMPLE_STEAL_DECAY_MS, sr);
         self.dc_l.configure(sr);
         self.dc_r.configure(sr);
+
+        if self.active_sample_count > 0 && !self.active_bank.is_null() {
+            let bank = unsafe { &*self.active_bank };
+            for sv in &mut self.sample_voices {
+                if sv.active
+                    && let Some(clip) = bank.clips.get(sv.clip_idx as usize)
+                {
+                    sv.configure_step(clip.sample_rate, sr);
+                }
+            }
+        }
     }
 
     pub fn set_params(&mut self, params: DspParams) {
         self.params = params;
     }
 
-    pub fn active_voice_count(&self) -> usize {
-        self.active_count
+    #[inline]
+    pub fn has_sample_bank(&self) -> bool {
+        !self.active_bank.is_null()
     }
 
-    fn allocate_voice_slot(&mut self) -> usize {
-        let limit = (self.params.max_voices as usize).clamp(1, MAX_VOICES);
-        let pool = &self.voices[..limit];
-        if let Some(idx) = pool.iter().position(|v| !v.active) {
-            return idx;
+    #[inline]
+    pub fn is_sample_pack_active(&self) -> bool {
+        matches!(self.params.mode, AudioMode::Soundpack) && !self.active_bank.is_null()
+    }
+
+    /// Replaces the active sample bank pointer and immediately clears active sample voices
+    /// so no voice retains references into the displaced bank. Returns the previous bank pointer.
+    pub fn install_sample_bank(&mut self, new_bank: *const SampleBank) -> *const SampleBank {
+        for sv in &mut self.sample_voices {
+            sv.active = false;
+            sv.steal_env = 0.0;
         }
-        // Steal the quietest active voice (tie-breaking by oldest age) to avoid audible pops.
-        pool.iter()
+        self.active_sample_count = 0;
+        std::mem::replace(&mut self.active_bank, new_bank)
+    }
+
+    pub fn take_sample_bank(&mut self) -> *const SampleBank {
+        self.install_sample_bank(std::ptr::null())
+    }
+
+    pub fn active_voice_count(&self) -> usize {
+        self.active_proc_count + self.active_sample_count
+    }
+
+    fn find_quietest_proc_voice(&self) -> Option<usize> {
+        self.voices
+            .iter()
             .enumerate()
+            .filter(|(_, v)| v.active)
             .min_by(|(_, a), (_, b)| {
                 a.last_peak_env
                     .total_cmp(&b.last_peak_env)
                     .then_with(|| a.age.cmp(&b.age))
             })
-            .map_or(0, |(idx, _)| idx)
+            .map(|(idx, _)| idx)
+    }
+
+    fn find_quietest_sample_voice(&self) -> Option<usize> {
+        self.sample_voices
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.active)
+            .min_by(|(_, a), (_, b)| {
+                a.steal_env
+                    .total_cmp(&b.steal_env)
+                    .then_with(|| a.age.cmp(&b.age))
+            })
+            .map(|(idx, _)| idx)
+    }
+
+    fn allocate_proc_voice_slot(&mut self) -> usize {
+        let limit = (self.params.max_voices as usize).clamp(1, MAX_VOICES);
+        let total = self.active_proc_count + self.active_sample_count;
+        if total < limit
+            && let Some(idx) = self.voices.iter().position(|v| !v.active)
+        {
+            return idx;
+        }
+        if let Some(idx) = self.find_quietest_proc_voice() {
+            return idx;
+        }
+        if let Some(sample_idx) = self.find_quietest_sample_voice() {
+            self.sample_voices[sample_idx].active = false;
+            self.sample_voices[sample_idx].steal_env = 0.0;
+            self.active_sample_count = self.active_sample_count.saturating_sub(1);
+        }
+        self.voices.iter().position(|v| !v.active).unwrap_or(0)
+    }
+
+    fn allocate_sample_voice_slot(&mut self) -> usize {
+        let limit = (self.params.max_voices as usize).clamp(1, MAX_VOICES);
+        let total = self.active_proc_count + self.active_sample_count;
+        if total < limit
+            && let Some(idx) = self.sample_voices.iter().position(|v| !v.active)
+        {
+            return idx;
+        }
+        if let Some(idx) = self.find_quietest_sample_voice() {
+            return idx;
+        }
+        if let Some(proc_idx) = self.find_quietest_proc_voice() {
+            self.voices[proc_idx].active = false;
+            self.voices[proc_idx].last_peak_env = 0.0;
+            self.active_proc_count = self.active_proc_count.saturating_sub(1);
+        }
+        self.sample_voices
+            .iter()
+            .position(|v| !v.active)
+            .unwrap_or(0)
+    }
+
+    fn trigger_sample_clip(&mut self, clip_idx: u16, clip_sample_rate: u32, msg: KeyEventMsg) {
+        let slot = self.allocate_sample_voice_slot();
+        self.voice_counter = self.voice_counter.wrapping_add(1);
+        let age = self.voice_counter;
+
+        let rand_amt = self.params.randomization.clamp(0.0, 1.0);
+        // Gentle per-stroke jitter prevents machine-gunning without warping speech/SFX packs.
+        let gain_jitter = 1.0 + self.rng.next_bipolar() * 0.08 * rand_amt;
+        let pitch_jitter = if rand_amt <= 1e-4 {
+            1.0_f64
+        } else {
+            1.0 + (self.rng.next_bipolar() as f64) * 0.015 * (rand_amt as f64)
+        };
+
+        let (pan_l, pan_r) = compute_pan_gains(msg.code, msg.class, self.params.stereo_width);
+        let gain_l = pan_l * gain_jitter;
+        let gain_r = pan_r * gain_jitter;
+
+        let mut sv = SampleVoice {
+            active: true,
+            age,
+            clip_idx,
+            direct_copy: false,
+            pos: 0.0,
+            step: 1.0,
+            pitch_mult: pitch_jitter,
+            gain_l,
+            gain_r,
+            steal_env: gain_l.max(gain_r),
+        };
+        sv.configure_step(clip_sample_rate, self.sample_rate);
+        self.sample_voices[slot] = sv;
+        self.recount_active();
     }
 
     pub fn trigger(&mut self, msg: KeyEventMsg) {
+        let is_release = matches!(msg.action, KeyAction::Release);
+
+        if self.is_sample_pack_active() {
+            if is_release {
+                return;
+            }
+            let bank = unsafe { &*self.active_bank };
+
+            if let Some(clip_idx) = bank.clip_index_for_keycode(msg.code) {
+                let clip_sr = bank.clips[clip_idx as usize].sample_rate;
+                self.trigger_sample_clip(clip_idx, clip_sr, msg);
+                return;
+            }
+
+            if matches!(msg.class, KeyClass::Mouse) {
+                // Unmapped mouse clicks fall back to the dedicated procedural micro-switch click.
+                self.trigger_procedural(msg);
+                return;
+            }
+
+            if let Some(clip_idx) = bank.default_clip_index(self.rng.next_u64()) {
+                let clip_sr = bank.clips[clip_idx as usize].sample_rate;
+                self.trigger_sample_clip(clip_idx, clip_sr, msg);
+                return;
+            }
+        }
+
+        self.trigger_procedural(msg);
+    }
+
+    fn trigger_procedural(&mut self, msg: KeyEventMsg) {
         let is_release = matches!(msg.action, KeyAction::Release);
         if is_release && !self.params.enable_key_release {
             return;
         }
 
-        let slot = self.allocate_voice_slot();
+        let slot = self.allocate_proc_voice_slot();
         self.voice_counter = self.voice_counter.wrapping_add(1);
         let age = self.voice_counter;
 
@@ -837,17 +1167,7 @@ impl SynthEngine {
         let stroke_gain = 1.0 + self.rng.next_bipolar() * 0.14 * rand_amt;
         let stroke_decay = 1.0 + self.rng.next_bipolar() * 0.05 * rand_amt;
 
-        // Stereo spatialization.
-        let pan_raw = if matches!(msg.class, KeyClass::Mouse) {
-            0.22
-        } else {
-            keycode_pan_position(msg.code)
-        };
-        let pan = (pan_raw * 0.32 * self.params.stereo_width.clamp(0.0, 1.0)).clamp(-0.6, 0.6);
-        let angle = (pan + 1.0) * (PI * 0.25);
-        // Normalized so center (pan == 0) yields 1.0 on both channels.
-        let gain_l = angle.cos() * std::f32::consts::SQRT_2;
-        let gain_r = angle.sin() * std::f32::consts::SQRT_2;
+        let (gain_l, gain_r) = compute_pan_gains(msg.code, msg.class, self.params.stereo_width);
 
         let mut v = Voice {
             active: true,
@@ -1013,17 +1333,25 @@ impl SynthEngine {
     }
 
     fn recount_active(&mut self) {
-        let mut count = 0;
+        let mut proc_count = 0;
         for v in &self.voices {
             if v.active {
-                count += 1;
+                proc_count += 1;
             }
         }
-        self.active_count = count;
+        let mut sample_count = 0;
+        for sv in &self.sample_voices {
+            if sv.active {
+                sample_count += 1;
+            }
+        }
+        self.active_proc_count = proc_count;
+        self.active_sample_count = sample_count;
     }
 
     pub fn render(&mut self, out_interleaved: &mut [f32]) {
-        if self.active_count == 0
+        if self.active_proc_count == 0
+            && self.active_sample_count == 0
             && self.dc_l.y1.abs() < 1e-7
             && self.dc_r.y1.abs() < 1e-7
             && self.dc_l.x1.abs() < 1e-7
@@ -1036,16 +1364,41 @@ impl SynthEngine {
         let master_vol = self.params.volume.clamp(0.05, 1.50);
         let inv_sr = self.inv_sr;
         let bp_noise_scale = self.bp_noise_scale;
+        let steal_decay = self.sample_steal_decay;
+        let has_proc = self.active_proc_count > 0;
+        let has_sample = self.active_sample_count > 0 && !self.active_bank.is_null();
+        let bank_opt = if has_sample {
+            Some(unsafe { &*self.active_bank })
+        } else {
+            None
+        };
 
         for frame in out_interleaved.as_chunks_mut::<2>().0 {
             let mut l = 0.0_f32;
             let mut r = 0.0_f32;
 
-            for voice in &mut self.voices {
-                if voice.active {
-                    let (vl, vr) = voice.render_sample(&mut self.rng, inv_sr, bp_noise_scale);
-                    l += vl;
-                    r += vr;
+            if has_proc {
+                for voice in &mut self.voices {
+                    if voice.active {
+                        let (vl, vr) = voice.render_sample(&mut self.rng, inv_sr, bp_noise_scale);
+                        l += vl;
+                        r += vr;
+                    }
+                }
+            }
+
+            if let Some(bank) = bank_opt {
+                for sv in &mut self.sample_voices {
+                    if sv.active {
+                        if let Some(clip) = bank.clips.get(sv.clip_idx as usize) {
+                            let (vl, vr) = sv.render_sample(clip, steal_decay);
+                            l += vl;
+                            r += vr;
+                        } else {
+                            sv.active = false;
+                            sv.steal_env = 0.0;
+                        }
+                    }
                 }
             }
 
@@ -1062,12 +1415,63 @@ impl SynthEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sample_pack::{EVDEV_TABLE_LEN, UNMAPPED_CLIP};
+
+    fn make_test_bank() -> Box<SampleBank> {
+        // Clip 0: 44100 Hz stereo sine burst (256 frames, L = +sine, R = -sine to verify native stereo)
+        let mut stereo = Vec::with_capacity(256 * 2);
+        for i in 0..256 {
+            let s = (i as f32 * 0.25).sin() * 0.5;
+            stereo.push(s);
+            stereo.push(-s);
+        }
+        // Clip 1: 48000 Hz mono 1-frame impulse (tests 1-frame boundary clamping)
+        let mono_one = vec![0.6_f32];
+        // Clip 2: 44100 Hz mono longer decay clip (512 frames)
+        let mut mono_long = Vec::with_capacity(512);
+        for i in 0..512 {
+            let env = 1.0 - (i as f32 / 512.0);
+            mono_long.push((i as f32 * 0.4).sin() * 0.4 * env);
+        }
+
+        let mut mappings = [UNMAPPED_CLIP; EVDEV_TABLE_LEN];
+        mappings[57] = 0; // Space -> stereo clip
+        mappings[30] = 1; // KEY_A -> 1-frame clip
+
+        Box::new(SampleBank {
+            pack_name: "unit_test_pack".into(),
+            clips: vec![
+                DecodedClip {
+                    samples: stereo.into_boxed_slice(),
+                    sample_rate: 44_100,
+                    channels: 2,
+                    frame_count: 256,
+                },
+                DecodedClip {
+                    samples: mono_one.into_boxed_slice(),
+                    sample_rate: 48_000,
+                    channels: 1,
+                    frame_count: 1,
+                },
+                DecodedClip {
+                    samples: mono_long.into_boxed_slice(),
+                    sample_rate: 44_100,
+                    channels: 1,
+                    frame_count: 512,
+                },
+            ]
+            .into_boxed_slice(),
+            mappings,
+            defaults: vec![2].into_boxed_slice(),
+        })
+    }
 
     #[test]
     fn all_presets_render_finite_bounded_and_decay_cleanly() {
         for &rate in &[44_100.0_f32, 48_000.0_f32, 96_000.0_f32] {
             for &preset in &PresetId::ALL {
                 let params = DspParams {
+                    mode: AudioMode::Procedural,
                     preset,
                     volume: 1.0,
                     ..DspParams::default()
@@ -1114,6 +1518,7 @@ mod tests {
     #[test]
     fn max_polyphony_saturation_never_clips_beyond_unity() {
         let params = DspParams {
+            mode: AudioMode::Procedural,
             preset: PresetId::CrispClicky,
             volume: 1.50,
             max_voices: MAX_VOICES as u8,
@@ -1142,6 +1547,7 @@ mod tests {
     #[test]
     fn spacebar_has_stronger_low_frequency_energy_than_alpha() {
         let params = DspParams {
+            mode: AudioMode::Procedural,
             preset: PresetId::ThockyLinear,
             randomization: 0.0,
             stereo_width: 0.0,
@@ -1172,6 +1578,7 @@ mod tests {
     fn bandpass_presets_preserve_rms_across_48khz_and_96khz() {
         for &preset in &[PresetId::ThockyLinear, PresetId::CreamyTactile, PresetId::CrispClicky] {
             let params = DspParams {
+                mode: AudioMode::Procedural,
                 preset,
                 volume: 0.5,
                 randomization: 0.0,
@@ -1217,6 +1624,7 @@ mod tests {
     #[test]
     fn voice_stealing_replaces_quietest_active_voice() {
         let params = DspParams {
+            mode: AudioMode::Procedural,
             preset: PresetId::ThockyLinear,
             max_voices: 2,
             randomization: 0.0,
@@ -1254,5 +1662,120 @@ mod tests {
         });
         assert_eq!(synth.voices[0].age, slot0_age);
         assert_eq!(synth.voices[1].age, 3);
+    }
+
+    #[test]
+    fn sample_pack_resamples_preserves_stereo_ignores_releases_and_falls_back_mouse() {
+        let bank = make_test_bank();
+        let bank_ptr = Box::into_raw(bank);
+
+        for &rate in &[44_100.0_f32, 48_000.0_f32, 96_000.0_f32] {
+            let params = DspParams {
+                mode: AudioMode::Soundpack,
+                volume: 1.0,
+                stereo_width: 0.0,
+                randomization: 0.0,
+                enable_key_release: true,
+                ..DspParams::default()
+            };
+            let mut synth = SynthEngine::new(rate, params);
+            synth.install_sample_bank(bank_ptr as *const SampleBank);
+            assert!(synth.is_sample_pack_active());
+
+            // Key-up release must be ignored in active soundpack mode.
+            synth.trigger(KeyEventMsg {
+                code: 57,
+                action: KeyAction::Release,
+                class: KeyClass::Space,
+                timestamp_ns: 0,
+            });
+            assert_eq!(synth.active_voice_count(), 0);
+
+            // Mapped stereo clip on Space must preserve opposite-polarity stereo channels when stereo_width == 0.
+            synth.trigger(KeyEventMsg {
+                code: 57,
+                action: KeyAction::Press,
+                class: KeyClass::Space,
+                timestamp_ns: 0,
+            });
+            assert_eq!(synth.active_sample_count, 1);
+
+            let mut buf = vec![0.0_f32; 128 * 2];
+            synth.render(&mut buf);
+            let mut saw_stereo_diff = false;
+            for frame in buf.as_chunks::<2>().0 {
+                assert!(frame[0].is_finite() && frame[1].is_finite());
+                assert!(frame[0].abs() <= 1.0 && frame[1].abs() <= 1.0);
+                if (frame[0] + frame[1]).abs() < 1e-4 && frame[0].abs() > 0.05 {
+                    saw_stereo_diff = true;
+                }
+            }
+            assert!(saw_stereo_diff, "native stereo was not preserved at rate {rate}");
+
+            // 1-frame clip boundary safety on KEY_A (code 30).
+            synth.trigger(KeyEventMsg {
+                code: 30,
+                action: KeyAction::Press,
+                class: KeyClass::Alpha,
+                timestamp_ns: 0,
+            });
+            let mut one_buf = vec![0.0_f32; 16 * 2];
+            synth.render(&mut one_buf);
+            for &s in &one_buf {
+                assert!(s.is_finite() && s.abs() <= 1.0);
+            }
+
+            // Unmapped mouse button must fall back to procedural micro-switch voice.
+            synth.trigger(KeyEventMsg {
+                code: 0x110,
+                action: KeyAction::Press,
+                class: KeyClass::Mouse,
+                timestamp_ns: 0,
+            });
+            assert_eq!(synth.active_proc_count, 1);
+
+            // Unmapped alpha key must select from defaults (clip 2).
+            synth.trigger(KeyEventMsg {
+                code: 32,
+                action: KeyAction::Press,
+                class: KeyClass::Alpha,
+                timestamp_ns: 0,
+            });
+            let mut tail = vec![0.0_f32; (rate * 0.25) as usize * 2];
+            synth.render(&mut tail);
+            assert_eq!(synth.active_voice_count(), 0);
+
+            let returned = synth.take_sample_bank();
+            assert_eq!(returned, bank_ptr as *const SampleBank);
+        }
+
+        unsafe {
+            drop(Box::from_raw(bank_ptr));
+        }
+    }
+
+    #[test]
+    fn soundpack_mode_without_bank_falls_back_gracefully_to_procedural() {
+        let params = DspParams {
+            mode: AudioMode::Soundpack,
+            preset: PresetId::ThockyLinear,
+            enable_key_release: true,
+            ..DspParams::default()
+        };
+        let mut synth = SynthEngine::new(48_000.0, params);
+        assert!(!synth.is_sample_pack_active());
+
+        synth.trigger(KeyEventMsg {
+            code: 30,
+            action: KeyAction::Press,
+            class: KeyClass::Alpha,
+            timestamp_ns: 0,
+        });
+        assert_eq!(synth.active_proc_count, 1);
+
+        let mut buf = vec![0.0_f32; 512 * 2];
+        synth.render(&mut buf);
+        let peak = buf.iter().fold(0.0_f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.02);
     }
 }

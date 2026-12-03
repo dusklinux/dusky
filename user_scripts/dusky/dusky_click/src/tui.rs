@@ -4,9 +4,10 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use crate::audio::{AudioEngine, ensure_pipewire_available};
-use crate::config::Config;
-use crate::dsp::{KeyAction, KeyClass};
+use crate::audio::{AudioEngine, PackLoadStatus, ensure_pipewire_available};
+use crate::config::{Config, DEFAULT_SOUNDPACK};
+use crate::dsp::{AudioMode, KeyAction, KeyClass};
+use crate::sample_pack::{discover_soundpacks_with_fallback, pack_has_config};
 
 const C_RESET: &str = "\x1b[0m";
 const C_CYAN: &str = "\x1b[1;36m";
@@ -53,6 +54,8 @@ enum AuditionKind {
 
 #[derive(Clone, Copy)]
 enum FieldId {
+    AudioMode,
+    Soundpack,
     Preset,
     Volume,
     SampleRate,
@@ -70,6 +73,7 @@ enum FieldId {
     ExcludedKeywordsMenu,
     Notifications,
     DebugMode,
+    SoundpackDirInfo,
     StateFileInfo,
 }
 
@@ -80,6 +84,8 @@ struct ItemDef {
 
 const TAB_ITEMS: [&[ItemDef]; 4] = [
     &[
+        ItemDef { label: "Audio Mode", field: FieldId::AudioMode },
+        ItemDef { label: "Soundpack", field: FieldId::Soundpack },
         ItemDef { label: "Sound Preset", field: FieldId::Preset },
         ItemDef { label: "Master Volume", field: FieldId::Volume },
         ItemDef { label: "Sample Rate (Hz)", field: FieldId::SampleRate },
@@ -103,6 +109,7 @@ const TAB_ITEMS: [&[ItemDef]; 4] = [
     &[
         ItemDef { label: "Desktop Notifications", field: FieldId::Notifications },
         ItemDef { label: "Debug Latency Output", field: FieldId::DebugMode },
+        ItemDef { label: "Soundpack Directory", field: FieldId::SoundpackDirInfo },
         ItemDef { label: "State File Path", field: FieldId::StateFileInfo },
     ],
 ];
@@ -223,6 +230,19 @@ fn cycle_slice<T: Copy + PartialEq>(opts: &[T], current: T, dir: i32) -> T {
     opts[next as usize]
 }
 
+fn cycle_string_slice(opts: &[String], current: &str, dir: i32) -> String {
+    let len = opts.len() as i32;
+    if len == 0 {
+        return current.to_owned();
+    }
+    let idx = opts.iter().position(|v| v == current).map(|i| i as i32);
+    let next = match idx {
+        Some(i) => ((i + dir) % len + len) % len,
+        None => if dir >= 0 { 0 } else { len - 1 },
+    };
+    opts[next as usize].clone()
+}
+
 fn step_f32(current: f32, dir: i32, step: f32, min: f32, max: f32) -> f32 {
     let v = (current + dir as f32 * step).clamp(min, max);
     (v * 100.0).round() / 100.0
@@ -320,6 +340,8 @@ fn parse_input_event(first: u8) -> Option<InputEvent> {
 struct TuiState<'a> {
     config_path: &'a Path,
     cfg: Config,
+    available_packs: Vec<String>,
+    selected_pack_installed: bool,
     tab: usize,
     row: usize,
     kw_row: usize,
@@ -335,9 +357,11 @@ struct TuiState<'a> {
 impl<'a> TuiState<'a> {
     fn new(config_path: &'a Path, cfg: Config) -> Self {
         let daemon_running = crate::daemon_is_running();
-        Self {
+        let mut state = Self {
             config_path,
             cfg,
+            available_packs: Vec::new(),
+            selected_pack_installed: false,
             tab: 0,
             row: 0,
             kw_row: 0,
@@ -348,11 +372,33 @@ impl<'a> TuiState<'a> {
             preview_audio: None,
             tab_zones: Vec::new(),
             adjust_col_threshold: (ITEM_PADDING + 5) as u16,
+        };
+        state.refresh_soundpacks();
+        state
+    }
+
+    fn refresh_soundpacks(&mut self) {
+        if let Ok(base_dir) = self.cfg.effective_soundpack_dir() {
+            self.available_packs = discover_soundpacks_with_fallback(
+                &base_dir,
+                &[DEFAULT_SOUNDPACK, &self.cfg.audio.soundpack],
+            );
+            self.selected_pack_installed =
+                pack_has_config(&base_dir.join(&self.cfg.audio.soundpack));
+        } else {
+            self.available_packs = vec![DEFAULT_SOUNDPACK.to_owned()];
+            if self.cfg.audio.soundpack != DEFAULT_SOUNDPACK {
+                self.available_packs.push(self.cfg.audio.soundpack.clone());
+            }
+            self.selected_pack_installed = false;
         }
     }
 
     /// Returns true if the daemon running status changed.
     fn refresh_daemon_state(&mut self) -> bool {
+        if let Some(audio) = self.preview_audio.as_ref() {
+            audio.reclaim_retired();
+        }
         let now_running = crate::daemon_is_running();
         let changed = now_running != self.daemon_running;
         self.daemon_running = now_running;
@@ -363,8 +409,11 @@ impl<'a> TuiState<'a> {
         changed
     }
 
-    fn persist_and_sync(&mut self, format_changed: bool, audition: AuditionKind) {
+    fn persist_and_sync(&mut self, format_changed: bool, pack_changed: bool, audition: AuditionKind) {
         self.cfg.sanitize();
+        if pack_changed {
+            self.refresh_soundpacks();
+        }
         if let Err(err) = self.cfg.save_atomic(self.config_path) {
             self.status_msg = format!("Save failed: {err}");
             return;
@@ -373,7 +422,17 @@ impl<'a> TuiState<'a> {
         self.refresh_daemon_state();
         if self.daemon_running {
             match crate::reload_daemon_quiet() {
-                Ok(true) => self.status_msg = "Saved & live-reloaded running daemon".to_owned(),
+                Ok(true) => {
+                    if self.cfg.audio_mode() == AudioMode::Soundpack && !self.selected_pack_installed
+                    {
+                        self.status_msg = format!(
+                            "Saved & reloaded (pack '{}' missing; procedural fallback)",
+                            self.cfg.audio.soundpack
+                        );
+                    } else {
+                        self.status_msg = "Saved & live-reloaded running daemon".to_owned();
+                    }
+                }
                 _ => {
                     self.daemon_running = false;
                     self.status_msg = "Saved configuration".to_owned();
@@ -386,44 +445,72 @@ impl<'a> TuiState<'a> {
         if format_changed {
             self.preview_audio = None;
         }
-        if audition != AuditionKind::None {
-            self.ensure_preview_audio();
-            if let Some(audio) = self.preview_audio.as_ref() {
-                audio.update_params(self.cfg.to_dsp_params(), false);
-                match audition {
-                    AuditionKind::None => {}
-                    AuditionKind::AlphaPress => {
-                        audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Press);
-                    }
-                    AuditionKind::KeyReleasePair => {
-                        audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Press);
-                        if self.cfg.synthesis.enable_key_release {
-                            thread::sleep(Duration::from_millis(32));
-                            audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Release);
-                        } else {
-                            self.status_msg =
-                                "Saved (enable Key-Up Release to audition release scale)".to_owned();
-                        }
-                    }
-                    AuditionKind::SpacePress => {
-                        audio.trigger_preview(57, KeyClass::Space, KeyAction::Press);
-                    }
-                    AuditionKind::MousePress => {
-                        audio.trigger_preview(0x110, KeyClass::Mouse, KeyAction::Press);
-                    }
+
+        if audition == AuditionKind::None {
+            if let Some(audio) = self.preview_audio.as_mut() {
+                let _ = audio.apply_config(&self.cfg, pack_changed);
+            }
+            return;
+        }
+
+        let created = self.ensure_preview_audio();
+        let Some(audio) = self.preview_audio.as_mut() else {
+            return;
+        };
+        if !created {
+            let _ = audio.apply_config(&self.cfg, pack_changed);
+        }
+
+        let soundpack_active = audio.is_soundpack_active();
+        if let PackLoadStatus::FallbackToProcedural { pack_name, .. } = audio.pack_status() {
+            self.status_msg = format!(
+                "Saved (pack '{pack_name}' unavailable; previewing '{}')",
+                self.cfg.audio.preset
+            );
+        }
+
+        match audition {
+            AuditionKind::None => {}
+            AuditionKind::AlphaPress => {
+                audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Press);
+            }
+            AuditionKind::KeyReleasePair => {
+                audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Press);
+                if soundpack_active {
+                    self.status_msg =
+                        "Saved (key-up release applies in procedural mode/fallback)".to_owned();
+                } else if self.cfg.synthesis.enable_key_release {
+                    thread::sleep(Duration::from_millis(32));
+                    audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Release);
+                } else {
+                    self.status_msg =
+                        "Saved (enable Key-Up Release to audition release scale)".to_owned();
                 }
+            }
+            AuditionKind::SpacePress => {
+                audio.trigger_preview(57, KeyClass::Space, KeyAction::Press);
+            }
+            AuditionKind::MousePress => {
+                audio.trigger_preview(0x110, KeyClass::Mouse, KeyAction::Press);
             }
         }
     }
 
-    fn ensure_preview_audio(&mut self) {
+    /// Returns `true` if a brand-new `AudioEngine` was just created.
+    fn ensure_preview_audio(&mut self) -> bool {
         if self.daemon_running || self.preview_audio.is_some() {
-            return;
+            return false;
         }
         ensure_pipewire_available();
         match AudioEngine::new("Dusky Click Preview", &self.cfg) {
-            Ok(engine) => self.preview_audio = Some(engine),
-            Err(err) => self.status_msg = format!("Preview unavailable: {err}"),
+            Ok(engine) => {
+                self.preview_audio = Some(engine);
+                true
+            }
+            Err(err) => {
+                self.status_msg = format!("Preview unavailable: {err}");
+                false
+            }
         }
     }
 
@@ -433,12 +520,15 @@ impl<'a> TuiState<'a> {
             self.status_msg = "Daemon is running — type anywhere to hear live changes!".to_owned();
             return;
         }
-        self.ensure_preview_audio();
-        let Some(audio) = self.preview_audio.as_ref() else {
+        let created = self.ensure_preview_audio();
+        let Some(audio) = self.preview_audio.as_mut() else {
             return;
         };
-        audio.update_params(self.cfg.to_dsp_params(), false);
-        let release = self.cfg.synthesis.enable_key_release;
+        if !created {
+            let _ = audio.apply_config(&self.cfg, true);
+        }
+        let soundpack_active = audio.is_soundpack_active();
+        let release = !soundpack_active && self.cfg.synthesis.enable_key_release;
         let sequence = [
             (30u16, KeyClass::Alpha, 55u64),
             (31, KeyClass::Alpha, 50),
@@ -456,7 +546,20 @@ impl<'a> TuiState<'a> {
                 thread::sleep(Duration::from_millis(pause_ms));
             }
         }
-        self.status_msg = format!("Previewed preset '{}'", self.cfg.audio.preset);
+        self.status_msg = match audio.pack_status() {
+            PackLoadStatus::Loaded {
+                pack_name,
+                unique_clips,
+                ..
+            } => format!("Previewed soundpack '{pack_name}' ({unique_clips} clips)"),
+            PackLoadStatus::FallbackToProcedural { pack_name, .. } => format!(
+                "Pack '{pack_name}' missing — previewed procedural '{}'",
+                self.cfg.audio.preset
+            ),
+            PackLoadStatus::ProceduralMode => {
+                format!("Previewed procedural preset '{}'", self.cfg.audio.preset)
+            }
+        };
     }
 
     fn adjust_current(&mut self, dir: i32) {
@@ -466,9 +569,23 @@ impl<'a> TuiState<'a> {
         }
         let field = items[self.row].field;
         let mut format_changed = false;
+        let mut pack_changed = false;
         let mut audition = AuditionKind::None;
 
         match field {
+            FieldId::AudioMode => {
+                let next = self.cfg.audio_mode().cycle(dir);
+                self.cfg.audio.mode = next.as_str().to_owned();
+                pack_changed = true;
+                audition = AuditionKind::AlphaPress;
+            }
+            FieldId::Soundpack => {
+                self.refresh_soundpacks();
+                let next = cycle_string_slice(&self.available_packs, &self.cfg.audio.soundpack, dir);
+                self.cfg.audio.soundpack = next;
+                pack_changed = true;
+                audition = AuditionKind::AlphaPress;
+            }
             FieldId::Preset => {
                 let next = self.cfg.preset_id().cycle(dir);
                 self.cfg.audio.preset = next.as_str().to_owned();
@@ -547,29 +664,39 @@ impl<'a> TuiState<'a> {
             FieldId::DebugMode => {
                 self.cfg.general.debug = !self.cfg.general.debug;
             }
+            FieldId::SoundpackDirInfo => {
+                self.status_msg =
+                    "Edit audio.soundpack_dir in config.toml to override default pack directory"
+                        .to_owned();
+                return;
+            }
             FieldId::StateFileInfo => {
-                self.status_msg = "Edit state_file in config.toml to override default path".to_owned();
+                self.status_msg =
+                    "Edit general.state_file in config.toml to override default path".to_owned();
                 return;
             }
         }
 
-        self.persist_and_sync(format_changed, audition);
+        self.persist_and_sync(format_changed, pack_changed, audition);
     }
 
     fn reset_current_tab(&mut self) {
         let def = Config::default();
         let mut format_changed = false;
+        let mut pack_changed = false;
         match self.tab {
             0 => {
                 format_changed = self.cfg.stream_format_changed(&def);
+                pack_changed = self.cfg.soundpack_config_changed(&def);
                 self.cfg.audio = def.audio;
+                self.refresh_soundpacks();
             }
             1 => self.cfg.synthesis = def.synthesis,
             2 => self.cfg.devices = def.devices,
             3 => self.cfg.general = def.general,
             _ => {}
         }
-        self.persist_and_sync(format_changed, AuditionKind::None);
+        self.persist_and_sync(format_changed, pack_changed, AuditionKind::None);
         self.status_msg = format!("Reset '{}' tab to defaults", TABS[self.tab]);
     }
 
@@ -580,7 +707,21 @@ impl<'a> TuiState<'a> {
             Ok(started) => {
                 self.daemon_running = started;
                 self.status_msg = if started {
-                    format!("Daemon started (preset: {})", self.cfg.audio.preset)
+                    match self.cfg.audio_mode() {
+                        AudioMode::Soundpack => {
+                            if crate::configured_pack_available(&self.cfg) {
+                                format!("Daemon started (pack: {})", self.cfg.audio.soundpack)
+                            } else {
+                                format!(
+                                    "Daemon started (fallback: {})",
+                                    self.cfg.audio.preset
+                                )
+                            }
+                        }
+                        AudioMode::Procedural => {
+                            format!("Daemon started (preset: {})", self.cfg.audio.preset)
+                        }
+                    }
                 } else {
                     "Daemon stopped".to_owned()
                 };
@@ -594,14 +735,72 @@ impl<'a> TuiState<'a> {
 
     fn format_field_value(&self, field: FieldId, max_w: usize) -> String {
         match field {
+            FieldId::AudioMode => {
+                let mode = self.cfg.audio_mode();
+                let name = mode.as_str();
+                let color = if mode == AudioMode::Soundpack {
+                    C_GREEN
+                } else {
+                    C_CYAN
+                };
+                if max_w <= name.len() + 4 {
+                    format!("{color}{}{C_RESET}", truncate_chars(name, max_w))
+                } else {
+                    let desc_budget = max_w.saturating_sub(name.len() + 3);
+                    let desc = truncate_chars(mode.description(), desc_budget);
+                    format!("{color}{name}{C_RESET} {C_GREY}({desc}){C_RESET}")
+                }
+            }
+            FieldId::Soundpack => {
+                let name = &self.cfg.audio.soundpack;
+                let count = self.available_packs.len();
+                let in_pack_mode = self.cfg.audio_mode() == AudioMode::Soundpack;
+                let suffix = if !self.selected_pack_installed {
+                    if in_pack_mode {
+                        "missing -> procedural fallback".to_owned()
+                    } else {
+                        "missing on disk".to_owned()
+                    }
+                } else if in_pack_mode {
+                    format!("{count} available")
+                } else {
+                    format!("inactive; {count} available")
+                };
+
+                let name_color = if !in_pack_mode {
+                    C_GREY
+                } else if self.selected_pack_installed {
+                    C_WHITE
+                } else {
+                    C_YELLOW
+                };
+
+                if max_w <= name.len() + 4 {
+                    format!("{name_color}{}{C_RESET}", truncate_chars(name, max_w))
+                } else {
+                    let desc_budget = max_w.saturating_sub(name.len() + 3);
+                    let desc = truncate_chars(&suffix, desc_budget);
+                    let suffix_color = if !self.selected_pack_installed && in_pack_mode {
+                        C_YELLOW
+                    } else {
+                        C_GREY
+                    };
+                    format!("{name_color}{name}{C_RESET} {suffix_color}({desc}){C_RESET}")
+                }
+            }
             FieldId::Preset => {
                 let p = self.cfg.preset_id();
                 let name = p.as_str();
+                let desc_full = if self.cfg.audio_mode() == AudioMode::Soundpack {
+                    format!("fallback: {}", p.description())
+                } else {
+                    p.description().to_owned()
+                };
                 if max_w <= name.len() + 4 {
                     format!("{C_WHITE}{}{C_RESET}", truncate_chars(name, max_w))
                 } else {
                     let desc_budget = max_w.saturating_sub(name.len() + 3);
-                    let desc = truncate_chars(p.description(), desc_budget);
+                    let desc = truncate_chars(&desc_full, desc_budget);
                     format!("{C_WHITE}{name}{C_RESET} {C_GREY}({desc}){C_RESET}")
                 }
             }
@@ -636,7 +835,13 @@ impl<'a> TuiState<'a> {
             }
             FieldId::MaxVoices => format!("{C_WHITE}{}{C_RESET}", self.cfg.audio.max_voices),
             FieldId::StereoWidth => {
-                format!("{C_WHITE}{:.0}%{C_RESET}", self.cfg.audio.stereo_width * 100.0)
+                let pct = format!("{:.0}%", self.cfg.audio.stereo_width * 100.0);
+                if self.cfg.audio.stereo_width <= 1e-4 && max_w > pct.len() + 10 {
+                    let note = truncate_chars("(native stereo)", max_w.saturating_sub(pct.len() + 1));
+                    format!("{C_WHITE}{pct}{C_RESET} {C_GREY}{note}{C_RESET}")
+                } else {
+                    format!("{C_WHITE}{pct}{C_RESET}")
+                }
             }
             FieldId::IdleSuspend => {
                 if self.cfg.audio.idle_suspend_ms == 0 {
@@ -646,7 +851,18 @@ impl<'a> TuiState<'a> {
                     format!("{C_WHITE}{} ms{C_RESET}", self.cfg.audio.idle_suspend_ms)
                 }
             }
-            FieldId::EnableKeyRelease => fmt_bool(self.cfg.synthesis.enable_key_release),
+            FieldId::EnableKeyRelease => {
+                let base = fmt_bool(self.cfg.synthesis.enable_key_release);
+                if self.cfg.audio_mode() == AudioMode::Soundpack
+                    && self.selected_pack_installed
+                    && max_w > 18
+                {
+                    let note = truncate_chars("(procedural only)", max_w.saturating_sub(4));
+                    format!("{base} {C_GREY}{note}{C_RESET}")
+                } else {
+                    base
+                }
+            }
             FieldId::ReleaseVolume => {
                 format!("{C_WHITE}{:.0}%{C_RESET}", self.cfg.synthesis.release_volume * 100.0)
             }
@@ -668,6 +884,14 @@ impl<'a> TuiState<'a> {
             }
             FieldId::Notifications => fmt_bool(self.cfg.general.notifications),
             FieldId::DebugMode => fmt_bool(self.cfg.general.debug),
+            FieldId::SoundpackDirInfo => {
+                let path = self
+                    .cfg
+                    .effective_soundpack_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "<unresolved>".to_owned());
+                format!("{C_GREY}{}{C_RESET}", truncate_chars(&path, max_w))
+            }
             FieldId::StateFileInfo => {
                 let path = self
                     .cfg
@@ -848,7 +1072,7 @@ impl<'a> TuiState<'a> {
                     let trimmed = self.input_buf.trim().to_owned();
                     if !trimmed.is_empty() {
                         self.cfg.devices.excluded_keywords.push(trimmed);
-                        self.persist_and_sync(false, AuditionKind::None);
+                        self.persist_and_sync(false, false, AuditionKind::None);
                         self.kw_row = self.cfg.devices.excluded_keywords.len().saturating_sub(1);
                     }
                     self.input_buf.clear();
@@ -889,7 +1113,7 @@ impl<'a> TuiState<'a> {
                         {
                             self.kw_row -= 1;
                         }
-                        self.persist_and_sync(false, AuditionKind::None);
+                        self.persist_and_sync(false, false, AuditionKind::None);
                     }
                 }
                 InputEvent::MouseClick { y: 3, .. } => {
@@ -917,10 +1141,16 @@ impl<'a> TuiState<'a> {
                     InputEvent::Tab => {
                         self.tab = (self.tab + 1) % TABS.len();
                         self.row = 0;
+                        if self.tab == 0 {
+                            self.refresh_soundpacks();
+                        }
                     }
                     InputEvent::BackTab => {
                         self.tab = (self.tab + TABS.len() - 1) % TABS.len();
                         self.row = 0;
+                        if self.tab == 0 {
+                            self.refresh_soundpacks();
+                        }
                     }
                     InputEvent::Char('p' | 'P') => self.audition_burst(),
                     InputEvent::Char('t' | 'T') => self.toggle_daemon(),
@@ -938,6 +1168,9 @@ impl<'a> TuiState<'a> {
                                 if x >= start && x <= end {
                                     self.tab = i;
                                     self.row = 0;
+                                    if self.tab == 0 {
+                                        self.refresh_soundpacks();
+                                    }
                                     break;
                                 }
                             }
@@ -994,7 +1227,7 @@ pub fn run_tui(config_path: &Path) -> Result<(), String> {
             needs_redraw = false;
         }
 
-        // 1 s timeout keeps [RUNNING]/[STOPPED] fresh and drops preview audio if toggled externally.
+        // 1 s timeout keeps [RUNNING]/[STOPPED] fresh, reclaims retired banks, and drops preview if toggled externally.
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 1000) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {

@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::config::Config;
+use crate::dsp::AudioMode;
 use crate::input::{FilterOutcome, InspectedDevice, current_username, inspect_all_devices};
+use crate::sample_pack::pack_has_config;
 
 const GREEN: &str = "\x1b[1;32m";
 const YELLOW: &str = "\x1b[1;33m";
@@ -76,6 +78,23 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     out
 }
 
+fn header_audio_label(cfg: &Config) -> String {
+    match cfg.audio_mode() {
+        AudioMode::Soundpack => {
+            let installed = cfg
+                .effective_soundpack_path()
+                .ok()
+                .is_some_and(|p| pack_has_config(&p));
+            if installed {
+                format!("pack: {}", cfg.audio.soundpack)
+            } else {
+                format!("pack: {} (fallback: {})", cfg.audio.soundpack, cfg.audio.preset)
+            }
+        }
+        AudioMode::Procedural => format!("procedural: {}", cfg.audio.preset),
+    }
+}
+
 pub fn run_inspect(cfg: &Config) -> Result<(), String> {
     let report = inspect_all_devices(cfg)?;
     let devices = report.devices;
@@ -97,11 +116,11 @@ pub fn run_inspect(cfg: &Config) -> Result<(), String> {
 
     let rule = "─".repeat(LINE_W);
     let version = env!("CARGO_PKG_VERSION");
+    let audio_info = truncate_chars(&header_audio_label(cfg), 44);
 
     println!("\n{BLUE}{rule}{RESET}");
     println!(
-        " {BOLD}DUSKY CLICK DEVICE INSPECTOR{RESET}                 {DIM}v{version} │ preset: {} │ mouse: {}{RESET}",
-        cfg.audio.preset,
+        " {BOLD}DUSKY CLICK DEVICE INSPECTOR{RESET}     {DIM}v{version} │ {audio_info} │ mouse: {}{RESET}",
         if cfg.devices.enable_mouse_sounds { "on" } else { "off" }
     );
     println!("{BLUE}{rule}{RESET}");
