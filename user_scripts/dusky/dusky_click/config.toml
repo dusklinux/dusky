@@ -1,0 +1,71 @@
+# Dusky Click — Native Procedural Keyboard Sound Synthesizer Configuration
+# Location: $XDG_CONFIG_HOME/dusky/click/config.toml (default: ~/.config/dusky/click/config.toml)
+# Changes apply live via `dusky_click reload` (SIGHUP) or automatically from `dusky_click tui`.
+
+[audio]
+# Procedural sound profile:
+#   "thocky_linear"  — Deep PBT gasket-mount linear thock (default)
+#   "creamy_tactile" — Marbly, resonant lubed tactile
+#   "crisp_clicky"   — Sharp click-bar mechanical snap
+#   "typewriter"     — Vintage mechanical hammer with subtle steel ring
+#   "minimal_tick"   — Ultra-short, low-fatigue precision tick
+#   "silent_tactile" — Dampened O-ring / quiet studio tactile thud
+preset = "thocky_linear"
+
+# Master output gain (0.05 to 1.50). Soft-clipping prevents harsh distortion.
+volume = 0.85
+
+# Requested PipeWire sample rate in Hz (44100 or 48000; 48000 matches PipeWire default).
+sample_rate = 48000
+
+# Requested PipeWire buffer quantum in samples (64, 128, 256, 512).
+# 128 @ 48 kHz = ~2.7 ms latency. Raise to 256 if you hear crackles.
+buffer_size = 128
+
+# Maximum simultaneous synthesized voices (8 to 32).
+max_voices = 32
+
+# Stereo spatialization across keyboard columns (0.0 = mono, 1.0 = wide).
+stereo_width = 0.35
+
+# Optional idle stream suspension timeout in milliseconds (0 = keep warm for zero wake latency).
+idle_suspend_ms = 0
+
+[synthesis]
+# Synthesize softer key-up top-out sounds on EV_KEY release (value == 0).
+enable_key_release = true
+
+# Relative volume scale for key-up release sounds (0.10 to 0.80).
+release_volume = 0.35
+
+# Per-keystroke pitch, timbre, and gain micro-randomization intensity (0.00 to 1.00).
+randomization = 0.50
+
+# Acoustic depth scaling for stabilized keys like Spacebar, Enter, and Backspace (0.50 to 1.50).
+stabilizer_depth = 1.00
+
+[devices]
+# Allow touchpad/trackpad click events to trigger sounds (default: false).
+enable_trackpad_sounds = false
+
+# Automatically detect and exclude touchpads via libudev tags and multitouch+finger capabilities.
+# Only active when enable_trackpad_sounds is false.
+auto_detect_touchpads = true
+
+# Play dedicated micro-switch click sounds for mouse buttons (default: false).
+enable_mouse_sounds = false
+
+# Case-insensitive substring blacklist matched against evdev device names.
+# Active when enable_trackpad_sounds is false.
+excluded_keywords = ["touchpad", "trackpad", "glidepoint", "magic trackpad", "clickpad"]
+
+[general]
+# Optional override path for the True/False state file.
+# Leave empty ("") to dynamically use $XDG_CONFIG_HOME/dusky/settings/wayclick.
+state_file = ""
+
+# Send desktop notifications via notify-send on enable/disable toggles.
+notifications = true
+
+# Print per-keypress dispatch latency measurements to stdout in `dusky_click run`.
+debug = false
