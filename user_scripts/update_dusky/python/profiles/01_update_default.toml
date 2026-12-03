@@ -31,8 +31,8 @@ search_dirs = [
     "user_scripts/firefox",
     "user_scripts/theme_matugen",
     "user_scripts/waybar",
-    "user_scripts/tts_stt/dusky_kokoro",
-    "user_scripts/tts_stt/dusky_parakeet",
+    "user_scripts/tts_stt/dusky_phonon",
+    "user_scripts/tts_stt/dusky_granite",
     "user_scripts/starship",
     "user_scripts/keylogger",
 ]

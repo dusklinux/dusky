@@ -26,43 +26,9 @@ if sys.version_info < (3, 15):
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_PY_SERIES = "3.15"
 CUDA_MAJOR = 13
-KOKORO_ONNX_VERSION = "0.6.1"
-KOKORO_ORT_MIN = "1.27"
-STT_ORT_GPU_PIN = "1.31.0"
+PTTS_MIN = "0.7.1"
+NUMPY_MIN = "2.3"
 GIB = 1024**3
-
-EMBEDDED_STT_CPU_REQS = """\
-certifi==2026.7.22
-cffi==2.1.1
-charset-normalizer==3.5.2
-filelock==4.0.12
-google-crc32c==1.9.0
-idna==3.20
-moonshine-voice==0.1.5
-numpy==2.5.3
-platformdirs==4.12.4
-pycparser==3.1
-requests==2.34.2
-sounddevice==0.5.6
-tqdm==4.70.1
-urllib3==2.8.0
-"""
-
-EMBEDDED_STT_GPU_REQS = """\
-flatbuffers==25.12.19
-huggingface-hub==2.0.0
-numpy==2.5.3
-onnx-asr==0.12.0
-packaging==26.3
-protobuf==7.36.2
-nvidia-cuda-runtime==13.0.88
-nvidia-cublas==13.0.2.14
-nvidia-cudnn-cu13==9.13.1.26
-nvidia-cuda-nvrtc==13.0.88
-nvidia-cufft==12.0.0.15
-nvidia-curand==10.4.0.35
-nvidia-nvjitlink==13.0.88
-"""
 
 CUDA_TOOLKIT_PACKAGES = (
     "nvidia-cuda-runtime",
@@ -137,10 +103,8 @@ PYTHON_COMMON_PACKAGES = (
 )
 
 PROFILES: tuple[tuple[str, str, str, str], ...] = (
-    ("stt-cpu", "pinned", "cpu", "Dusky STT Moonshine CPU pinned requirements"),
-    ("stt-nvidia", "pinned", "nvidia", "Dusky STT Parakeet NVIDIA pins + onnxruntime-gpu"),
-    ("kokoro-cpu", "pinned", "cpu", "Kokoro TTS CPU stack (kokoro-onnx metadata override)"),
-    ("kokoro-nvidia", "pinned", "nvidia", "Kokoro TTS NVIDIA stack (kokoro-onnx metadata override)"),
+    ("phonon-cpu", "pinned", "cpu", "Dusky Phonon TTS CPU stack (ptts + numpy)"),
+    ("phonon-nvidia", "pinned", "nvidia", "Dusky Phonon TTS NVIDIA stack (ptts + numpy; CUDA via cuda13-toolkit)"),
     ("cuda13-toolkit", "rolling", "nvidia", f"Full latest CUDA {CUDA_MAJOR} runtime/math/cuDNN/NVSHMEM/cuFile"),
     ("pytorch-cuda", "rolling", "nvidia", "Latest PyTorch CUDA + Triton + HuggingFace runtime libs"),
     ("python-common", "rolling", "cpu", "Common scientific, networking, TUI, build-backend & CLI libs"),
@@ -529,167 +493,50 @@ def make_venv(venv_dir: Path, managed_py: Path, env: dict[str, str]) -> Path:
     return venv_dir / "bin/python"
 
 
-def write_kokoro_pyproject(work_dir: Path, series: str, ort_line: str | None) -> None:
-    deps = [f'    "kokoro-onnx=={KOKORO_ONNX_VERSION}",', '    "numpy>=2.3",']
-    if ort_line:
-        deps.append(f'    "{ort_line}",')
-    override = ""
-    if KOKORO_ONNX_VERSION == "0.6.1":
-        override = f"""
-[[tool.uv.dependency-metadata]]
-name = "kokoro-onnx"
-version = "{KOKORO_ONNX_VERSION}"
-requires-python = ">=3.10"
-requires-dist = [
-    "espeakng-loader>=0.2.4",
-    "phonemizer>=3.4.0",
-    "numpy>=2.0.2",
-]
-"""
+def write_phonon_pyproject(work_dir: Path, series: str) -> None:
     toml = f"""\
 [project]
-name = "dusky-kokoro"
+name = "dusky-phonon"
 version = "5.1.2"
 requires-python = ">={series}"
 dependencies = [
-{chr(10).join(deps)}
+    "ptts>={PTTS_MIN}",
+    "numpy>={NUMPY_MIN}",
 ]
 
 [tool.uv]
 package = false
-{override}"""
+"""
     (work_dir / "pyproject.toml").write_text(toml, encoding="utf-8")
 
 
-def run_stt_cpu(work_dir: Path, managed_py: Path, env: dict[str, str]) -> ProfileResult:
-    content, src = resolve_manifest("requirements.txt", EMBEDDED_STT_CPU_REQS)
-    ok(f"manifest source: {src}")
-    req = work_dir / "requirements.txt"
-    req.write_text(content, encoding="utf-8")
-    py = make_venv(work_dir / ".venv", managed_py, env)
-    run_cmd(["uv", "pip", "sync", "--python", str(py), "--only-binary", ":all:", str(req)], env=env)
-    run_cmd(["uv", "pip", "check", "--python", str(py)], env=env)
-    run_cmd([str(py), "-c", "import moonshine_voice, numpy, sounddevice, requests"], env=env, stream=False)
-    pkgs = list_venv_packages(py, env)
-    return ProfileResult(
-        "stt-cpu", "pinned", "OK", len(pkgs),
-        headline=f"moonshine={pkgs.get('moonshine-voice', '?')} numpy={pkgs.get('numpy', '?')}",
-    )
-
-
-def run_stt_nvidia(
-    work_dir: Path, managed_py: Path, series: str, env: dict[str, str], update: bool, live_gpu: bool
-) -> ProfileResult:
-    content, src = resolve_manifest("requirements-gpu.txt", EMBEDDED_STT_GPU_REQS)
-    ok(f"manifest source: {src}")
-    req = work_dir / "requirements-gpu.txt"
-    req.write_text(content, encoding="utf-8")
-    py = make_venv(work_dir / ".venv", managed_py, env)
-    refresh = ["--refresh"] if update else []
-    run_cmd(["uv", "pip", "install", "--python", str(py), "--only-binary", ":all:", *refresh, "-r", str(req)], env=env)
-    run_cmd(["uv", "pip", "check", "--python", str(py)], env=env)
-    run_cmd(
-        [
-            str(py), "-c",
-            "import numpy, huggingface_hub, google.protobuf; "
-            "from importlib.metadata import version; assert version('onnx-asr')",
-        ],
-        env=env,
-        stream=False,
-    )
-
-    rc, out = run_cmd(
-        [
-            "uv", "pip", "install", "--python", str(py), "--only-binary", ":all:",
-            *refresh, "-r", str(req), f"onnxruntime-gpu=={STT_ORT_GPU_PIN}",
-        ],
-        env=env,
-        check=False,
-    )
-    pkgs = list_venv_packages(py, env)
-    if rc != 0:
-        if is_upstream_wheel_error(out, "onnxruntime-gpu"):
-            abi = f"cp{series.replace('.', '')}"
-            warn(f"onnxruntime-gpu=={STT_ORT_GPU_PIN} has no matching {abi} wheel yet; cached all 13 base pins")
-            return ProfileResult(
-                "stt-nvidia", "pinned", "PARTIAL_UPSTREAM", len(pkgs),
-                headline=f"onnx-asr={pkgs.get('onnx-asr', '?')} cuda={pkgs.get('nvidia-cuda-runtime', '?')}",
-                note=f"onnxruntime-gpu=={STT_ORT_GPU_PIN} lacks {abi} wheel upstream",
-            )
-        raise PrewarmError("\n".join(out.strip().splitlines()[-25:]))
-
-    run_cmd(["uv", "pip", "check", "--python", str(py)], env=env)
-    gpu_check = "assert 'CUDAExecutionProvider' in ort.get_available_providers()" if live_gpu else "pass"
-    run_cmd([str(py), "-c", f"import onnx_asr, onnxruntime as ort; {gpu_check}"], env=env, stream=False)
-    return ProfileResult(
-        "stt-nvidia", "pinned", "OK", len(pkgs),
-        headline=f"ort-gpu={pkgs.get('onnxruntime-gpu', '?')} cuda={pkgs.get('nvidia-cuda-runtime', '?')}",
-    )
-
-
-def run_kokoro(
+def run_phonon(
     name: str,
-    ort_pkg: str,
-    ort_spec: str,
     work_dir: Path,
     managed_py: Path,
     series: str,
     env: dict[str, str],
     update: bool,
-    live_gpu: bool,
 ) -> ProfileResult:
     upgrade = ["--upgrade"] if update else []
-    abi = f"cp{series.replace('.', '')}"
-    write_kokoro_pyproject(work_dir, series, None)
+    write_phonon_pyproject(work_dir, series)
     run_cmd(["uv", "lock", "--python", str(managed_py), *upgrade], env=env, cwd=work_dir)
     run_cmd(["uv", "sync", "--locked", "--python", str(managed_py)], env=env, cwd=work_dir)
     py = work_dir / ".venv/bin/python"
+    run_cmd(["uv", "pip", "check", "--python", str(py)], env=env)
     run_cmd(
         [
             str(py), "-c",
-            f"import numpy, phonemizer, espeakng_loader; from importlib.metadata import version; "
-            f"assert version('kokoro-onnx') == {KOKORO_ONNX_VERSION!r}",
+            "import ptts, numpy, importlib.metadata as md; "
+            "print('ptts=' + md.version('ptts') + ' numpy=' + numpy.__version__)",
         ],
         env=env,
         stream=False,
     )
-
-    write_kokoro_pyproject(work_dir, series, ort_spec)
-    no_build_ort = ["--no-build-package", ort_pkg]
-    for step_cmd in (
-        ["uv", "lock", "--python", str(managed_py), *no_build_ort, *upgrade],
-        ["uv", "sync", "--locked", "--python", str(managed_py), *no_build_ort],
-    ):
-        rc, out = run_cmd(step_cmd, env=env, cwd=work_dir, check=False)
-        if rc != 0:
-            pkgs = list_venv_packages(py, env)
-            if is_upstream_wheel_error(out, ort_pkg):
-                warn(f"{ort_spec} has no matching {abi} wheel yet; cached kokoro-onnx + phonemizer + numpy")
-                return ProfileResult(
-                    name, "pinned", "PARTIAL_UPSTREAM", len(pkgs),
-                    headline=f"kokoro={pkgs.get('kokoro-onnx', '?')} numpy={pkgs.get('numpy', '?')}",
-                    note=f"{ort_pkg} lacks {abi} wheel upstream",
-                )
-            raise PrewarmError("\n".join(out.strip().splitlines()[-25:]))
     pkgs = list_venv_packages(py, env)
-    ort_dists = [k for k in pkgs if k.startswith("onnxruntime")]
-    if len(ort_dists) != 1:
-        raise PrewarmError(f"Expected exactly 1 onnxruntime distribution, found {ort_dists}")
-    if name == "kokoro-cpu":
-        run_cmd(["uv", "pip", "check", "--python", str(py)], env=env)
-    gpu_check = (
-        "assert 'CUDAExecutionProvider' in ort.get_available_providers()"
-        if (name == "kokoro-nvidia" and live_gpu)
-        else "pass"
-    )
-    run_cmd(
-        [str(py), "-c", f"import kokoro_onnx, espeakng_loader, phonemizer, numpy, onnxruntime as ort; {gpu_check}"],
-        env=env,
-        stream=False,
-    )
     return ProfileResult(
         name, "pinned", "OK", len(pkgs),
-        headline=f"kokoro={pkgs.get('kokoro-onnx', '?')} {ort_dists[0]}={pkgs[ort_dists[0]]}",
+        headline=f"ptts={pkgs.get('ptts', '?')} numpy={pkgs.get('numpy', '?')}",
     )
 
 
@@ -888,14 +735,8 @@ def main(argv: list[str]) -> int:
             pdir.mkdir(parents=True, exist_ok=True)
             try:
                 match name:
-                    case "stt-cpu":
-                        res = run_stt_cpu(pdir, managed_py, work_env)
-                    case "stt-nvidia":
-                        res = run_stt_nvidia(pdir, managed_py, args.python, work_env, update, live_gpu)
-                    case "kokoro-cpu":
-                        res = run_kokoro(name, "onnxruntime", f"onnxruntime>={KOKORO_ORT_MIN}", pdir, managed_py, args.python, work_env, update, live_gpu)
-                    case "kokoro-nvidia":
-                        res = run_kokoro(name, "onnxruntime-gpu", f"onnxruntime-gpu[cuda,cudnn]>={KOKORO_ORT_MIN}", pdir, managed_py, args.python, work_env, update, live_gpu)
+                    case "phonon-cpu" | "phonon-nvidia":
+                        res = run_phonon(name, pdir, managed_py, args.python, work_env, update)
                     case "cuda13-toolkit":
                         res = run_cuda_toolkit(pdir, managed_py, work_env, update)
                     case "pytorch-cuda":

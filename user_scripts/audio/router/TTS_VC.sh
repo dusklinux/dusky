@@ -4,7 +4,7 @@ set -euo pipefail
 
 script_dir=$(cd -- "${BASH_SOURCE[0]%/*}" && pwd)
 router="$script_dir/audio_routing_output_to_mic.py"
-trigger="$script_dir/../../tts_stt/dusky_kokoro/trigger.sh"
+trigger="$script_dir/../../tts_stt/dusky_phonon/trigger.sh"
 
 text=$(rofi -dmenu -p 'TTS Text:' </dev/null) || {
     rc=$?

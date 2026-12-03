@@ -83,10 +83,13 @@ USER_MIGRATIONS: list[MigrationRule] = [
     MigrationRule("dusky-vnc-desktop.service", "dusky_vnc_desktop.service"),
     MigrationRule("dusky-phone-display.service", "dusky_vnc_display.service"),
     MigrationRule("dusky-vnc-display.service", "dusky_vnc_display.service"),
-    # Kokoro TTS services & socket
-    MigrationRule("dusky-kokoro.service", "dusky_kokoro.service"),
-    MigrationRule("dusky-kokoro.socket", "dusky_kokoro.socket"),
-    MigrationRule("dusky-kokoro-adhoc.service", "dusky_kokoro_adhoc.service"),
+    # Legacy Kokoro TTS services & socket -> Phonon
+    MigrationRule("dusky-kokoro.service", "dusky_phonon.service"),
+    MigrationRule("dusky-kokoro.socket", "dusky_phonon.socket"),
+    MigrationRule("dusky-kokoro-adhoc.service", "dusky_phonon_adhoc.service"),
+    MigrationRule("dusky_kokoro.service", "dusky_phonon.service"),
+    MigrationRule("dusky_kokoro.socket", "dusky_phonon.socket"),
+    MigrationRule("dusky_kokoro_adhoc.service", "dusky_phonon_adhoc.service"),
     # OOM Shield daemon
     MigrationRule("dusky-oom-shield.service", "dusky_oom_shield.service"),
     # Hyphenated variants of other standard user units

@@ -51,7 +51,7 @@ units = ["update_checker.timer", "update_checker.service"]
 [[targets]]
 name = "Dusky speech engines"
 kind = "user"
-units = ["dusky_kokoro.service", "dusky_stt.service"]
+units = ["dusky_phonon.service", "dusky_stt.service"]
 
 [[targets]]
 name = "Audio stack"

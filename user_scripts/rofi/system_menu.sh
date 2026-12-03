@@ -798,7 +798,7 @@ show_tools_menu() {
                 run_app dusky_trigger
                 ;;
             '  Voice Install')
-                run_term_hold "dusky_stt_install" python3 "$SCRIPTS_DIR/tts_stt/dusky_parakeet/dusky_installer.py"
+                run_term_hold "dusky_stt_install" python3 "$SCRIPTS_DIR/tts_stt/dusky_granite/dusky_installer.py"
                 ;;
             '  OCR Selection')
                 require_commands slurp grim tesseract wl-copy || continue
@@ -817,10 +817,10 @@ show_tools_menu() {
                 run_app "$SCRIPTS_DIR/google_image_search/google_image_search.sh"
                 ;;
             '  TTS Install')
-                run_term_hold "kokoro_installer" "$SCRIPTS_DIR/tts_stt/dusky_kokoro/kokoro_installer.sh"
+                run_term_hold "phonon_installer" "$SCRIPTS_DIR/tts_stt/dusky_phonon/phonon_installer.sh"
                 ;;
             '  TTS Engine')
-                run_term_hold "dusky_kokoro_tui" "$SCRIPTS_DIR/tts_stt/dusky_kokoro/tui/kokoro_tui.sh"
+                run_term_hold "dusky_phonon_tui" python3 "$SCRIPTS_DIR/tts_stt/dusky_phonon/tui_phonon.py"
                 ;;
             '  Emoji Picker')
                 run_app "$SCRIPTS_DIR/rofi/emoji.sh"

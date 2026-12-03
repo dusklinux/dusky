@@ -25,8 +25,8 @@ SCRIPT_SEARCH_DIRS=(
     "${HOME}/user_scripts/theme_matugen/config"
     "${HOME}/user_scripts/firefox/theme_matugen"
     "${HOME}/user_scripts/firefox"
-    "${HOME}/user_scripts/tts_stt/dusky_kokoro"
-    "${HOME}/user_scripts/tts_stt/dusky_parakeet"
+    "${HOME}/user_scripts/tts_stt/dusky_phonon"
+    "${HOME}/user_scripts/tts_stt/dusky_granite"
     "${HOME}/user_scripts/nvim"
     "${HOME}/user_scripts/mako_osd/dusky_keys"
     # "${HOME}/my_other_scripts"
@@ -175,8 +175,8 @@ INSTALL_SEQUENCE=(
 # ------ CUSTOM PATH SCRIPTS -------
 
     "U | ignore-fail | wallpaper_selector.py --build-cache"
-    "U | kokoro_installer.sh"
-    "U | parakeet_installer.sh"
+    "U | phonon_installer.sh"
+    "U | dusky_installer.py"
     "U | dusky_neovim_manager.sh -a -t dusky"
 
 )

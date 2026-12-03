@@ -164,8 +164,8 @@ declare -a SCRIPT_SEARCH_DIRS=(
     "${WORK_TREE}/user_scripts/theme_matugen"
     "${WORK_TREE}/user_scripts/waybar"
     "${WORK_TREE}/user_scripts/starship"
-    "${WORK_TREE}/user_scripts/tts_stt/dusky_kokoro"
-    "${WORK_TREE}/user_scripts/tts_stt/dusky_parakeet"
+    "${WORK_TREE}/user_scripts/tts_stt/dusky_phonon"
+    "${WORK_TREE}/user_scripts/tts_stt/dusky_granite"
 )
 
 # ------------------------------------------------------------------------------

@@ -7,7 +7,7 @@ stt_dusky() {
   local trigger_path="$HOME/.local/bin/dusky_trigger"
   
   if [[ ! -x "$trigger_path" ]]; then
-    trigger_path="$HOME/user_scripts/tts_stt/dusky_parakeet/dusky_trigger.py"
+    trigger_path="$HOME/user_scripts/tts_stt/dusky_granite/dusky_trigger.py"
   fi
   
   if [[ ! -f "$trigger_path" ]]; then
