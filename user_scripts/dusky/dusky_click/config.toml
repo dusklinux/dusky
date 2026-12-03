@@ -15,8 +15,9 @@ preset = "thocky_linear"
 # Master output gain (0.05 to 1.50). Soft-clipping prevents harsh distortion.
 volume = 0.85
 
-# Requested PipeWire sample rate in Hz (44100 or 48000; 48000 matches PipeWire default).
-sample_rate = 48000
+# Preferred PipeWire sample rate in Hz (0 = auto-match PipeWire graph rate to avoid resampling,
+# or an explicit hint such as 44100, 48000, 96000).
+sample_rate = 0
 
 # Requested PipeWire buffer quantum in samples (64, 128, 256, 512).
 # 128 @ 48 kHz = ~2.7 ms latency. Raise to 256 if you hear crackles.
@@ -28,7 +29,9 @@ max_voices = 32
 # Stereo spatialization across keyboard columns (0.0 = mono, 1.0 = wide).
 stereo_width = 0.35
 
-# Optional idle stream suspension timeout in milliseconds (0 = keep warm for zero wake latency).
+# Optional idle stream suspension timeout in milliseconds:
+#   0        = keep stream warm for zero wake latency (default)
+#   250..    = suspend stream after inactivity (clamped to >= 250 ms)
 idle_suspend_ms = 0
 
 [synthesis]

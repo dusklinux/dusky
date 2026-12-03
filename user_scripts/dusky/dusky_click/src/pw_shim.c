@@ -9,12 +9,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
 #include <spa/param/audio/raw.h>
 #include <spa/pod/builder.h>
+#include <spa/utils/defs.h>
 
 typedef void (*dc_pw_process_cb)(void *userdata, float *out_interleaved, uint32_t frames);
 typedef void (*dc_pw_rate_cb)(void *userdata, uint32_t negotiated_rate);
@@ -34,7 +36,6 @@ typedef struct dc_pw_handle {
     dc_pw_rate_cb rate_cb;
     void *userdata;
     int event_fd;
-    uint32_t requested_rate;
     uint32_t buffer_frames;
     atomic_uint negotiated_rate;
     atomic_int state;
@@ -154,6 +155,7 @@ static void on_process(void *userdata) {
             d->chunk->offset = 0;
             d->chunk->stride = (int32_t)stride;
             d->chunk->size = 0;
+            d->chunk->flags = 0;
         }
         pw_stream_queue_buffer(h->stream, b);
         return;
@@ -178,6 +180,7 @@ static void on_process(void *userdata) {
         d->chunk->offset = 0;
         d->chunk->stride = (int32_t)stride;
         d->chunk->size = n_frames * stride;
+        d->chunk->flags = 0;
     }
 
     pw_stream_queue_buffer(h->stream, b);
@@ -202,9 +205,7 @@ dc_pw_handle *dc_pw_create(
 ) {
     pthread_once(&g_pw_init_once, init_pipewire_once);
 
-    if (sample_rate == 0) {
-        sample_rate = 48000;
-    }
+    const uint32_t preferred_rate = (sample_rate > 0) ? sample_rate : 48000U;
     if (buffer_frames == 0) {
         buffer_frames = 128;
     }
@@ -229,9 +230,8 @@ dc_pw_handle *dc_pw_create(
     h->process_cb = process_cb;
     h->rate_cb = rate_cb;
     h->userdata = userdata;
-    h->requested_rate = sample_rate;
     h->buffer_frames = buffer_frames;
-    atomic_init(&h->negotiated_rate, sample_rate);
+    atomic_init(&h->negotiated_rate, preferred_rate);
     atomic_init(&h->state, DC_PW_STATE_CONNECTING);
     atomic_init(&h->ever_connected, false);
 
@@ -246,7 +246,7 @@ dc_pw_handle *dc_pw_create(
     }
 
     char latency_str[64];
-    snprintf(latency_str, sizeof(latency_str), "%u/%u", buffer_frames, sample_rate);
+    snprintf(latency_str, sizeof(latency_str), "%u/%u", buffer_frames, preferred_rate);
 
     const char *safe_app_name = (app_name != NULL && app_name[0] != '\0') ? app_name : "Dusky Click";
 
@@ -270,6 +270,12 @@ dc_pw_handle *dc_pw_create(
             snprintf(err_out, err_out_len, "pw_properties_new failed");
         }
         return NULL;
+    }
+
+    if (sample_rate > 0) {
+        char rate_str[32];
+        snprintf(rate_str, sizeof(rate_str), "1/%u", sample_rate);
+        pw_properties_set(props, PW_KEY_NODE_RATE, rate_str);
     }
 
     h->stream = pw_stream_new_simple(
@@ -298,16 +304,30 @@ dc_pw_handle *dc_pw_create(
 
     uint8_t pod_buf[1024];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(pod_buf, sizeof(pod_buf));
-    struct spa_audio_info_raw info;
-    memset(&info, 0, sizeof(info));
-    info.format = SPA_AUDIO_FORMAT_F32;
-    info.channels = 2;
-    info.rate = sample_rate;
-    info.position[0] = SPA_AUDIO_CHANNEL_FL;
-    info.position[1] = SPA_AUDIO_CHANNEL_FR;
-
+    const uint32_t positions[2] = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR };
     const struct spa_pod *params[1];
-    params[0] = spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info);
+    params[0] = (const struct spa_pod *)spa_pod_builder_add_object(
+        &builder,
+        SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+        SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_audio),
+        SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+        SPA_FORMAT_AUDIO_format,   SPA_POD_Id(SPA_AUDIO_FORMAT_F32),
+        SPA_FORMAT_AUDIO_rate,     SPA_POD_CHOICE_RANGE_Int((int32_t)preferred_rate, 8000, 192000),
+        SPA_FORMAT_AUDIO_channels, SPA_POD_Int(2),
+        SPA_FORMAT_AUDIO_position, SPA_POD_Array(sizeof(uint32_t), SPA_TYPE_Id, 2, positions)
+    );
+    if (params[0] == NULL) {
+        pw_stream_destroy(h->stream);
+        h->stream = NULL;
+        pw_thread_loop_unlock(h->loop);
+        pw_thread_loop_destroy(h->loop);
+        close(h->event_fd);
+        free(h);
+        if (err_out != NULL && err_out_len > 0) {
+            snprintf(err_out, err_out_len, "Failed to build PipeWire SPA format pod");
+        }
+        return NULL;
+    }
 
     int res = pw_stream_connect(
         h->stream,
@@ -349,15 +369,31 @@ dc_pw_handle *dc_pw_create(
         return NULL;
     }
 
+    struct timespec abstime;
+    int time_res = pw_thread_loop_get_time(h->loop, &abstime, 2 * SPA_NSEC_PER_SEC);
     int cur_state = atomic_load_explicit(&h->state, memory_order_acquire);
-    if (cur_state == DC_PW_STATE_CONNECTING) {
-        (void)pw_thread_loop_timed_wait(h->loop, 2);
+    while (cur_state == DC_PW_STATE_CONNECTING) {
+        int wait_res = (time_res == 0)
+            ? pw_thread_loop_timed_wait_full(h->loop, &abstime)
+            : pw_thread_loop_timed_wait(h->loop, 2);
         cur_state = atomic_load_explicit(&h->state, memory_order_acquire);
+        if (wait_res < 0) {
+            break;
+        }
     }
 
-    if (cur_state == DC_PW_STATE_ERROR) {
+    if (cur_state != DC_PW_STATE_READY && cur_state != DC_PW_STATE_STREAMING) {
         if (err_out != NULL && err_out_len > 0) {
-            snprintf(err_out, err_out_len, "%s", h->error_msg[0] ? h->error_msg : "PipeWire stream error");
+            if (cur_state == DC_PW_STATE_CONNECTING) {
+                snprintf(err_out, err_out_len, "Timed out waiting for PipeWire stream connection");
+            } else {
+                snprintf(
+                    err_out,
+                    err_out_len,
+                    "%s",
+                    h->error_msg[0] ? h->error_msg : "PipeWire stream error"
+                );
+            }
         }
         pw_stream_disconnect(h->stream);
         pw_stream_destroy(h->stream);

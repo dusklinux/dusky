@@ -1,6 +1,6 @@
 use std::env;
 use std::ffi::CStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::dsp::{DspParams, MAX_VOICES, PresetId};
+
+pub const MIN_IDLE_SUSPEND_MS: u32 = 250;
+pub const MAX_IDLE_SUSPEND_MS: u32 = 600_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -61,7 +64,7 @@ impl Default for AudioConfig {
         Self {
             preset: PresetId::ThockyLinear.as_str().to_owned(),
             volume: 0.85,
-            sample_rate: 48_000,
+            sample_rate: 0,
             buffer_size: 128,
             max_voices: MAX_VOICES,
             stereo_width: 0.35,
@@ -187,16 +190,59 @@ fn toml_quote(value: &str) -> String {
     toml::Value::String(value.to_owned()).to_string()
 }
 
+struct ConfigFileLock {
+    file: File,
+}
+
+impl ConfigFileLock {
+    fn acquire(parent: &Path) -> Result<Self, String> {
+        fs::create_dir_all(parent)
+            .map_err(|err| format!("Failed to create {}: {err}", parent.display()))?;
+
+        let lock_path = parent.join(".config.toml.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|err| format!("Failed to open config lock {}: {err}", lock_path.display()))?;
+
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "Failed to acquire lock on {}: {}",
+                lock_path.display(),
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        Ok(Self { file })
+    }
+}
+
+impl Drop for ConfigFileLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 impl Config {
     pub fn sanitize(&mut self) {
         let preset = PresetId::from_name(&self.audio.preset).unwrap_or(PresetId::ThockyLinear);
         self.audio.preset = preset.as_str().to_owned();
         self.audio.volume = clamp_finite(self.audio.volume, 0.05, 1.50, 0.85);
-        self.audio.sample_rate = self.audio.sample_rate.clamp(8_000, 192_000);
+        if self.audio.sample_rate != 0 {
+            self.audio.sample_rate = self.audio.sample_rate.clamp(8_000, 192_000);
+        }
         self.audio.buffer_size = self.audio.buffer_size.clamp(32, 2048);
         self.audio.max_voices = self.audio.max_voices.clamp(1, MAX_VOICES);
         self.audio.stereo_width = clamp_finite(self.audio.stereo_width, 0.0, 1.0, 0.35);
-        self.audio.idle_suspend_ms = self.audio.idle_suspend_ms.min(600_000);
+        if self.audio.idle_suspend_ms != 0 {
+            self.audio.idle_suspend_ms = self
+                .audio
+                .idle_suspend_ms
+                .clamp(MIN_IDLE_SUSPEND_MS, MAX_IDLE_SUSPEND_MS);
+        }
 
         self.synthesis.release_volume =
             clamp_finite(self.synthesis.release_volume, 0.10, 0.80, 0.35);
@@ -244,8 +290,14 @@ impl Config {
         if path.exists() {
             return Ok(());
         }
-        let cfg = Self::default();
-        cfg.save_atomic(path)
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("Invalid config path: {}", path.display()))?;
+        let _lock = ConfigFileLock::acquire(parent)?;
+        if path.exists() {
+            return Ok(());
+        }
+        Self::default().write_atomic_unlocked(path, parent)
     }
 
     pub fn render_commented_toml(&self) -> String {
@@ -278,7 +330,8 @@ impl Config {
              # Master output gain (0.05 to 1.50). Soft-clipping prevents harsh distortion.\n\
              volume = {volume:.2}\n\
              \n\
-             # Requested PipeWire sample rate in Hz (44100 or 48000; 48000 matches PipeWire default).\n\
+             # Preferred PipeWire sample rate in Hz (0 = auto-match PipeWire graph rate to avoid resampling,\n\
+             # or an explicit hint such as 44100, 48000, 96000).\n\
              sample_rate = {sample_rate}\n\
              \n\
              # Requested PipeWire buffer quantum in samples (64, 128, 256, 512).\n\
@@ -291,7 +344,9 @@ impl Config {
              # Stereo spatialization across keyboard columns (0.0 = mono, 1.0 = wide).\n\
              stereo_width = {stereo_width:.2}\n\
              \n\
-             # Optional idle stream suspension timeout in milliseconds (0 = keep warm for zero wake latency).\n\
+             # Optional idle stream suspension timeout in milliseconds:\n\
+             #   0        = keep stream warm for zero wake latency (default)\n\
+             #   250..    = suspend stream after inactivity (clamped to >= 250 ms)\n\
              idle_suspend_ms = {idle_suspend_ms}\n\
              \n\
              [synthesis]\n\
@@ -353,30 +408,7 @@ impl Config {
         )
     }
 
-    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| format!("Invalid config path: {}", path.display()))?;
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("Failed to create {}: {err}", parent.display()))?;
-
-        let lock_path = parent.join(".config.toml.lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|err| format!("Failed to open config lock {}: {err}", lock_path.display()))?;
-
-        let flock_rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
-        if flock_rc != 0 {
-            return Err(format!(
-                "Failed to acquire lock on {}: {}",
-                lock_path.display(),
-                std::io::Error::last_os_error()
-            ));
-        }
-
+    fn write_atomic_unlocked(&self, path: &Path, parent: &Path) -> Result<(), String> {
         let rendered = self.render_commented_toml();
         let pid = std::process::id();
         let file_name = path
@@ -406,8 +438,15 @@ impl Config {
             let _ = fs::remove_file(&tmp_path);
         }
 
-        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
         write_result
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("Invalid config path: {}", path.display()))?;
+        let _lock = ConfigFileLock::acquire(parent)?;
+        self.write_atomic_unlocked(path, parent)
     }
 
     pub fn effective_state_path(&self) -> Result<PathBuf, String> {
@@ -458,6 +497,8 @@ mod tests {
         let mut cfg = Config::default();
         cfg.audio.preset = "typewriter".to_owned();
         cfg.audio.volume = 1.15;
+        cfg.audio.sample_rate = 0;
+        cfg.audio.idle_suspend_ms = 500;
         cfg.devices.enable_mouse_sounds = true;
         cfg.devices.excluded_keywords.push("custom pad".to_owned());
         cfg.general.notifications = false;
@@ -474,9 +515,11 @@ mod tests {
         let mut cfg = Config::default();
         cfg.audio.preset = "nonexistent_preset".to_owned();
         cfg.audio.volume = 99.0;
+        cfg.audio.sample_rate = 100;
         cfg.audio.buffer_size = 4;
         cfg.audio.max_voices = 999;
         cfg.audio.stereo_width = -1.0;
+        cfg.audio.idle_suspend_ms = 50;
         cfg.synthesis.release_volume = 5.0;
         cfg.synthesis.randomization = f32::NAN;
         cfg.devices.excluded_keywords = vec![
@@ -488,11 +531,19 @@ mod tests {
         cfg.sanitize();
         assert_eq!(cfg.audio.preset, "thocky_linear");
         assert!((cfg.audio.volume - 1.50).abs() < 1e-6);
+        assert_eq!(cfg.audio.sample_rate, 8_000);
         assert_eq!(cfg.audio.buffer_size, 32);
         assert_eq!(cfg.audio.max_voices, MAX_VOICES);
         assert!((cfg.audio.stereo_width - 0.0).abs() < 1e-6);
+        assert_eq!(cfg.audio.idle_suspend_ms, MIN_IDLE_SUSPEND_MS);
         assert!((cfg.synthesis.release_volume - 0.80).abs() < 1e-6);
         assert!((cfg.synthesis.randomization - 0.50).abs() < 1e-6);
         assert_eq!(cfg.devices.excluded_keywords, vec!["Touchpad".to_owned()]);
+
+        cfg.audio.sample_rate = 0;
+        cfg.audio.idle_suspend_ms = 0;
+        cfg.sanitize();
+        assert_eq!(cfg.audio.sample_rate, 0);
+        assert_eq!(cfg.audio.idle_suspend_ms, 0);
     }
 }

@@ -2,6 +2,7 @@ use std::f32::consts::{PI, TAU};
 
 pub const MAX_VOICES: usize = 32;
 const VOICE_STOP_THRESHOLD: f32 = 1e-4; // -80 dB denormal-free gate
+const REF_SAMPLE_RATE: f32 = 48_000.0;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,8 +133,8 @@ impl Default for DspParams {
 
 pub fn classify_keycode(code: u16) -> KeyClass {
     match code {
-        // BTN_LEFT (0x110) ..= BTN_TASK (0x117)
-        0x110..=0x117 => KeyClass::Mouse,
+        // BTN_MOUSE (0x110) ..= 0x11f (full standard + extended mouse button range)
+        0x110..=0x11f => KeyClass::Mouse,
         // KEY_SPACE
         57 => KeyClass::Space,
         // KEY_BACKSPACE (14), KEY_ENTER (28), KEY_KPENTER (96)
@@ -147,8 +148,8 @@ pub fn classify_keycode(code: u16) -> KeyClass {
 /// Returns a stereo pan position in [-1.0, 1.0] approximating physical keyboard columns.
 pub fn keycode_pan_position(code: u16) -> f32 {
     match code {
-        // Far left column
-        1 | 41 | 15 | 58 | 42 | 29 | 125 | 56 => -0.85,
+        // Far left column (incl. ISO KEY_102ND = 86)
+        1 | 41 | 15 | 58 | 42 | 86 | 29 | 125 | 56 => -0.85,
         // Left hand
         2 | 3 | 16 | 17 | 30 | 31 | 44 | 45 | 59 | 60 => -0.60,
         4 | 5 | 18 | 19 | 32 | 33 | 46 | 47 | 61 | 62 => -0.35,
@@ -159,8 +160,9 @@ pub fn keycode_pan_position(code: u16) -> f32 {
         8 | 22 | 36 | 50 | 65 => 0.20,
         9 | 10 | 23 | 24 | 37 | 38 | 51 | 52 | 66 | 67 => 0.45,
         11 | 12 | 13 | 25 | 26 | 27 | 39 | 40 | 53 | 68 | 87 => 0.70,
-        // Far right + navigation + numpad
-        14 | 28 | 43 | 54 | 97 | 100 | 126 | 88 | 102..=111 | 69..=83 | 96 | 98 => 0.85,
+        // Far right + navigation + numpad (incl. KPASTERISK=55, SYSRQ=99, KPEQUAL=117, PAUSE=119, KPCOMMA=121, COMPOSE=127)
+        14 | 28 | 43 | 54 | 55 | 97 | 99 | 100 | 117 | 119 | 121 | 126 | 127 | 88
+        | 102..=111 | 69..=83 | 96 | 98 => 0.85,
         _ => 0.0,
     }
 }
@@ -543,6 +545,7 @@ impl DcBlocker {
 struct Voice {
     active: bool,
     age: u64,
+    last_peak_env: f32,
     gain_l: f32,
     gain_r: f32,
     output_gain: f32,
@@ -597,6 +600,7 @@ impl Default for Voice {
         Self {
             active: false,
             age: 0,
+            last_peak_env: 0.0,
             gain_l: 1.0,
             gain_r: 1.0,
             output_gain: 1.0,
@@ -640,7 +644,23 @@ impl Default for Voice {
 
 impl Voice {
     #[inline]
-    fn render_sample(&mut self, rng: &mut XorShift64, inv_sr: f32) -> (f32, f32) {
+    fn initial_peak_env(&self) -> f32 {
+        let peak = self
+            .trans_gain
+            .max(self.dual_gain)
+            .max(self.body_gain)
+            .max(self.cavity_gain)
+            .max(self.ring_gain);
+        peak * self.output_gain
+    }
+
+    #[inline]
+    fn render_sample(
+        &mut self,
+        rng: &mut XorShift64,
+        inv_sr: f32,
+        bp_noise_scale: f32,
+    ) -> (f32, f32) {
         let mut sum = 0.0_f32;
         let mut peak_env = 0.0_f32;
 
@@ -652,7 +672,7 @@ impl Voice {
             let filtered = if self.trans_highpass {
                 self.trans_svf.process_hp(noise)
             } else {
-                self.trans_svf.process_bp(noise)
+                self.trans_svf.process_bp(noise) * bp_noise_scale
             };
             sum += filtered * env * self.trans_gain;
             self.trans_env *= self.trans_decay;
@@ -665,7 +685,7 @@ impl Voice {
                 peak_env = peak_env.max(self.dual_gain);
             } else if self.dual_env > VOICE_STOP_THRESHOLD {
                 let noise2 = rng.next_bipolar();
-                let filtered = self.dual_svf.process_bp(noise2);
+                let filtered = self.dual_svf.process_bp(noise2) * bp_noise_scale;
                 sum += filtered * self.dual_env * self.dual_gain;
                 self.dual_env *= self.dual_decay;
                 peak_env = peak_env.max(self.dual_env * self.dual_gain);
@@ -691,7 +711,7 @@ impl Voice {
         if self.cavity_env > VOICE_STOP_THRESHOLD {
             self.cavity_attack = (self.cavity_attack + self.cavity_attack_step).min(1.0);
             let env = self.cavity_env * self.cavity_attack;
-            let filtered = self.cavity_svf.process_bp(noise);
+            let filtered = self.cavity_svf.process_bp(noise) * bp_noise_scale;
             sum += filtered * env * self.cavity_gain;
             self.cavity_env *= self.cavity_decay;
             peak_env = peak_env.max(self.cavity_env * self.cavity_gain);
@@ -712,8 +732,10 @@ impl Voice {
             peak_env = peak_env.max(self.ring_env * self.ring_gain);
         }
 
+        self.last_peak_env = peak_env * self.output_gain;
         if peak_env <= VOICE_STOP_THRESHOLD {
             self.active = false;
+            self.last_peak_env = 0.0;
         }
 
         let out = sum * self.output_gain;
@@ -724,6 +746,7 @@ impl Voice {
 pub struct SynthEngine {
     sample_rate: f32,
     inv_sr: f32,
+    bp_noise_scale: f32,
     params: DspParams,
     voices: [Voice; MAX_VOICES],
     voice_counter: u64,
@@ -744,6 +767,7 @@ impl SynthEngine {
         Self {
             sample_rate: sr,
             inv_sr: 1.0 / sr,
+            bp_noise_scale: (sr / REF_SAMPLE_RATE).sqrt(),
             params,
             voices: [Voice::default(); MAX_VOICES],
             voice_counter: 0,
@@ -762,6 +786,7 @@ impl SynthEngine {
         let sr = sample_rate.clamp(8_000.0, 192_000.0);
         self.sample_rate = sr;
         self.inv_sr = 1.0 / sr;
+        self.bp_noise_scale = (sr / REF_SAMPLE_RATE).sqrt();
         self.dc_l.configure(sr);
         self.dc_r.configure(sr);
     }
@@ -780,9 +805,14 @@ impl SynthEngine {
         if let Some(idx) = pool.iter().position(|v| !v.active) {
             return idx;
         }
+        // Steal the quietest active voice (tie-breaking by oldest age) to avoid audible pops.
         pool.iter()
             .enumerate()
-            .min_by_key(|(_, v)| v.age)
+            .min_by(|(_, a), (_, b)| {
+                a.last_peak_env
+                    .total_cmp(&b.last_peak_env)
+                    .then_with(|| a.age.cmp(&b.age))
+            })
             .map_or(0, |(idx, _)| idx)
     }
 
@@ -857,6 +887,7 @@ impl SynthEngine {
             v.cavity_decay = decay_coeff(4.5 * stroke_decay, sr);
             v.cavity_svf.configure(1950.0 * stroke_timbre, 2.2, sr);
 
+            v.last_peak_env = v.initial_peak_env();
             self.voices[slot] = v;
             self.recount_active();
             return;
@@ -976,6 +1007,7 @@ impl SynthEngine {
             v.ring_inc2 = TAU * f2.clamp(200.0, sr * 0.44) * self.inv_sr;
         }
 
+        v.last_peak_env = v.initial_peak_env();
         self.voices[slot] = v;
         self.recount_active();
     }
@@ -1003,6 +1035,7 @@ impl SynthEngine {
 
         let master_vol = self.params.volume.clamp(0.05, 1.50);
         let inv_sr = self.inv_sr;
+        let bp_noise_scale = self.bp_noise_scale;
 
         for frame in out_interleaved.as_chunks_mut::<2>().0 {
             let mut l = 0.0_f32;
@@ -1010,7 +1043,7 @@ impl SynthEngine {
 
             for voice in &mut self.voices {
                 if voice.active {
-                    let (vl, vr) = voice.render_sample(&mut self.rng, inv_sr);
+                    let (vl, vr) = voice.render_sample(&mut self.rng, inv_sr, bp_noise_scale);
                     l += vl;
                     r += vr;
                 }
@@ -1047,6 +1080,7 @@ mod tests {
                     (57, KeyAction::Press),
                     (28, KeyAction::Press),
                     (0x110, KeyAction::Press),
+                    (0x118, KeyAction::Press),
                 ] {
                     synth.trigger(KeyEventMsg {
                         code,
@@ -1132,5 +1166,93 @@ mod tests {
 
         let energy = |samples: &[f32]| -> f32 { samples.iter().map(|s| s * s).sum() };
         assert!(energy(&space) > energy(&alpha));
+    }
+
+    #[test]
+    fn bandpass_presets_preserve_rms_across_48khz_and_96khz() {
+        for &preset in &[PresetId::ThockyLinear, PresetId::CreamyTactile, PresetId::CrispClicky] {
+            let params = DspParams {
+                preset,
+                volume: 0.5,
+                randomization: 0.0,
+                stereo_width: 0.0,
+                ..DspParams::default()
+            };
+
+            let render_rms = |rate: f32| -> f32 {
+                let mut synth = SynthEngine::new(rate, params);
+                let frames_per_hit = (rate * 0.05) as usize;
+                let mut buf = vec![0.0_f32; frames_per_hit * 2];
+                let mut energy = 0.0_f64;
+                let mut total_samples = 0usize;
+
+                for code in 16u16..32u16 {
+                    synth.trigger(KeyEventMsg {
+                        code,
+                        action: KeyAction::Press,
+                        class: KeyClass::Alpha,
+                        timestamp_ns: 0,
+                    });
+                    synth.render(&mut buf);
+                    for frame in buf.as_chunks::<2>().0 {
+                        let s = frame[0] as f64;
+                        energy += s * s;
+                        total_samples += 1;
+                    }
+                }
+                (energy / total_samples as f64).sqrt() as f32
+            };
+
+            let rms_48k = render_rms(48_000.0);
+            let rms_96k = render_rms(96_000.0);
+            let ratio = rms_96k / rms_48k;
+            assert!(
+                (0.85..=1.15).contains(&ratio),
+                "preset {:?} RMS drifted across sample rates: 48k={rms_48k}, 96k={rms_96k}, ratio={ratio}",
+                preset
+            );
+        }
+    }
+
+    #[test]
+    fn voice_stealing_replaces_quietest_active_voice() {
+        let params = DspParams {
+            preset: PresetId::ThockyLinear,
+            max_voices: 2,
+            randomization: 0.0,
+            enable_key_release: true,
+            release_volume: 0.15,
+            ..DspParams::default()
+        };
+        let mut synth = SynthEngine::new(48_000.0, params);
+
+        // Slot 0: loud spacebar press
+        synth.trigger(KeyEventMsg {
+            code: 57,
+            action: KeyAction::Press,
+            class: KeyClass::Space,
+            timestamp_ns: 0,
+        });
+        // Slot 1: quiet alpha key-up release (younger, but much quieter)
+        synth.trigger(KeyEventMsg {
+            code: 30,
+            action: KeyAction::Release,
+            class: KeyClass::Alpha,
+            timestamp_ns: 0,
+        });
+
+        let mut buf = vec![0.0_f32; 64 * 2];
+        synth.render(&mut buf);
+        let slot0_age = synth.voices[0].age;
+
+        // Third trigger must steal slot 1 (quietest), keeping slot 0 (spacebar) intact.
+        synth.trigger(KeyEventMsg {
+            code: 31,
+            action: KeyAction::Press,
+            class: KeyClass::Alpha,
+            timestamp_ns: 0,
+        });
+        assert_eq!(synth.voices[0].age, slot0_age);
+        assert_eq!(synth.voices[1].age, 3);
     }
 }

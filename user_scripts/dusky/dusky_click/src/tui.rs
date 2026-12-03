@@ -4,7 +4,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use crate::audio::AudioEngine;
+use crate::audio::{AudioEngine, ensure_pipewire_available};
 use crate::config::Config;
 use crate::dsp::{KeyAction, KeyClass};
 
@@ -24,23 +24,31 @@ const CURSOR_HIDE: &str = "\x1b[?25l";
 const CURSOR_SHOW: &str = "\x1b[?25h";
 const ALT_SCREEN_ON: &str = "\x1b[?1049h";
 const ALT_SCREEN_OFF: &str = "\x1b[?1049l";
-const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
-const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1002l\x1b[?1006l";
+const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1000l\x1b[?1006l";
 
 const TABS: [&str; 4] = ["Audio", "Synthesis", "Devices", "Advanced"];
-const SAMPLE_RATES: [u32; 2] = [44_100, 48_000];
+const SAMPLE_RATES: [u32; 4] = [0, 44_100, 48_000, 96_000];
 const BUFFER_SIZES: [u32; 4] = [64, 128, 256, 512];
 const MAX_VOICE_OPTS: [usize; 4] = [8, 16, 24, 32];
-const IDLE_SUSPEND_OPTS: [u32; 6] = [0, 500, 1_000, 3_000, 5_000, 10_000];
+const IDLE_SUSPEND_OPTS: [u32; 7] = [0, 250, 500, 1_000, 3_000, 5_000, 10_000];
 
 const ITEM_PADDING: usize = 28;
-const ADJUST_COL_THRESHOLD: u16 = 34;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
     Main,
     Keywords,
     AddKeyword,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuditionKind {
+    None,
+    AlphaPress,
+    KeyReleasePair,
+    SpacePress,
+    MousePress,
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +126,8 @@ impl TerminalGuard {
         }
 
         let mut raw = orig;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_iflag &= !libc::IXON;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
 
@@ -126,13 +135,14 @@ impl TerminalGuard {
             return Err(format!("tcsetattr failed: {}", io::Error::last_os_error()));
         }
 
-        // Handle SIGWINCH, SIGINT, SIGTERM via signalfd for clean resize and exit.
+        // Handle SIGWINCH, SIGINT, SIGTERM, and SIGHUP (e.g. closing floating terminal) cleanly.
         let mut mask: libc::sigset_t = unsafe { std::mem::zeroed() };
         unsafe {
             libc::sigemptyset(&mut mask);
             libc::sigaddset(&mut mask, libc::SIGWINCH);
             libc::sigaddset(&mut mask, libc::SIGINT);
             libc::sigaddset(&mut mask, libc::SIGTERM);
+            libc::sigaddset(&mut mask, libc::SIGHUP);
             libc::pthread_sigmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut());
         }
         let sig_fd =
@@ -182,6 +192,22 @@ fn terminal_size() -> (usize, usize) {
     } else {
         (80, 24)
     }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 fn cycle_slice<T: Copy + PartialEq>(opts: &[T], current: T, dir: i32) -> T {
@@ -303,6 +329,7 @@ struct TuiState<'a> {
     daemon_running: bool,
     preview_audio: Option<AudioEngine>,
     tab_zones: Vec<(u16, u16)>,
+    adjust_col_threshold: u16,
 }
 
 impl<'a> TuiState<'a> {
@@ -320,18 +347,23 @@ impl<'a> TuiState<'a> {
             daemon_running,
             preview_audio: None,
             tab_zones: Vec::new(),
+            adjust_col_threshold: (ITEM_PADDING + 5) as u16,
         }
     }
 
-    fn refresh_daemon_state(&mut self) {
-        self.daemon_running = crate::daemon_is_running();
+    /// Returns true if the daemon running status changed.
+    fn refresh_daemon_state(&mut self) -> bool {
+        let now_running = crate::daemon_is_running();
+        let changed = now_running != self.daemon_running;
+        self.daemon_running = now_running;
         if self.daemon_running && self.preview_audio.is_some() {
             // Never hold a second PipeWire stream while daemon is active (avoids double clicks).
             self.preview_audio = None;
         }
+        changed
     }
 
-    fn persist_and_sync(&mut self, format_changed: bool, audition_single: bool) {
+    fn persist_and_sync(&mut self, format_changed: bool, audition: AuditionKind) {
         self.cfg.sanitize();
         if let Err(err) = self.cfg.save_atomic(self.config_path) {
             self.status_msg = format!("Save failed: {err}");
@@ -354,11 +386,32 @@ impl<'a> TuiState<'a> {
         if format_changed {
             self.preview_audio = None;
         }
-        if audition_single {
+        if audition != AuditionKind::None {
             self.ensure_preview_audio();
             if let Some(audio) = self.preview_audio.as_ref() {
                 audio.update_params(self.cfg.to_dsp_params(), false);
-                audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Press);
+                match audition {
+                    AuditionKind::None => {}
+                    AuditionKind::AlphaPress => {
+                        audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Press);
+                    }
+                    AuditionKind::KeyReleasePair => {
+                        audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Press);
+                        if self.cfg.synthesis.enable_key_release {
+                            thread::sleep(Duration::from_millis(32));
+                            audio.trigger_preview(30, KeyClass::Alpha, KeyAction::Release);
+                        } else {
+                            self.status_msg =
+                                "Saved (enable Key-Up Release to audition release scale)".to_owned();
+                        }
+                    }
+                    AuditionKind::SpacePress => {
+                        audio.trigger_preview(57, KeyClass::Space, KeyAction::Press);
+                    }
+                    AuditionKind::MousePress => {
+                        audio.trigger_preview(0x110, KeyClass::Mouse, KeyAction::Press);
+                    }
+                }
             }
         }
     }
@@ -367,6 +420,7 @@ impl<'a> TuiState<'a> {
         if self.daemon_running || self.preview_audio.is_some() {
             return;
         }
+        ensure_pipewire_available();
         match AudioEngine::new("Dusky Click Preview", &self.cfg) {
             Ok(engine) => self.preview_audio = Some(engine),
             Err(err) => self.status_msg = format!("Preview unavailable: {err}"),
@@ -412,17 +466,17 @@ impl<'a> TuiState<'a> {
         }
         let field = items[self.row].field;
         let mut format_changed = false;
-        let mut audition = false;
+        let mut audition = AuditionKind::None;
 
         match field {
             FieldId::Preset => {
                 let next = self.cfg.preset_id().cycle(dir);
                 self.cfg.audio.preset = next.as_str().to_owned();
-                audition = true;
+                audition = AuditionKind::AlphaPress;
             }
             FieldId::Volume => {
                 self.cfg.audio.volume = step_f32(self.cfg.audio.volume, dir, 0.05, 0.05, 1.50);
-                audition = true;
+                audition = AuditionKind::AlphaPress;
             }
             FieldId::SampleRate => {
                 self.cfg.audio.sample_rate =
@@ -441,7 +495,7 @@ impl<'a> TuiState<'a> {
             FieldId::StereoWidth => {
                 self.cfg.audio.stereo_width =
                     step_f32(self.cfg.audio.stereo_width, dir, 0.05, 0.0, 1.0);
-                audition = true;
+                audition = AuditionKind::AlphaPress;
             }
             FieldId::IdleSuspend => {
                 self.cfg.audio.idle_suspend_ms =
@@ -449,22 +503,26 @@ impl<'a> TuiState<'a> {
             }
             FieldId::EnableKeyRelease => {
                 self.cfg.synthesis.enable_key_release = !self.cfg.synthesis.enable_key_release;
-                audition = true;
+                audition = if self.cfg.synthesis.enable_key_release {
+                    AuditionKind::KeyReleasePair
+                } else {
+                    AuditionKind::AlphaPress
+                };
             }
             FieldId::ReleaseVolume => {
                 self.cfg.synthesis.release_volume =
                     step_f32(self.cfg.synthesis.release_volume, dir, 0.05, 0.10, 0.80);
-                audition = true;
+                audition = AuditionKind::KeyReleasePair;
             }
             FieldId::Randomization => {
                 self.cfg.synthesis.randomization =
                     step_f32(self.cfg.synthesis.randomization, dir, 0.05, 0.0, 1.0);
-                audition = true;
+                audition = AuditionKind::AlphaPress;
             }
             FieldId::StabilizerDepth => {
                 self.cfg.synthesis.stabilizer_depth =
                     step_f32(self.cfg.synthesis.stabilizer_depth, dir, 0.05, 0.50, 1.50);
-                audition = true;
+                audition = AuditionKind::SpacePress;
             }
             FieldId::EnableTrackpads => {
                 self.cfg.devices.enable_trackpad_sounds = !self.cfg.devices.enable_trackpad_sounds;
@@ -474,6 +532,9 @@ impl<'a> TuiState<'a> {
             }
             FieldId::EnableMouse => {
                 self.cfg.devices.enable_mouse_sounds = !self.cfg.devices.enable_mouse_sounds;
+                if self.cfg.devices.enable_mouse_sounds {
+                    audition = AuditionKind::MousePress;
+                }
             }
             FieldId::ExcludedKeywordsMenu => {
                 self.view = ViewMode::Keywords;
@@ -508,7 +569,7 @@ impl<'a> TuiState<'a> {
             3 => self.cfg.general = def.general,
             _ => {}
         }
-        self.persist_and_sync(format_changed, false);
+        self.persist_and_sync(format_changed, AuditionKind::None);
         self.status_msg = format!("Reset '{}' tab to defaults", TABS[self.tab]);
     }
 
@@ -531,18 +592,47 @@ impl<'a> TuiState<'a> {
         }
     }
 
-    fn format_field_value(&self, field: FieldId) -> String {
+    fn format_field_value(&self, field: FieldId, max_w: usize) -> String {
         match field {
             FieldId::Preset => {
                 let p = self.cfg.preset_id();
-                format!("{C_WHITE}{}{C_RESET} {C_GREY}({}){C_RESET}", p.as_str(), p.description())
+                let name = p.as_str();
+                if max_w <= name.len() + 4 {
+                    format!("{C_WHITE}{}{C_RESET}", truncate_chars(name, max_w))
+                } else {
+                    let desc_budget = max_w.saturating_sub(name.len() + 3);
+                    let desc = truncate_chars(p.description(), desc_budget);
+                    format!("{C_WHITE}{name}{C_RESET} {C_GREY}({desc}){C_RESET}")
+                }
             }
             FieldId::Volume => format!("{C_WHITE}{:.0}%{C_RESET}", self.cfg.audio.volume * 100.0),
-            FieldId::SampleRate => format!("{C_WHITE}{} Hz{C_RESET}", self.cfg.audio.sample_rate),
+            FieldId::SampleRate => {
+                if self.cfg.audio.sample_rate == 0 {
+                    let label = truncate_chars("Auto (match PipeWire)", max_w);
+                    format!("{C_GREEN}{label}{C_RESET}")
+                } else {
+                    format!("{C_WHITE}{} Hz{C_RESET}", self.cfg.audio.sample_rate)
+                }
+            }
             FieldId::BufferSize => {
-                let ms = self.cfg.audio.buffer_size as f32 / self.cfg.audio.sample_rate as f32
-                    * 1000.0;
-                format!("{C_WHITE}{}{C_RESET} {C_GREY}(~{ms:.1} ms){C_RESET}", self.cfg.audio.buffer_size)
+                let ref_rate = if self.cfg.audio.sample_rate > 0 {
+                    self.cfg.audio.sample_rate
+                } else {
+                    48_000
+                };
+                let ms = self.cfg.audio.buffer_size as f32 / ref_rate as f32 * 1000.0;
+                let suffix = if self.cfg.audio.sample_rate == 0 {
+                    format!("(~{ms:.1} ms @ 48k)")
+                } else {
+                    format!("(~{ms:.1} ms)")
+                };
+                let num = self.cfg.audio.buffer_size.to_string();
+                if max_w <= num.len() + 2 {
+                    format!("{C_WHITE}{num}{C_RESET}")
+                } else {
+                    let sub = truncate_chars(&suffix, max_w.saturating_sub(num.len() + 1));
+                    format!("{C_WHITE}{num}{C_RESET} {C_GREY}{sub}{C_RESET}")
+                }
             }
             FieldId::MaxVoices => format!("{C_WHITE}{}{C_RESET}", self.cfg.audio.max_voices),
             FieldId::StereoWidth => {
@@ -550,7 +640,8 @@ impl<'a> TuiState<'a> {
             }
             FieldId::IdleSuspend => {
                 if self.cfg.audio.idle_suspend_ms == 0 {
-                    format!("{C_GREEN}OFF (always warm){C_RESET}")
+                    let label = truncate_chars("OFF (always warm)", max_w);
+                    format!("{C_GREEN}{label}{C_RESET}")
                 } else {
                     format!("{C_WHITE}{} ms{C_RESET}", self.cfg.audio.idle_suspend_ms)
                 }
@@ -568,10 +659,13 @@ impl<'a> TuiState<'a> {
             FieldId::EnableTrackpads => fmt_bool(self.cfg.devices.enable_trackpad_sounds),
             FieldId::AutoDetectTouchpads => fmt_bool(self.cfg.devices.auto_detect_touchpads),
             FieldId::EnableMouse => fmt_bool(self.cfg.devices.enable_mouse_sounds),
-            FieldId::ExcludedKeywordsMenu => format!(
-                "{C_YELLOW}[+] Edit ({} entries)...{C_RESET}",
-                self.cfg.devices.excluded_keywords.len()
-            ),
+            FieldId::ExcludedKeywordsMenu => {
+                let text = format!(
+                    "[+] Edit ({} entries)...",
+                    self.cfg.devices.excluded_keywords.len()
+                );
+                format!("{C_YELLOW}{}{C_RESET}", truncate_chars(&text, max_w))
+            }
             FieldId::Notifications => fmt_bool(self.cfg.general.notifications),
             FieldId::DebugMode => fmt_bool(self.cfg.general.debug),
             FieldId::StateFileInfo => {
@@ -580,21 +674,25 @@ impl<'a> TuiState<'a> {
                     .effective_state_path()
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| "<unresolved>".to_owned());
-                format!("{C_GREY}{path}{C_RESET}")
+                format!("{C_GREY}{}{C_RESET}", truncate_chars(&path, max_w))
             }
         }
     }
 
     fn draw(&mut self) {
-        let (cols, _rows) = terminal_size();
-        let inner_w = cols.saturating_sub(2).clamp(48, 84);
+        let (cols, rows) = terminal_size();
+        let inner_w = cols.saturating_sub(2).min(84);
         let h_line = "─".repeat(inner_w);
+        let label_w = cols.saturating_sub(18).clamp(12, ITEM_PADDING);
+        self.adjust_col_threshold = (label_w + 5) as u16;
+        let val_max_w = cols.saturating_sub(label_w + 7).max(6);
+
         let mut buf = String::with_capacity(4096);
 
         buf.push_str(CURSOR_HOME);
         buf.push_str(&format!("{C_MAGENTA}┌{h_line}┐{C_RESET}{CLR_EOL}\n"));
 
-        let title = format!("Dusky Click Configurator v{}", env!("CARGO_PKG_VERSION"));
+        let title_raw = format!("Dusky Click Configurator v{}", env!("CARGO_PKG_VERSION"));
         let status_plain = if self.daemon_running {
             "[RUNNING]"
         } else {
@@ -605,7 +703,9 @@ impl<'a> TuiState<'a> {
         } else {
             format!("{C_RED}{status_plain}{C_RESET}")
         };
-        let header_vis = title.len() + 2 + status_plain.len();
+        let max_title = inner_w.saturating_sub(status_plain.len() + 2);
+        let title = truncate_chars(&title_raw, max_title);
+        let header_vis = title.chars().count() + 2 + status_plain.len();
         let lpad = inner_w.saturating_sub(header_vis) / 2;
         let rpad = inner_w.saturating_sub(header_vis + lpad);
         buf.push_str(&format!(
@@ -613,6 +713,8 @@ impl<'a> TuiState<'a> {
             " ".repeat(lpad),
             " ".repeat(rpad)
         ));
+
+        let body_slot_target = rows.saturating_sub(10).clamp(1, 9);
 
         match self.view {
             ViewMode::Main => {
@@ -623,7 +725,7 @@ impl<'a> TuiState<'a> {
 
                 for (i, name) in TABS.iter().enumerate() {
                     let chunk_len = name.len() + 4;
-                    if used + chunk_len >= inner_w {
+                    if used + chunk_len > inner_w {
                         break;
                     }
                     let start = col;
@@ -646,30 +748,29 @@ impl<'a> TuiState<'a> {
 
                 let items = TAB_ITEMS[self.tab];
                 for (idx, item) in items.iter().enumerate() {
-                    let val = self.format_field_value(item.field);
+                    let label = truncate_chars(item.label, label_w);
+                    let val = self.format_field_value(item.field, val_max_w);
                     if idx == self.row {
                         buf.push_str(&format!(
-                            " {C_CYAN}➤ {C_INVERSE}{:<ITEM_PADDING$}{C_RESET} : {val}{CLR_EOL}\n",
-                            item.label
+                            " {C_CYAN}➤ {C_INVERSE}{label:<label_w$}{C_RESET} : {val}{CLR_EOL}\n"
                         ));
                     } else {
-                        buf.push_str(&format!(
-                            "   {:<ITEM_PADDING$} : {val}{CLR_EOL}\n",
-                            item.label
-                        ));
+                        buf.push_str(&format!("   {label:<label_w$} : {val}{CLR_EOL}\n"));
                     }
                 }
-                for _ in items.len()..9 {
+                for _ in items.len()..body_slot_target {
                     buf.push_str(&format!("{CLR_EOL}\n"));
                 }
 
-                buf.push_str(&format!(
-                    "\n{C_CYAN} [Tab] Category  [←/→ h/l] Adjust  [p] Preview  [t] Toggle Daemon  [r] Reset  [q] Quit{C_RESET}{CLR_EOL}\n"
-                ));
+                let footer = truncate_chars(
+                    " [Tab] Category  [←/→ h/l] Adjust  [p] Preview  [t] Toggle Daemon  [r] Reset  [q] Quit",
+                    cols,
+                );
+                buf.push_str(&format!("\n{C_CYAN}{footer}{C_RESET}{CLR_EOL}\n"));
             }
 
             ViewMode::Keywords | ViewMode::AddKeyword => {
-                let crumb = " « Back to Devices  (Excluded Keywords)";
+                let crumb = truncate_chars(" « Back to Devices  (Excluded Keywords)", inner_w);
                 let pad = inner_w.saturating_sub(crumb.chars().count());
                 buf.push_str(&format!(
                     "{C_MAGENTA}│{C_CYAN}{crumb}{C_RESET}{}{C_MAGENTA}│{C_RESET}{CLR_EOL}\n",
@@ -677,52 +778,55 @@ impl<'a> TuiState<'a> {
                 ));
                 buf.push_str(&format!("{C_MAGENTA}└{h_line}┘{C_RESET}{CLR_EOL}\n\n"));
 
+                let kw_w = cols.saturating_sub(8).clamp(8, 32);
                 if self.cfg.devices.excluded_keywords.is_empty() {
                     buf.push_str(&format!("   {C_GREY}(no excluded keywords){C_RESET}{CLR_EOL}\n"));
                 } else {
                     for (idx, kw) in self.cfg.devices.excluded_keywords.iter().enumerate() {
+                        let shown = truncate_chars(kw, kw_w);
                         if idx == self.kw_row && self.view == ViewMode::Keywords {
                             buf.push_str(&format!(
-                                " {C_CYAN}➤ {C_INVERSE} {kw:<32} {C_RESET}{CLR_EOL}\n"
+                                " {C_CYAN}➤ {C_INVERSE} {shown:<kw_w$} {C_RESET}{CLR_EOL}\n"
                             ));
                         } else {
-                            buf.push_str(&format!("    {C_WHITE}{kw}{C_RESET}{CLR_EOL}\n"));
+                            buf.push_str(&format!("    {C_WHITE}{shown}{C_RESET}{CLR_EOL}\n"));
                         }
                     }
                 }
 
                 if self.view == ViewMode::AddKeyword {
+                    let input_shown =
+                        truncate_chars(&self.input_buf, cols.saturating_sub(16).max(8));
                     buf.push_str(&format!(
-                        "\n {C_YELLOW}Add keyword:{C_RESET} {C_WHITE}{}{C_CYAN}_{C_RESET}{CLR_EOL}\n",
-                        self.input_buf
+                        "\n {C_YELLOW}Add keyword:{C_RESET} {C_WHITE}{input_shown}{C_CYAN}_{C_RESET}{CLR_EOL}\n"
                     ));
                 } else {
                     buf.push_str(&format!("\n{CLR_EOL}\n"));
                 }
 
-                for _ in self.cfg.devices.excluded_keywords.len()..7 {
+                let kw_target = body_slot_target.saturating_sub(2);
+                for _ in self.cfg.devices.excluded_keywords.len()..kw_target {
                     buf.push_str(&format!("{CLR_EOL}\n"));
                 }
 
-                if self.view == ViewMode::AddKeyword {
-                    buf.push_str(&format!(
-                        "\n{C_CYAN} [Enter] Confirm  [Backspace] Erase  [Esc] Cancel{C_RESET}{CLR_EOL}\n"
-                    ));
+                let footer_raw = if self.view == ViewMode::AddKeyword {
+                    " [Enter] Confirm  [Backspace] Erase  [Esc] Cancel"
                 } else {
-                    buf.push_str(&format!(
-                        "\n{C_CYAN} [a] Add Keyword  [d/Del] Remove Selected  [Esc/←] Back  [q] Quit{C_RESET}{CLR_EOL}\n"
-                    ));
-                }
+                    " [a] Add Keyword  [d/Del] Remove Selected  [Esc/←] Back  [q] Quit"
+                };
+                let footer = truncate_chars(footer_raw, cols);
+                buf.push_str(&format!("\n{C_CYAN}{footer}{C_RESET}{CLR_EOL}\n"));
             }
         }
 
+        let status_shown = truncate_chars(&self.status_msg, cols.saturating_sub(9).max(8));
         buf.push_str(&format!(
-            "{C_GREY} Status: {C_WHITE}{}{C_RESET}{CLR_EOL}\n",
-            self.status_msg
+            "{C_GREY} Status: {C_WHITE}{status_shown}{C_RESET}{CLR_EOL}\n"
         ));
+        let cfg_str = self.config_path.display().to_string();
+        let cfg_shown = truncate_chars(&cfg_str, cols.saturating_sub(9).max(8));
         buf.push_str(&format!(
-            "{C_GREY} Config: {C_WHITE}{}{C_RESET}{CLR_EOL}{CLR_EOS}",
-            self.config_path.display()
+            "{C_GREY} Config: {C_WHITE}{cfg_shown}{C_RESET}{CLR_EOL}{CLR_EOS}"
         ));
 
         let mut out = io::stdout().lock();
@@ -744,7 +848,7 @@ impl<'a> TuiState<'a> {
                     let trimmed = self.input_buf.trim().to_owned();
                     if !trimmed.is_empty() {
                         self.cfg.devices.excluded_keywords.push(trimmed);
-                        self.persist_and_sync(false, false);
+                        self.persist_and_sync(false, AuditionKind::None);
                         self.kw_row = self.cfg.devices.excluded_keywords.len().saturating_sub(1);
                     }
                     self.input_buf.clear();
@@ -785,7 +889,7 @@ impl<'a> TuiState<'a> {
                         {
                             self.kw_row -= 1;
                         }
-                        self.persist_and_sync(false, false);
+                        self.persist_and_sync(false, AuditionKind::None);
                     }
                 }
                 InputEvent::MouseClick { y: 3, .. } => {
@@ -841,7 +945,7 @@ impl<'a> TuiState<'a> {
                             let idx = (y - 6) as usize;
                             if idx < count {
                                 self.row = idx;
-                                if x > ADJUST_COL_THRESHOLD {
+                                if x > self.adjust_col_threshold {
                                     self.adjust_current(if button == 2 { -1 } else { 1 });
                                 }
                             }
@@ -882,14 +986,27 @@ pub fn run_tui(config_path: &Path) -> Result<(), String> {
         },
     ];
 
+    let mut needs_redraw = true;
+
     loop {
-        state.draw();
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if needs_redraw {
+            state.draw();
+            needs_redraw = false;
+        }
+
+        // 1 s timeout keeps [RUNNING]/[STOPPED] fresh and drops preview audio if toggled externally.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 1000) };
         if rc < 0 {
             if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                 continue;
             }
             break;
+        }
+        if rc == 0 {
+            if state.refresh_daemon_state() {
+                needs_redraw = true;
+            }
+            continue;
         }
 
         if (pfds[1].revents & libc::POLLIN) != 0 {
@@ -906,8 +1023,10 @@ pub fn run_tui(config_path: &Path) -> Result<(), String> {
                 if n <= 0 {
                     break;
                 }
-                if matches!(siginfo.ssi_signo as libc::c_int, libc::SIGINT | libc::SIGTERM) {
-                    quit = true;
+                match siginfo.ssi_signo as libc::c_int {
+                    libc::SIGINT | libc::SIGTERM | libc::SIGHUP => quit = true,
+                    libc::SIGWINCH => needs_redraw = true,
+                    _ => {}
                 }
             }
             if quit {
@@ -921,11 +1040,14 @@ pub fn run_tui(config_path: &Path) -> Result<(), String> {
             if n <= 0 {
                 break;
             }
-            if let Some(ev) = parse_input_event(b)
-                && !state.handle_event(ev)
-            {
-                break;
+            if let Some(ev) = parse_input_event(b) {
+                if !state.handle_event(ev) {
+                    break;
+                }
+                needs_redraw = true;
             }
+        } else if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+            break;
         }
     }
 

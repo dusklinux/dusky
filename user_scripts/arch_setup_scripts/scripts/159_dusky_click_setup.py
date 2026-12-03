@@ -301,7 +301,7 @@ def build_native(
     env["RUSTUP_AUTO_INSTALL"] = "0"
     env["RUSTFLAGS"] = "-C target-cpu=native"
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
-    env["CFLAGS"] = "-march=native -mtune=native -O2"
+    env["CFLAGS"] = "-march=native -mtune=native -O3"
     env["CXXFLAGS"] = env["CFLAGS"]
     env["CPPFLAGS"] = ""
     jobs = workspace.jobs
@@ -398,17 +398,13 @@ def native_manifest(binary: Path, manifest_path: Path) -> dict | None:
     return None
 
 
-def install_defaults(project: Path, install_dir: Path) -> None:
+def install_defaults(project: Path) -> None:
     """Install default config.toml without overwriting existing user edits."""
     source = project / "config.toml"
     if not source.is_file():
         source = Path("/usr/share/dusky_click/config.toml")
     if not source.is_file():
         return
-
-    install_default = install_dir / "config.toml"
-    if not install_default.exists():
-        shutil.copyfile(source, install_default)
 
     config_dir = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dusky/click"
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -427,9 +423,15 @@ def packaged_source_matches(project: Path, *, expected_digest: str | None = None
 
 def resolve_project_dir() -> Path:
     script_dir = Path(__file__).resolve().parent
-    if (script_dir / "Cargo.toml").is_file():
-        return script_dir
-    return Path.home() / "user_scripts/dusky/dusky_click"
+    candidates = [
+        script_dir,
+        script_dir.parent.parent / "dusky/dusky_click",
+        Path.home() / "user_scripts/dusky/dusky_click",
+    ]
+    for directory in candidates:
+        if (directory / "Cargo.toml").is_file():
+            return directory
+    return candidates[-1]
 
 
 def setup(project: Path, install_dir: Path, force: bool) -> int:
@@ -495,7 +497,7 @@ def setup(project: Path, install_dir: Path, force: bool) -> int:
         log("ERR", "No native or packaged Dusky Click binary is available")
         return 1
 
-    install_defaults(project, install_dir)
+    install_defaults(project)
     launcher = Path.home() / ".local/bin/dusky_click"
     launcher.parent.mkdir(parents=True, exist_ok=True)
     if not link_system_binary(binary, launcher):
@@ -525,7 +527,8 @@ def main(argv: list[str] | None = None) -> int:
 
     home = Path.home()
     project = resolve_project_dir()
-    install_dir = home / ".local/share/dusky/dusky_click"
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or (home / ".local/share"))
+    install_dir = data_home / "dusky/dusky_click"
     install_dir.mkdir(parents=True, exist_ok=True)
 
     with (install_dir / ".build.lock").open("a") as lock:

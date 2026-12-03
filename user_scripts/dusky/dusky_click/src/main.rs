@@ -105,8 +105,20 @@ fn proc_is_dusky_click_daemon(pid: i32) -> bool {
         return false;
     };
     let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).filter(|s| !s.is_empty()).collect();
-    args.iter()
-        .any(|&a| a == b"run" || a == b"--daemon-ready-fd")
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i] {
+            b"--config" => {
+                // Skip option value so a config filename named "run" does not false-match.
+                i += 2;
+            }
+            b"--daemon-ready-fd" | b"run" => return true,
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    false
 }
 
 fn identity_alive(id: ProcIdentity) -> bool {
@@ -227,10 +239,19 @@ fn notify_user(cfg: &Config, body: &str) {
         return;
     }
     let mut cmd = Command::new("notify-send");
-    cmd.args(["-t", "2000", "--app-name", APP_NAME, APP_NAME, body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args([
+        "-t",
+        "2000",
+        "-h",
+        "string:x-canonical-private-synchronous:dusky_click",
+        "--app-name",
+        APP_NAME,
+        APP_NAME,
+        body,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
     unsafe {
         cmd.pre_exec(|| {
             let mut empty: libc::sigset_t = std::mem::zeroed();
@@ -239,7 +260,15 @@ fn notify_user(cfg: &Config, body: &str) {
             Ok(())
         });
     }
-    let _ = cmd.spawn();
+    // Spawn synchronously so short-lived CLI calls deliver reliably, then reap on a detached thread
+    // so long-lived TUI toggles never accumulate zombie children.
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = thread::Builder::new()
+            .name("notify-reaper".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 fn spawn_detached_daemon(config_path: &Path) -> Result<ProcIdentity, String> {
@@ -452,29 +481,45 @@ pub fn reload_daemon_quiet() -> Result<bool, String> {
     if running.is_empty() {
         return Ok(false);
     }
+    let mut signaled = false;
     for id in running {
         let rc = unsafe { libc::kill(id.pid, libc::SIGHUP) };
-        if rc != 0 {
-            return Err(format!(
-                "Failed to send SIGHUP to PID {}: {}",
-                id.pid,
-                io::Error::last_os_error()
-            ));
+        if rc == 0 {
+            signaled = true;
+            continue;
         }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            continue;
+        }
+        return Err(format!("Failed to send SIGHUP to PID {}: {err}", id.pid));
     }
-    Ok(true)
+    Ok(signaled)
 }
 
 fn run_foreground_or_daemon(
     config_path: &Path,
     debug_override: bool,
-    ready_fd: Option<RawFd>,
+    mut ready_fd: Option<RawFd>,
 ) -> Result<(), String> {
-    Config::ensure_file_exists(config_path)?;
-    let cfg = Config::load_or_default(config_path)?;
+    if let Err(err) = Config::ensure_file_exists(config_path) {
+        input::send_ready_status(&mut ready_fd, &format!("ERR:{err}\n"));
+        return Err(err);
+    }
+    let mut cfg = match Config::load_or_default(config_path) {
+        Ok(c) => c,
+        Err(err) => {
+            input::send_ready_status(&mut ready_fd, &format!("ERR:{err}\n"));
+            return Err(err);
+        }
+    };
+    if debug_override {
+        cfg.general.debug = true;
+    }
 
     let my_pid = std::process::id() as i32;
     let my_start = read_proc_starttime(my_pid);
+    let mut ready_confirmed = ready_fd.is_none();
 
     // If invoked directly in foreground (`dusky_click run`), guard against duplicates and record PID & state.
     if ready_fd.is_none() {
@@ -496,10 +541,17 @@ fn run_foreground_or_daemon(
         drop(lock);
     }
 
-    let run_res = input::run_daemon(config_path, debug_override, ready_fd);
+    let run_res = input::run_daemon(
+        config_path,
+        cfg.clone(),
+        debug_override,
+        ready_fd,
+        &mut ready_confirmed,
+    );
 
-    // Cleanly release PID record and state file only if still owned by this instance.
-    if let Ok(_lock) = RuntimeLock::acquire() {
+    // Cleanly release PID record and state file only if this instance actually started
+    // (avoiding a deadlock with the parent holding RuntimeLock when detached startup fails).
+    if ready_confirmed && let Ok(_lock) = RuntimeLock::acquire() {
         if let (Some(rec), Some(start)) = (read_pid_record(), my_start)
             && rec.pid == my_pid
             && rec.starttime == start

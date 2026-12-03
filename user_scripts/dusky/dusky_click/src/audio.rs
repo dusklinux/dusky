@@ -152,8 +152,8 @@ impl AtomicDspParams {
 
     fn store(&self, params: DspParams) {
         let seq = self.seq.load(Ordering::Relaxed);
-        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
-        std::sync::atomic::fence(Ordering::Release);
+        self.seq.store(seq.wrapping_add(1), Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
         self.preset.store(params.preset as u32, Ordering::Relaxed);
         self.volume.store(params.volume.to_bits(), Ordering::Relaxed);
         self.max_voices
@@ -303,17 +303,27 @@ fn pipewire_socket_path() -> PathBuf {
     base.join(remote)
 }
 
-pub fn ensure_pipewire_available() -> Result<(), String> {
+/// Best-effort one-time startup hint to nudge systemd user PipeWire services when
+/// the local socket does not yet exist. Never called during daemon reconnect loops,
+/// and never gates connection attempts if a custom remote is configured.
+pub fn ensure_pipewire_available() {
     let socket = pipewire_socket_path();
     if socket.exists() {
-        return Ok(());
+        return;
     }
 
     let mut cmd = Command::new("systemctl");
-    cmd.args(["--user", "start", "pipewire.service", "wireplumber.service"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.args([
+        "--user",
+        "--no-block",
+        "start",
+        "pipewire.socket",
+        "pipewire.service",
+        "wireplumber.service",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
 
     // Restore default signal mask in child in case the daemon masked SIGINT/SIGTERM/SIGHUP.
     unsafe {
@@ -327,18 +337,13 @@ pub fn ensure_pipewire_available() -> Result<(), String> {
 
     let _ = cmd.status();
 
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + Duration::from_millis(1_000);
     while Instant::now() < deadline {
         if socket.exists() {
-            return Ok(());
+            return;
         }
         thread::sleep(Duration::from_millis(50));
     }
-
-    Err(format!(
-        "PipeWire socket not found at {} (ensure pipewire.service and wireplumber.service are running)",
-        socket.display()
-    ))
 }
 
 pub struct AudioEngine {
@@ -349,21 +354,20 @@ pub struct AudioEngine {
 
 impl AudioEngine {
     pub fn new(app_name: &str, cfg: &Config) -> Result<Self, String> {
-        ensure_pipewire_available()?;
-
         let params = cfg.to_dsp_params();
         let sample_rate = cfg.audio.sample_rate;
+        let initial_rate = if sample_rate > 0 { sample_rate } else { 48_000 };
         let buffer_frames = cfg.audio.buffer_size;
 
         let shared = Box::new(AudioShared {
             events: SpscRing::new(),
             telemetry: SpscRing::new(),
             params: AtomicDspParams::new(params),
-            negotiated_rate: AtomicU32::new(sample_rate),
+            negotiated_rate: AtomicU32::new(initial_rate),
             debug_enabled: AtomicBool::new(cfg.general.debug),
             active_voices: AtomicUsize::new(0),
             last_param_seq: UnsafeCell::new(0),
-            engine: UnsafeCell::new(SynthEngine::new(sample_rate as f32, params)),
+            engine: UnsafeCell::new(SynthEngine::new(initial_rate as f32, params)),
         });
         let shared_ptr = Box::into_raw(shared);
 

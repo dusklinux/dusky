@@ -23,6 +23,12 @@ fn classify_type_and_color(dev: &InspectedDevice) -> (String, &'static str) {
     if dev.is_touchpad {
         parts.push("TOUCHPAD");
     }
+    if dev.is_touchscreen {
+        parts.push("TOUCHSCREEN");
+    }
+    if dev.is_tablet {
+        parts.push("TABLET");
+    }
     if dev.is_keyboard {
         parts.push("KEYBOARD");
     }
@@ -34,7 +40,9 @@ fn classify_type_and_color(dev: &InspectedDevice) -> (String, &'static str) {
     }
 
     if parts.is_empty() {
-        if dev.has_btn_left {
+        if dev.has_typing_keys {
+            parts.push("KEYPAD");
+        } else if dev.has_btn_left {
             parts.push("BUTTONS");
         } else if dev.has_any_key {
             parts.push("SYSTEM");
@@ -47,7 +55,7 @@ fn classify_type_and_color(dev: &InspectedDevice) -> (String, &'static str) {
 
     let color = if dev.is_touchpad {
         YELLOW
-    } else if dev.is_keyboard {
+    } else if dev.is_keyboard || dev.has_typing_keys {
         GREEN
     } else if dev.is_mouse {
         CYAN
@@ -69,11 +77,18 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub fn run_inspect(cfg: &Config) -> Result<(), String> {
-    let devices = inspect_all_devices(cfg)?;
+    let report = inspect_all_devices(cfg)?;
+    let devices = report.devices;
 
     if devices.is_empty() {
         let user = current_username();
         println!("\n{RED}No readable input devices found.{RESET}");
+        if report.permission_denied > 0 {
+            println!(
+                "{YELLOW}{} /dev/input/event* device(s) denied access (EACCES).{RESET}",
+                report.permission_denied
+            );
+        }
         println!("Check connected devices and this session's input-device permissions.");
         println!("If input group access is missing: {CYAN}sudo usermod -aG input {user}{RESET}");
         println!("Then log out and log back in.");
@@ -131,6 +146,22 @@ pub fn run_inspect(cfg: &Config) -> Result<(), String> {
                 ignored += 1;
                 format!("{DIM}— no EV_KEY{RESET}")
             }
+            FilterOutcome::IgnoredNonTyping => {
+                ignored += 1;
+                format!("{DIM}— non-typing{RESET}")
+            }
+            FilterOutcome::IgnoredTouchscreen => {
+                ignored += 1;
+                format!("{DIM}— touchscreen{RESET}")
+            }
+            FilterOutcome::IgnoredTablet => {
+                ignored += 1;
+                format!("{DIM}— tablet{RESET}")
+            }
+            FilterOutcome::IgnoredGamepad => {
+                ignored += 1;
+                format!("{DIM}— gamepad{RESET}")
+            }
         };
 
         println!(
@@ -150,9 +181,21 @@ pub fn run_inspect(cfg: &Config) -> Result<(), String> {
         .join(" │ ");
     println!(" {DIM}{type_summary}{RESET}");
     println!(
-        " {DIM}Configured Dusky Click: {monitored} monitored, {filtered} filtered, {ignored} ignored ({} total){RESET}\n",
+        " {DIM}Configured Dusky Click: {monitored} monitored, {filtered} filtered, {ignored} ignored ({} total){RESET}",
         devices.len()
     );
+
+    if report.permission_denied > 0 {
+        let user = current_username();
+        println!(
+            " {YELLOW}[WARN] {} /dev/input/event* device(s) skipped (permission denied).{RESET}",
+            report.permission_denied
+        );
+        println!(
+            " {DIM}If expected keyboards are missing: sudo usermod -aG input {user} (then re-login).{RESET}"
+        );
+    }
+    println!();
 
     Ok(())
 }
