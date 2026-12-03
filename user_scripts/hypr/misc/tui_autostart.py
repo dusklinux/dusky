@@ -125,13 +125,13 @@ SCHEMA = {
             extended_help="**Audio Visualizer Layer**\n\nLaunches background audio visualizer on boot."
         ),
         ConfigItem(
-            label="Wayclick",
-            key="wayclick",
+            label="Dusky Click",
+            key="dusky_click",
             scope="autostart",
             type_="bool",
             default=False,
             group="Interface & Desktop",
-            extended_help="**Wayclick**\n\nAutomatically launches Wayclick on startup."
+            extended_help="**Dusky Click**\n\nAutomatically launches Dusky Click keyboard sound engine on startup."
         ),
 
         # --- Daemons & Services ---

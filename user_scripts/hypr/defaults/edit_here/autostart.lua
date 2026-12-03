@@ -35,7 +35,7 @@ hl.on("hyprland.start", function()
     -- --- BACKGROUND SERVICES ---
     hl.exec_cmd("awww-daemon")           -- Wallpaper engine
     -- hl.exec_cmd("python3 $HOME/user_scripts/audio/dusky_audio_studio/dusky_audio_studio.py --autostart") -- Dusky Audio Studio & Voice DSP
-    -- hl.exec_cmd("$HOME/user_scripts/wayclick/dusky_wayclick.sh") -- Wayclick
+    -- hl.exec_cmd("dusky_click start") -- Dusky Click
 
     -- ---Background wallpaper audio Visvualizer
     -- hl.exec_cmd("$HOME/user_scripts/way_layers/visualizer/visualizer_toggle.sh") -- Audio Visualizer

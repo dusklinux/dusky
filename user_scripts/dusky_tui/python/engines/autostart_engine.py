@@ -59,9 +59,9 @@ AUTOSTART_DEFAULTS: dict[str, dict[str, Any]] = {
         "canonical": 'hl.exec_cmd("$HOME/user_scripts/way_layers/visualizer/visualizer_toggle.sh")',
         "default": False
     },
-    "autostart/wayclick": {
-        "pattern": r'dusky_wayclick\.sh',
-        "canonical": 'hl.exec_cmd("$HOME/user_scripts/wayclick/dusky_wayclick.sh")',
+    "autostart/dusky_click": {
+        "pattern": r'dusky_click(?:\s+start)?',
+        "canonical": 'hl.exec_cmd("dusky_click start")',
         "default": False
     },
     "autostart/dusky_audio": {
