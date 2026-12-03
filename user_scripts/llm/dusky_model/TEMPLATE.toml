@@ -1,0 +1,333 @@
+# =============================================================================
+# dusky_model CONFIGURATION TEMPLATE / FIELD GUIDE
+# =============================================================================
+# This file is a REFERENCE, not a preset. The daemon only ever reads config.toml.
+# Copy this file to config.toml to use it, or copy an existing preset instead:
+#   cp ~/.config/dusky_model/<preset>.toml ~/.config/dusky_model/config.toml
+#
+# After editing config.toml, apply changes without dropping a voice session:
+#   printf '{"cmd":"reload"}\n' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/dusky_model/control.sock
+# Or just: systemctl --user restart dusky_model.service
+#
+# PRECEDENCE (highest first):
+#   1. CLI flags
+#   2. Environment: DUSKY_MODEL_PATH, DUSKY_MODEL_BACKEND
+#      (DUSKY_MODEL_CONFIG points the daemon at a different config file;
+#       DUSKY_LLAMA_SERVER_BIN overrides the llama-server binary)
+#   3. config.toml
+#   4. Built-in defaults
+#
+# Paths: config ~/.config/dusky_model/config.toml (XDG_CONFIG_HOME override)
+#        data   ~/.local/share/dusky_model      (binaries, models, silero_vad.onnx)
+#        state  ~/.local/state/dusky_model      (logs, sessions)
+#        runtime $XDG_RUNTIME_DIR/dusky_model   (control.sock, daemon.lock, turns)
+#
+# HARD VALIDATION RULES (config.py rejects the file if any of these are broken):
+#   audio.sample_rate MUST be 16000 (Silero VAD + dusky_granite requirement)
+#   llama.ubatch_size <= llama.batch_size <= llama.ctx_size
+#   vad.threshold <= vad.confident_threshold
+#   tts.first_chunk_min_chars <= tts.max_chunk_chars
+#   llama.n_gpu_layers is "auto" or an integer >= 0
+#   Every *_mode / *_type / *_effort / *_engine value must be one of the listed choices
+#
+# Validate any edited file before activating it:
+#   python3 /home/dusk/user_scripts/llm/dusky_model/config.py --config <file> --dump
+# =============================================================================
+
+[model]
+# Path to the GGUF weights. The file must exist, be readable, and start with "GGUF"
+# magic; otherwise llama-server is never launched.
+# This is the main dial when switching models. DUSKY_MODEL_PATH env overrides it.
+path = "/mnt/media/downloads/llm/models/AtomicChat/MiniCPM5-15B-A2.5B-AD-Q4_K_M-GGUF/MiniCPM5-15B-A2.5B-AD-Q4_K_M.gguf"
+# Optional LoRA adapter GGUF. Empty = none. Verify the adapter matches the base model.
+lora_path = ""
+
+[llama]
+# --- Hardware target -------------------------------------------------------
+# "auto" = detect a CUDA dGPU, then Vulkan dGPU, then Vulkan iGPU; falls back to CPU.
+# "gpu"  = same GPU selection but reports backend=gpu in status.
+# "cpu"  = force CPU with --device none -ngl 0 --fit off (zero dGPU wake).
+# Note: n_gpu_layers = 0 also forces CPU regardless of this setting.
+backend = "auto"
+
+# "auto" = pick best GPU, or pin by PCI id (e.g. "01:00.0"), vendor ("nvidia"),
+# or driver ("nvidia"). A pin that matches nothing falls back to CPU.
+gpu_device = "auto"
+
+# GPU layer placement:
+#   "auto"          -> llama-server --fit on (+ --fit-target vram_reserve_mib)
+#                      llama.cpp automatically fits layers/batch/context to VRAM.
+#   integer >= 0    -> --fit off -ngl N (99 = "all layers" for dense models).
+# For MoE models too big for VRAM, use 99 together with --n-cpu-moe / --cpu-moe
+# in extra_args (see the new-model notes at the bottom).
+# Setting override_tensors also disables --fit.
+n_gpu_layers = 99
+
+# llama.cpp -ot: regex = buffer type pairs, e.g. "(token_embd|ffn_.*exps)=CPU".
+# Pins specific tensors to CPU or GPU. More precise than --n-cpu-moe but easy to
+# get wrong: an unmatched regex silently does nothing. Empty = no override.
+override_tensors = ""
+
+# VRAM headroom (MiB) reserved for sibling services when --fit is active.
+# Only used with n_gpu_layers = "auto" and no override_tensors; ignored with --fit off.
+vram_reserve_mib = 1280
+
+# --- Context / batching ----------------------------------------------------
+# -c: context window in tokens. Bigger = longer conversation and bigger prompts,
+# but KV cache VRAM grows roughly linearly. Must be >= batch_size.
+# Do not exceed the model's native context (GGUF metadata: <arch>.context_length).
+ctx_size = 8192
+
+# -b: prompt-processing batch. Larger helps prompt eval (time-to-first-audio).
+batch_size = 512
+
+# -ub: micro-batch inside a batch. Smaller reduces transient compute-buffer VRAM,
+# which matters for MoE models. Must be <= batch_size.
+ubatch_size = 128
+
+# --- Attention / KV cache --------------------------------------------------
+# "auto" -> "on" whenever kv_cache_type != "f16"; "on"/"off" force it explicitly.
+flash_attn = "auto"
+
+# Quantization for KV keys and values (-ctk/-ctv):
+#   "f16"  highest accuracy, roughly 2x the VRAM of q8_0
+#   "q8_0" good default: near-f16 quality at half the memory
+#   "q4_0" smallest/fastest, slightly more quality loss on long contexts
+kv_cache_type = "q8_0"
+
+# Model loading mode:
+#   "auto"        mmap unless a device does not support it (usually best)
+#   "none"        copy fully into RAM, no mmap (avoids pageouts; slower startup)
+#   "mmap"        memory-map the file
+#   "mlock"       lock pages in RAM
+#   "mmap+mlock"  both
+#   "dio"         direct I/O
+load_mode = "none"
+
+# --- Server binding --------------------------------------------------------
+host = "127.0.0.1"
+# 0 = allocate a free ephemeral loopback port automatically (recommended).
+port = 0
+
+# Raw flags appended verbatim to the llama-server command line, last.
+# This is where model-specific tuning lives. Examples:
+#   ["--cpu-moe", "--no-op-offload"]            all experts on CPU (small VRAM)
+#   ["--n-cpu-moe", "20", "--no-op-offload"]     first 20 layers' experts on CPU,
+#                                                remaining 8 on GPU (high VRAM/speed)
+#   ["--moe-cache-mib", "512"]                   GPU cache for CPU-held experts
+#   ["--no-op-offload"]                          avoid host-op GPU buffers / VRAM spikes
+# Anything llama-server accepts can go here; bad flags make startup fail.
+extra_args = ["--n-cpu-moe", "20", "--no-op-offload"]
+
+[generation]
+# Sampling defaults for every turn. For a voice assistant, lower temperature and
+# careful top_p/min_p reduce rambling. Model GGUF metadata may suggest its own
+# values (e.g. temperature 1.0, top_p 0.95) but these are your house defaults.
+temperature = 0.7      # 0.0-2.0; higher = more varied, lower = more deterministic
+top_p = 0.9            # 0.0-1.0; nucleus sampling cutoff
+min_p = 0.05           # 0.0-1.0; drops tokens below this relative probability
+repeat_penalty = 1.08  # 0.0-3.0; >1 discourages repeating tokens
+presence_penalty = 0.0 # -2.0..2.0; penalizes tokens already present
+max_tokens = 512       # >=1; TOTAL tokens for the reply, INCLUDING thinking tokens.
+                       # If thinking is on and replies get truncated, raise this.
+
+# Thinking / reasoning control:
+#   "none"   -> llama-server gets --reasoning off AND each request sends
+#               chat_template_kwargs.enable_thinking = false. Fastest TTFA.
+#   "low"/"medium"/"high" -> no --reasoning off; value is forwarded to the
+#               server/template. NOTE: MiniCPM5's chat template has no
+#               reasoning_effort variable, so any non-"none" value simply means
+#               "thinking ON" for that model. Check a new model's chat template.
+reasoning_effort = "none"
+
+# Conversation memory: number of prior user/assistant turns replayed to the model.
+# 0 disables history. Must be >= 0. Larger = more context, slower prompt eval.
+max_history_turns = 12
+
+# On barge-in/interruption: keep the chunks already spoken in history (true) or
+# discard them (false). True avoids the assistant "losing" what it just said.
+keep_interrupted_prefix = true
+
+[prompt]
+# System prompt. Keep it short and spoken-language friendly: no markdown, lists,
+# code blocks or emojis, since this text is read aloud by TTS.
+system_prompt = "You are a concise, helpful local voice assistant. Respond in natural spoken sentences without markdown formatting, bullet lists, code blocks, or emojis. Keep answers direct and conversational."
+
+[audio]
+# "default" follows WirePlumber's live mic hot-swap (recommended).
+# "auto" opts into the verified echo-cancel source when a PipeWire AEC sink+source
+# pair exists; otherwise it behaves like default.
+capture_source = "default"
+
+# MUST be 16000. Silero VAD and dusky_granite are fixed at 16 kHz.
+sample_rate = 16000
+
+# Mic capture latency in ms (8-250). 32 is a good low-latency value.
+latency_ms = 32
+
+# Duplex mode:
+#   "auto"  half-duplex on speakers; full-duplex only when PipeWire AEC capture
+#           is active (verified echo-cancel pair). Recommended.
+#   "full"  allow barge-in during playback (headphones or proven AEC only).
+#   "half"  mute mic during playback + a guard tail; no barge-in.
+duplex_mode = "auto"
+
+# "vad" = hands-free voice activity detection; "ptt" = push-to-talk via the
+# ptt-start / ptt-stop / ptt-toggle control commands.
+listen_mode = "ptt"
+
+# Show a blinking top-right recording dot while PTT is held (uses dusky-recorder styling).
+ptt_indicator = true
+
+# In half-duplex, ms to keep the mic closed after playback ends so TTS output
+# isn't captured as a new user request. 0 disables the guard.
+post_playback_guard_ms = 350
+
+[vad]
+# Voice activity detection engine:
+#   "auto"    Silero ONNX (libdusky_vad.so or python onnxruntime), falling back
+#             to the stdlib DSP energy detector if Silero is unavailable.
+#   "silero"  require Silero.
+#   "energy"  force the stdlib energy detector.
+engine = "auto"
+
+# Optional path to silero_vad.onnx. Empty uses the default in the data dir.
+model_path = ""
+
+# Speech probability thresholds (0.05-0.99 and 0.1-1.0 respectively).
+# threshold: when a frame counts as speech. confident_threshold: high-confidence
+# speech used for barge-in. Must satisfy threshold <= confident_threshold.
+# Lower threshold = more sensitive (more false triggers on noise).
+threshold = 0.55
+confident_threshold = 0.90
+
+# Minimum durations in ms before a frame run is accepted as speech/silence.
+min_speech_ms = 256             # >= 32; ignore very short noise bursts
+min_speech_continuation_ms = 160 # >= 32; keep short gaps inside speech
+min_silence_ms = 600            # >= 64; silence needed to end a turn
+
+# Padding added around detected speech (ms), so words aren't clipped.
+speech_pad_ms = 64              # >= 0
+
+# Barge-in tuning: how quickly a confident user voice can interrupt playback.
+barge_in_ms = 384                       # >= 32; window for detecting an interrupt
+barge_in_min_confident_speech_ms = 192  # >= 0; high-confidence speech needed
+speculative_reopen_ms = 500             # >= 0; optimistic mic reopen window
+
+# Merge nearby short segments (ms) and hard cap on one utterance length.
+short_segment_merge_ms = 350    # >= 0
+max_speech_ms = 60000           # >= 2000; longer utterances are cut off
+
+[stt]
+# Name/path of the helper that triggers dusky_granite transcription.
+trigger_bin = "dusky_trigger"
+
+# Seconds to wait for a dusky_granite STT job before timing out (>= 1.0).
+timeout_s = 60.0
+
+# Seconds to wait for a busy STT service to become free before giving up (>= 0.5).
+busy_wait_s = 15.0
+
+[tts]
+# THE dial for speaking while the model is still generating:
+#   "full"       wait for the entire reply, then spawn mpv once per turn.
+#   "streaming"  speak sentence-sized chunks as they arrive (low TTFA).
+# This does not change model generation; it changes when audio starts.
+delivery_mode = "full"
+
+# Chunking for streaming mode (also used to bound sentence chunks in full mode):
+first_chunk_min_chars = 32  # >= 8 and <= max_chunk_chars; lower = speaks sooner,
+                            # but too low can cut words mid-phrase.
+max_chunk_chars = 220       # >= 40; upper bound per spoken chunk.
+lookahead_chunks = 2        # 1-4; chunks dispatched to TTS concurrently.
+                            # Lower = earlier speech, higher = smoother cadence.
+
+[timeouts]
+# Evict llama-server after this many idle seconds to free VRAM and let a dGPU sleep.
+llm_idle_timeout_s = 60
+
+# Exit the daemon after this many idle seconds once session/server/watchers are idle.
+# The systemd socket restarts it on the next connection.
+daemon_idle_timeout_s = 120
+
+# Prolonged-silence auto-stop for an active voice session.
+# 0 = never auto-stop (default). Must be >= 0.
+session_idle_timeout_s = 0
+
+[logging]
+# "DEBUG" | "INFO" | "WARNING" | "ERROR"
+level = "INFO"
+
+# Save transcripts to the state dir (off by default; privacy consideration).
+save_transcripts = false
+
+# Print model reasoning/thinking live in watch/chat mode. This is DISPLAY only:
+# thinking is never spoken and never stored in history. It does NOT turn thinking
+# on or off -- that is generation.reasoning_effort.
+show_thinking = true
+
+# =============================================================================
+# FIELD NOTES: ADDING A NEW MODEL
+# =============================================================================
+# 1. Inspect the GGUF metadata before writing a config. This script prints keys:
+#      python3 - <<'PY'
+#      import struct
+#      f=open("/path/to/model.gguf","rb"); f.read(4)
+#      ver,tc,mc=struct.unpack("<IQQ",f.read(20))
+#      def s():
+#          n=struct.unpack("<Q",f.read(8))[0]; return f.read(n).decode()
+#      def v(t):
+#          fm={0:"<B",1:"<b",2:"<H",3:"<h",4:"<I",5:"<i",6:"<f",7:"<B",10:"<Q",11:"<q",12:"<d"}
+#          if t in fm: return struct.unpack(fm[t],f.read(struct.calcsize(fm[t])))[0]
+#          if t==8: return s()
+#          if t==9:
+#              e=struct.unpack("<I",f.read(4))[0]; n=struct.unpack("<Q",f.read(8))[0]
+#              return [v(e) for _ in range(n)]
+#      for _ in range(mc):
+#          k=s(); t=struct.unpack("<I",f.read(4))[0]; val=v(t)
+#          if k in ("general.architecture","general.name",f"{k}.context_length") or "template" in k:
+#              print(k,"=",str(val)[:200])
+#      PY
+#    Look for: general.architecture, <arch>.context_length, expert_count /
+#    expert_used_count (MoE), and tokenizer.chat_template (does it use
+#    enable_thinking or reasoning_effort?).
+#
+# 2. Confirm the installed llama-server actually supports that architecture:
+#      strings ~/.local/share/dusky_model/bin/libllama.so | grep -i <architecture>
+#    A missing symbol means the model cannot load; rebuild llama.cpp instead of
+#    tweaking config. Check the model card for a minimum llama.cpp revision.
+#
+# 3. Set model.path; clear lora_path unless you have a matching adapter.
+#
+# 4. Choose GPU offload by model type:
+#    - Dense model that fits VRAM: n_gpu_layers = "auto" (uses --fit). Simple.
+#    - Dense model that does not fit: n_gpu_layers = 99 lets llama.cpp spread it,
+#      or lower N to pin fewer layers on GPU.
+#    - MoE too big for VRAM (e.g. MiniCPM5 15B-A2.5B on 4 GB): use
+#      n_gpu_layers = 99 and extra_args = ["--n-cpu-moe", N, "--no-op-offload"],
+#      where N = number of layers whose experts stay in CPU RAM. Raise N-less
+#      (i.e. put more experts on GPU) until nvidia-smi shows VRAM nearly full but
+#      startup still succeeds. For MiniCPM5 on 4 GB, N=20 is the proven maximum.
+#    - `--cpu-moe` puts ALL experts on CPU: smallest VRAM, slowest decode.
+#    - `--moe-cache-mib` caches CPU experts on GPU; on this model it made decode
+#      slower, so only use it if you measure a gain.
+#    - override_tensors = "(regex)=CPU" is the surgical option for specific
+#      tensors (e.g. "ffn_.*_exps"), but it disables --fit.
+#
+# 5. Set ctx_size to something <= the model's native context. Longer contexts
+#    increase KV VRAM; q8_0 KV cache is a good balance. Keep ubatch <= batch <= ctx.
+#
+# 6. Set generation.reasoning_effort according to the chat template:
+#    "none" for fastest answers; a non-"none" value to enable thinking. Remember
+#    thinking tokens count against max_tokens.
+#
+# 7. Validate, then activate:
+#      python3 ~/user_scripts/llm/dusky_model/config.py --config <file> --dump
+#      cp <file> ~/.config/dusky_model/config.toml
+#      printf '{"cmd":"reload"}\n' | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/dusky_model/control.sock
+#
+# 8. Verify in the wild: watch `nvidia-smi`, the daemon log
+#    (~/.local/state/dusky_model/runtime.log), and the llama log
+#    (~/.local/state/dusky_model/llama-server.log). Compare time-to-first-audio
+#    and tokens/s in the log's "print_timing" lines before/after each tweak.
+# =============================================================================
