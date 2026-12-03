@@ -343,10 +343,10 @@ hl.bind(
     { description = "Kill Process" }
 )
 
--- --- Wayclick & OSD Key Presses ---
+-- --- Dusky Click & OSD Key Presses ---
 hl.bind(
     "SUPER + U",
-    hl.dsp.exec_cmd(dusky_scripts .. "wayclick/dusky_wayclick.sh"),
+    hl.dsp.exec_cmd("dusky_click"),
     { description = "Key Press Sound" }
 )
 
