@@ -30,7 +30,7 @@ struct RuntimeLock {
 }
 
 impl RuntimeLock {
-    fn acquire() -> Result<Self, String> {
+    fn open_lock_file() -> Result<(File, PathBuf), String> {
         let lock_path = runtime_lock_path();
         if let Some(parent) = lock_path.parent() {
             fs::create_dir_all(parent)
@@ -42,7 +42,25 @@ impl RuntimeLock {
             .truncate(false)
             .open(&lock_path)
             .map_err(|err| format!("Failed to open {}: {err}", lock_path.display()))?;
+        Ok((file, lock_path))
+    }
 
+    fn try_acquire() -> Result<Option<Self>, String> {
+        let (file, lock_path) = Self::open_lock_file()?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { _file: file }));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(format!("Failed to lock {}: {err}", lock_path.display()))
+        }
+    }
+
+    fn acquire() -> Result<Self, String> {
+        let (file, lock_path) = Self::open_lock_file()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
@@ -223,14 +241,14 @@ fn stop_identity(id: ProcIdentity) -> Result<(), String> {
         return Ok(());
     }
     let _ = unsafe { libc::kill(id.pid, libc::SIGTERM) };
-    for _ in 0..60 {
+    for _ in 0..150 {
         if !identity_alive(id) {
             unsafe {
                 libc::waitpid(id.pid, std::ptr::null_mut(), libc::WNOHANG);
             }
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
     if identity_alive(id) {
         let _ = unsafe { libc::kill(id.pid, libc::SIGKILL) };
@@ -589,8 +607,9 @@ fn run_foreground_or_daemon(
     );
 
     // Cleanly release PID record and state file only if this instance actually started
-    // (avoiding a deadlock with the parent holding RuntimeLock when detached startup fails).
-    if ready_confirmed && let Ok(_lock) = RuntimeLock::acquire() {
+    // and no lifecycle command (such as `dusky_click stop` or `toggle`) currently holds
+    // RuntimeLock while waiting for this process to exit.
+    if ready_confirmed && let Ok(Some(_lock)) = RuntimeLock::try_acquire() {
         if let (Some(rec), Some(start)) = (read_pid_record(), my_start)
             && rec.pid == my_pid
             && rec.starttime == start
