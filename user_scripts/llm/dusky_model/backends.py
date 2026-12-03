@@ -1772,6 +1772,7 @@ class PhononTTSClient:
                 "text": chunk.text,
                 "mode": "enqueue",
                 "wait": "done",
+                "window": self._cfg.tts.mpv_window,
                 "client": "dusky_model",
             }
             sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))

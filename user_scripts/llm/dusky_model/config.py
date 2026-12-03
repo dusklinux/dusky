@@ -383,6 +383,7 @@ class STTConfig:
 @dataclass(slots=True)
 class TTSConfig:
     delivery_mode: str = "full"
+    mpv_window: bool = True
     first_chunk_min_chars: int = 32
     max_chunk_chars: int = 220
     lookahead_chunks: int = 2
@@ -623,6 +624,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
         ),
         tts=TTSConfig(
             delivery_mode=_as_choice(sec_tts.get("delivery_mode", "full"), "tts.delivery_mode", _VALID_TTS_DELIVERY),
+            mpv_window=_as_bool(sec_tts.get("mpv_window", True), "tts.mpv_window"),
             first_chunk_min_chars=_as_int(
                 sec_tts.get("first_chunk_min_chars", 32), "tts.first_chunk_min_chars", minimum=8
             ),
@@ -780,6 +782,8 @@ busy_wait_s = 15.0
 [tts]
 # "full" (wait for full reply and spawn mpv once per turn) or "streaming" (sentence chunks for low TTFA)
 delivery_mode = "full"
+# true = floating Wayland mpv window (space = pause, q = stop); false = headless (--vo=null)
+mpv_window = true
 first_chunk_min_chars = 32
 max_chunk_chars = 220
 lookahead_chunks = 2
