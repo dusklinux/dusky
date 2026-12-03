@@ -9,6 +9,7 @@ packages = [
     "dusky_calendar",
     "dusky_casts",
     "dusky_center",
+    "dusky_click",
     "dusky_clock",
     "dusky_network",
     "dusky_overview",

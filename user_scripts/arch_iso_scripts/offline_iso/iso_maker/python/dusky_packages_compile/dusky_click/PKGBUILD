@@ -1,0 +1,32 @@
+pkgname=dusky_click
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Dusky Click native Rust procedural keyboard sound synthesizer for Hyprland'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'pipewire' 'systemd-libs')
+makedepends=('cargo' 'python' 'pkgconf')
+options=('!debug')
+
+build() {
+  rm -rf "$srcdir/project"
+  cp -aL -- "$DUSKY_PACKAGE_SOURCE" "$srcdir/project"
+  python "$DUSKY_BUILD_RUST" "$srcdir/project" "$srcdir/binary-output/dusky_click"
+}
+
+package() {
+  install -Dm755 "$srcdir/binary-output/dusky_click" \
+    "$pkgdir/usr/bin/dusky_click"
+  install -Dm644 "$srcdir/project/config.toml" \
+    "$pkgdir/usr/share/dusky_click/config.toml"
+  python - "$srcdir/project" "$DUSKY_BUILD_RUST" > "$pkgdir/usr/share/dusky_click/source.sha256" <<'PY'
+import sys
+from pathlib import Path
+
+project = Path(sys.argv[1])
+sys.path.insert(0, str(Path(sys.argv[2]).resolve().parent))
+from build_rust import shared
+print(shared.source_digest(project, recipe="click-native-v1-frozen-tmpfs", include_fonts=False))
+PY
+  chmod 0644 "$pkgdir/usr/share/dusky_click/source.sha256"
+}
