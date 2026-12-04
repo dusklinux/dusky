@@ -1,0 +1,33 @@
+pkgname=dusky_waves
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Dusky Waves native Rust Wayland/Hyprland wlr-layer-shell audio visualizer'
+arch=('x86_64')
+license=('MIT')
+depends=('glibc' 'gcc-libs' 'wayland' 'libglvnd' 'mesa' 'vulkan-icd-loader' 'cava')
+makedepends=('cargo' 'python' 'pkgconf')
+options=('!debug')
+
+build() {
+  rm -rf "$srcdir/project"
+  cp -aL -- "$DUSKY_PACKAGE_SOURCE" "$srcdir/project"
+  python "$DUSKY_BUILD_RUST" "$srcdir/project" "$srcdir/binary-output/dusky_waves"
+}
+
+package() {
+  install -Dm755 "$srcdir/binary-output/dusky_waves" \
+    "$pkgdir/usr/bin/dusky_waves"
+  install -Dm644 "$srcdir/project/dusky_waves.service" \
+    "$pkgdir/usr/lib/systemd/user/dusky_waves.service"
+  install -d "$pkgdir/usr/share/dusky_waves"
+  python - "$srcdir/project" "$DUSKY_BUILD_RUST" > "$pkgdir/usr/share/dusky_waves/source.sha256" <<'PY'
+import sys
+from pathlib import Path
+
+project = Path(sys.argv[1])
+sys.path.insert(0, str(Path(sys.argv[2]).resolve().parent))
+from build_rust import shared
+print(shared.source_digest(project, recipe="waves-native-v1-frozen-tmpfs", include_fonts=False))
+PY
+  chmod 0644 "$pkgdir/usr/share/dusky_waves/source.sha256"
+}

@@ -16,4 +16,5 @@ packages = [
     "dusky_papers",
     "dusky_snap",
     "dusky_tray",
+    "dusky_waves",
 ]
