@@ -229,37 +229,6 @@ TABS = [
     "Presets",
 ]
 
-TAB_NOTICES = {
-    0: {
-        "level": "info",
-        "position": "bottom",
-        "message": (
-            "Edits save immediately in auto mode (TomlEngine regenerates config.toml "
-            "without comments). Run System -> Reload Config (SIGHUP) so changes—"
-            "especially mode/soundpack switches and PipeWire stream parameters—apply live."
-        ),
-    },
-    2: {
-        "level": "warning",
-        "position": "top",
-        "message": (
-            "devices.excluded_keywords is a TOML string array preserved untouched by "
-            "TomlEngine and omitted here to prevent type corruption. Use Edit Excluded "
-            "Keywords (dusky_click tui) below to manage it, then press F5 to refresh."
-        ),
-    },
-    4: {
-        "level": "warning",
-        "position": "top",
-        "message": (
-            "Built-in presets are strict snapshots: any unlisted PipeWire, Device, or "
-            "General setting reverts to its factory default (excluded_keywords stays "
-            "intact). To swap only the soundpack or procedural profile, edit Audio tab "
-            "items directly or save a custom profile with Ctrl+P. Reload Config afterward."
-        ),
-    },
-}
-
 _PRESET_CONFIRM = (
     "Apply this profile snapshot? Unlisted PipeWire, Device, and General settings "
     "will revert to factory defaults (devices.excluded_keywords is preserved). "
