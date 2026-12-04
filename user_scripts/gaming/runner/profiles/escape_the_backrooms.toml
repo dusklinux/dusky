@@ -73,12 +73,13 @@ d3d9                  = "n,b"
 #   gpu = "integrated"        (resolves to 0000:00:02.0 i915)
 #   vulkan_icd = "auto"       (then resolves to libvulkan_intel.so)
 # No other key needs changing; the runner sets DRI_PRIME / hides the dGPU itself.
-# Measured at the character-select scene, 1280x720, in-game Ultra, no vsync:
-#   dGPU 120 FPS (game's own FrameRateLimit=120) / 0.1% low 23.9
-#   iGPU  77 FPS avg / 1% low ~19
+# MangoHud, lobby/character-select scene, 1920x1080, in-game Ultra, vsync off:
+#   dGPU ~132 FPS avg / 0.1% low ~15 (game's own FrameRateLimit=120)
+#   iGPU ~106 FPS avg / 0.1% low ~13
+# These are menu scenes, not gameplay benchmarks.
 # Exclusive fullscreen (FullscreenMode=0) renders a solid green screen on this
-# Intel iGPU under Wine's Wayland driver; the config patch below forces
-# borderless windowed, which renders correctly on both GPUs.
+# Intel iGPU under Wine's Wayland driver; the second pre_launch hook below
+# forces borderless windowed, which renders correctly on both GPUs.
 gpu                  = "discrete"
 vulkan_icd           = "auto"
 radv_perftest        = ""
