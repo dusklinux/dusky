@@ -14,7 +14,8 @@
 //   bits  4..7  : fade_dir_id (0 = fade_to_base, 1 = fade_to_tip, 2 = solid)
 //   bit   8     : shape_rounded
 //   bit   9     : peak_caps
-//   bit  10     : premultiply_alpha
+//   bit   10    : premultiply_alpha
+//   bit   11    : linearize_srgb
 //   bits 16..23 : ramp_len (1..=6)
 
 const PI: f32 = 3.14159265359;
@@ -70,7 +71,7 @@ fn vs_main(@builtin(vertex_index) idx: u32) -> VertexOut {
 }
 
 // -----------------------------------------------------------------------------
-// Unpacking & Math Helpers
+// Unpacking, Hashing, Spline & Math Helpers
 // -----------------------------------------------------------------------------
 
 fn position_id() -> u32 {
@@ -91,6 +92,10 @@ fn flag_peak_caps() -> bool {
 
 fn flag_premultiply() -> bool {
     return (u.packed_modes & (1u << 10u)) != 0u;
+}
+
+fn flag_linearize_srgb() -> bool {
+    return (u.packed_modes & (1u << 11u)) != 0u;
 }
 
 fn ramp_len() -> u32 {
@@ -128,31 +133,83 @@ fn get_val(i: i32) -> f32 {
     let bars_i = max(1, i32(u.bars));
     if (style_wraps_spectrum(u.style_id)) {
         let wrapped = ((i % bars_i) + bars_i) % bars_i;
-        return max(0.0, read_data(u32(wrapped)));
+        return clamp(read_data(u32(wrapped)), 0.0, 1.0);
     }
     let clamped = clamp(i, 0, bars_i - 1);
-    return max(0.0, read_data(u32(clamped)));
+    return clamp(read_data(u32(clamped)), 0.0, 1.0);
 }
 
-// Catmull-Rom cubic interpolation across frequency bins.
-fn get_smooth_val(x_norm: f32) -> f32 {
-    let f_idx = x_norm * f32(max(1u, u.bars));
+// Fritsch-Carlson / Brodlie harmonic-mean tangent guarantees strict monotonicity
+// on uniform grids (no negative undershoot kinks or >1.0 peak overshoot).
+fn hermite_tangent(da: f32, db: f32) -> f32 {
+    if (da * db <= 0.0) {
+        return 0.0;
+    }
+    return (2.0 * da * db) / (da + db);
+}
+
+// Returns vec2(value, dv_dx_norm) using monotone cubic Hermite interpolation.
+fn sample_smooth_val_and_deriv(x_norm: f32) -> vec2<f32> {
+    let bars_u = max(1u, u.bars);
+    if (bars_u <= 1u) {
+        return vec2<f32>(get_val(0), 0.0);
+    }
+
+    var f_idx: f32;
+    var df_dx: f32;
+    if (style_wraps_spectrum(u.style_id)) {
+        df_dx = f32(bars_u);
+        f_idx = fmod_pos(x_norm, 1.0) * df_dx;
+    } else {
+        df_dx = f32(bars_u - 1u);
+        f_idx = clamp(x_norm, 0.0, 1.0) * df_dx;
+    }
+
     let i = i32(floor(f_idx));
     let t = f_idx - f32(i);
 
-    let p0 = get_val(i - 1);
-    let p1 = get_val(i);
-    let p2 = get_val(i + 1);
-    let p3 = get_val(i + 2);
+    let y0 = get_val(i - 1);
+    let y1 = get_val(i);
+    let y2 = get_val(i + 1);
+    let y3 = get_val(i + 2);
+
+    let d0 = y1 - y0;
+    let d1 = y2 - y1;
+    let d2 = y3 - y2;
+
+    let m1 = hermite_tangent(d0, d1);
+    let m2 = hermite_tangent(d1, d2);
 
     let t2 = t * t;
     let t3 = t2 * t;
-    return 0.5 * (
-        (2.0 * p1)
-        + (-p0 + p2) * t
-        + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
-        + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
-    );
+
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    let val = clamp(h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2, 0.0, 1.0);
+
+    let dh00 = 6.0 * t2 - 6.0 * t;
+    let dh10 = 3.0 * t2 - 4.0 * t + 1.0;
+    let dh01 = -6.0 * t2 + 6.0 * t;
+    let dh11 = 3.0 * t2 - 2.0 * t;
+
+    let dv_dt = dh00 * y1 + dh10 * m1 + dh01 * y2 + dh11 * m2;
+    return vec2<f32>(val, dv_dt * df_dx);
+}
+
+fn get_smooth_val(x_norm: f32) -> f32 {
+    return sample_smooth_val_and_deriv(x_norm).x;
+}
+
+// Clamped perpendicular distance multipliers prevent vertical streaking on steep transients.
+fn perp_factor_edge(slope: f32) -> f32 {
+    return inverseSqrt(1.0 + min(slope * slope, 36.0));
+}
+
+fn perp_factor_bloom(slope: f32) -> f32 {
+    return inverseSqrt(1.0 + min(slope * slope, 6.25));
 }
 
 fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
@@ -160,16 +217,55 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
     return min(max(q.x, q.y), 0.0) + length(max(q, vec2<f32>(0.0))) - r;
 }
 
-fn aa_edge(d: f32, w: f32, px: f32) -> f32 {
-    let feather = max(px * 1.25, 0.75);
-    let e0 = max(0.0, w - feather);
-    let e1 = max(e0 + 0.0001, w);
-    return 1.0 - smoothstep(e0, e1, d);
+// Crisp 1-physical-pixel signed anti-aliasing (no HiDPI logical blur floor).
+fn aa_signed(d: f32, px: f32) -> f32 {
+    let half_px = 0.5 * px;
+    return 1.0 - smoothstep(-half_px, half_px, d);
 }
 
-fn aa_signed(d: f32, px: f32) -> f32 {
-    let half_px = max(0.5 * px, 0.35);
-    return 1.0 - smoothstep(-half_px, half_px, d);
+// Windowed smooth bloom: capped at ~0.42*bloom and reaches exact 0.0 (C1 smooth) at margin.
+fn bloom_falloff(dist: f32, margin: f32, decay: f32) -> f32 {
+    if (u.bloom <= 0.001 || margin <= 0.001 || dist >= margin) {
+        return 0.0;
+    }
+    let d = max(0.0, dist);
+    let w = 1.0 - d / margin;
+    return exp(-d / max(0.25, decay)) * (w * w) * u.bloom * 0.42;
+}
+
+fn accumulate_bloom(acc: vec4<f32>, src_rgb: vec3<f32>, src_a: f32) -> vec4<f32> {
+    let sa = clamp(src_a, 0.0, 1.0);
+    if (sa <= 0.0001) {
+        return acc;
+    }
+    let new_a = 1.0 - (1.0 - acc.a) * (1.0 - sa);
+    let rgb = (acc.rgb * acc.a + src_rgb * sa) / max(0.0001, acc.a + sa);
+    return vec4<f32>(rgb, new_a);
+}
+
+// Exact coverage composition of an anti-aliased shape body over its outer bloom halo.
+fn compose_body_and_halo(body: vec4<f32>, body_cov: f32, halo: vec4<f32>) -> vec4<f32> {
+    let bc = clamp(body_cov, 0.0, 1.0);
+    let hc = 1.0 - bc;
+    let ba = clamp(body.a, 0.0, 1.0) * bc;
+    let ha = clamp(halo.a, 0.0, 1.0) * hc;
+    let a = ba + ha;
+    if (a <= 0.0001) {
+        return vec4<f32>(0.0);
+    }
+    let rgb = (body.rgb * ba + halo.rgb * ha) / a;
+    return vec4<f32>(rgb, a);
+}
+
+fn blend_over(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
+    let sa = clamp(src.a, 0.0, 1.0);
+    let da = clamp(dst.a, 0.0, 1.0);
+    let a = sa + da * (1.0 - sa);
+    if (a <= 0.0001) {
+        return vec4<f32>(0.0);
+    }
+    let rgb = (src.rgb * sa + dst.rgb * da * (1.0 - sa)) / a;
+    return vec4<f32>(rgb, a);
 }
 
 fn sample_ramp(t_in: f32) -> vec4<f32> {
@@ -212,39 +308,29 @@ fn apply_grad(base_col: vec4<f32>, norm_y_in: f32) -> vec4<f32> {
     return vec4<f32>(base_col.rgb, mix(base_col.a * 0.8, alpha_faded, t));
 }
 
-fn calc_specular(x: f32, norm_y: f32) -> f32 {
-    if (u.specular_shine <= 0.0) {
-        return 0.0;
-    }
-    let sweep = max(0.0, sin(x * 6.0 + u.idle_time * 1.8) * 0.5 + 0.5);
-    let glint = pow(sweep, 8.0) * u.specular_shine;
-    return glint * (1.0 - norm_y * 0.6);
+// Fast 32-bit integer PCG/Wang hash (zero trigonometric cost, zero long-uptime banding).
+fn hash_u32(x_in: u32) -> u32 {
+    var x = x_in;
+    x = (x ^ (x >> 16u)) * 0x7feb352du;
+    x = (x ^ (x >> 15u)) * 0x846ca68bu;
+    return x ^ (x >> 16u);
 }
 
-fn calc_stardust(st_pos: vec2<f32>) -> f32 {
-    if (u.stardust <= 0.0) {
-        return 0.0;
-    }
-    let st = vec2<f32>(st_pos.x * 45.0, (st_pos.y - u.idle_time * 0.08) * 35.0);
-    let ipos = floor(st);
-    let fpos = fract(st);
-    let rnd = fract(sin(dot(ipos, vec2<f32>(12.9898, 78.233))) * 43758.5453);
-    let dist = length(fpos - vec2<f32>(0.5));
-    return (1.0 - smoothstep(0.0, 0.16, dist)) * step(0.91, rnd) * u.stardust;
-}
-
-fn hash21(p: vec2<f32>) -> f32 {
-    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);
+fn hash21_i32(p: vec2<i32>) -> f32 {
+    let ux = bitcast<u32>(p.x);
+    let uy = bitcast<u32>(p.y);
+    let h = hash_u32(ux ^ hash_u32(uy * 0x9e3779b1u + 0x85ebca6bu));
+    return f32(h >> 8u) * (1.0 / 16777216.0);
 }
 
 fn noise2(p: vec2<f32>) -> f32 {
-    let i = floor(p);
+    let i = vec2<i32>(floor(p));
     let f = fract(p);
     let s = f * f * (3.0 - 2.0 * f);
-    let a = hash21(i);
-    let b = hash21(i + vec2<f32>(1.0, 0.0));
-    let c = hash21(i + vec2<f32>(0.0, 1.0));
-    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    let a = hash21_i32(i);
+    let b = hash21_i32(i + vec2<i32>(1, 0));
+    let c = hash21_i32(i + vec2<i32>(0, 1));
+    let d = hash21_i32(i + vec2<i32>(1, 1));
     return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
 }
 
@@ -260,182 +346,252 @@ fn fbm4(p_in: vec2<f32>) -> f32 {
     return sum;
 }
 
+fn calc_specular(x: f32, norm_y: f32) -> f32 {
+    if (u.specular_shine <= 0.001) {
+        return 0.0;
+    }
+    let sweep = max(0.0, sin(x * 6.0 + u.idle_time * 1.8) * 0.5 + 0.5);
+    let glint = pow(sweep, 8.0) * u.specular_shine;
+    return glint * (1.0 - norm_y * 0.6);
+}
+
+// Isotropic logical pixel-space stardust (circular sparkles on any strip aspect ratio).
+fn calc_stardust(pos: vec2<f32>) -> f32 {
+    if (u.stardust <= 0.001) {
+        return 0.0;
+    }
+    let cell_px = 28.0;
+    let drift_y = u.idle_time * 22.0;
+    let st = vec2<f32>(pos.x / cell_px, (pos.y - drift_y) / cell_px);
+    let ipos = vec2<i32>(floor(st));
+    let fpos = fract(st);
+    let rnd = hash21_i32(ipos);
+    let jx = 0.25 + 0.5 * hash21_i32(ipos + vec2<i32>(37, 17));
+    let jy = 0.25 + 0.5 * hash21_i32(ipos + vec2<i32>(73, 53));
+    let dist = length(fpos - vec2<f32>(jx, jy));
+    let twinkle = 0.65 + 0.35 * sin(u.idle_time * 3.5 + rnd * TAU);
+    return (1.0 - smoothstep(0.0, 0.14, dist)) * step(0.89, rnd) * twinkle * u.stardust;
+}
+
 fn apply_inner_effects(
     col_in: vec4<f32>,
     edge_dist: f32,
     spec_x: f32,
     norm_y: f32,
-    uv: vec2<f32>,
+    pos: vec2<f32>,
     rim_scale: f32,
 ) -> vec4<f32> {
     var col = col_in;
-    if (u.inner_glow > 0.0) {
-        let rim = exp(-max(0.0, edge_dist) / (rim_scale * u.inner_glow + 0.1)) * u.inner_glow;
-        let bright = min(vec3<f32>(1.0), col.rgb * 2.2 + vec3<f32>(0.3));
-        col = vec4<f32>(mix(col.rgb, bright, rim * 0.9), col.a);
+    if (u.inner_glow > 0.001) {
+        let rim = exp(-max(0.0, edge_dist) / (rim_scale * u.inner_glow + 0.25)) * u.inner_glow;
+        let bright = min(vec3<f32>(1.0), col.rgb * 1.65 + vec3<f32>(0.25));
+        col = vec4<f32>(mix(col.rgb, bright, rim * 0.85), col.a);
     }
-    if (u.specular_shine > 0.0) {
+    if (u.specular_shine > 0.001) {
         let glint = calc_specular(spec_x, norm_y);
         col = vec4<f32>(col.rgb + vec3<f32>(0.95, 0.98, 1.0) * glint, col.a);
     }
-    if (u.stardust > 0.0) {
-        let spark = calc_stardust(uv);
+    if (u.stardust > 0.001) {
+        let spark = calc_stardust(pos);
         col = vec4<f32>(col.rgb + vec3<f32>(0.9, 0.96, 1.0) * spark, col.a);
     }
     return col;
 }
 
-fn blend_over(dst: vec4<f32>, src: vec4<f32>) -> vec4<f32> {
-    let a = src.a + dst.a * (1.0 - src.a);
-    if (a <= 0.0001) {
-        return vec4<f32>(0.0);
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
     }
-    let rgb = (src.rgb * src.a + dst.rgb * dst.a * (1.0 - src.a)) / a;
-    return vec4<f32>(rgb, a);
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_ch(rgb.r),
+        srgb_to_linear_ch(rgb.g),
+        srgb_to_linear_ch(rgb.b),
+    );
+}
+
+// Hue-preserving highlight shoulder strictly bounding straight RGB to [0, 1] before premultiply.
+fn tonemap_straight_rgb(rgb_in: vec3<f32>) -> vec3<f32> {
+    let rgb = max(rgb_in, vec3<f32>(0.0));
+    let peak = max(rgb.r, max(rgb.g, rgb.b));
+    if (peak <= 1.0) {
+        return rgb;
+    }
+    let norm = rgb / peak;
+    let white_lift = clamp((peak - 1.0) * 0.32, 0.0, 0.6);
+    return clamp(mix(norm, vec3<f32>(1.0), white_lift), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn finalize(c_in: vec4<f32>) -> vec4<f32> {
-    var c = c_in;
-    c.a = clamp(c.a, 0.0, 1.0);
-    c = vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.5)), c.a);
-    if (flag_premultiply()) {
-        return vec4<f32>(c.rgb * c.a, c.a);
+    let a = clamp(c_in.a, 0.0, 1.0);
+    if (a <= 0.0005) {
+        return vec4<f32>(0.0);
     }
-    return c;
+    var rgb = tonemap_straight_rgb(c_in.rgb);
+    if (flag_linearize_srgb()) {
+        rgb = srgb_to_linear(rgb);
+    }
+    if (flag_premultiply()) {
+        return vec4<f32>(rgb * a, a);
+    }
+    return vec4<f32>(rgb, a);
 }
 
 // -----------------------------------------------------------------------------
-// Style 0: Bars (with rounded caps on top/bottom/center + optional peak caps)
+// Style 0: Bars (rounded caps, neighbor-cell smooth bloom, optional peak caps)
 // -----------------------------------------------------------------------------
 
+fn bar_sdf_and_norm_y(
+    dx: f32,
+    pos_y: f32,
+    bar_w: f32,
+    h_val: f32,
+    pos_mode: u32,
+) -> vec2<f32> {
+    var norm_y: f32;
+    var sd: f32;
+    if (pos_mode == 0u) {
+        norm_y = clamp(pos_y / max(1.0, h_val), 0.0, 1.0);
+        if (flag_shape_rounded()) {
+            let r = min(bar_w * 0.5, h_val * 0.5);
+            let ext_h = h_val + r;
+            let p_box = vec2<f32>(dx, pos_y - (h_val - ext_h * 0.5));
+            sd = max(sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, ext_h * 0.5), r), -pos_y);
+        } else {
+            let p_box = vec2<f32>(dx, pos_y - h_val * 0.5);
+            sd = sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, h_val * 0.5), 0.0);
+        }
+    } else if (pos_mode == 2u) {
+        norm_y = clamp((u.resolution_y - pos_y) / max(1.0, h_val), 0.0, 1.0);
+        let y_top = u.resolution_y - h_val;
+        if (flag_shape_rounded()) {
+            let r = min(bar_w * 0.5, h_val * 0.5);
+            let ext_h = h_val + r;
+            let p_box = vec2<f32>(dx, pos_y - (y_top + ext_h * 0.5));
+            sd = max(
+                sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, ext_h * 0.5), r),
+                pos_y - u.resolution_y,
+            );
+        } else {
+            let p_box = vec2<f32>(dx, pos_y - (u.resolution_y - h_val * 0.5));
+            sd = sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, h_val * 0.5), 0.0);
+        }
+    } else {
+        let half_h = h_val * 0.5;
+        norm_y = clamp(abs(pos_y - u.resolution_y * 0.5) / max(1.0, half_h), 0.0, 1.0);
+        let r = select(0.0, min(bar_w * 0.5, half_h), flag_shape_rounded());
+        let p_box = vec2<f32>(dx, pos_y - u.resolution_y * 0.5);
+        sd = sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, half_h), r);
+    }
+    return vec2<f32>(sd, norm_y);
+}
+
+fn bar_cap_sdf(dx: f32, pos_y: f32, bar_w: f32, cap_h: f32, cap_r: f32, p_h: f32, pos_mode: u32) -> f32 {
+    if (pos_mode == 0u) {
+        return sd_rounded_box(
+            vec2<f32>(dx, pos_y - p_h),
+            vec2<f32>(bar_w * 0.5, cap_h * 0.5),
+            cap_r,
+        );
+    } else if (pos_mode == 2u) {
+        return sd_rounded_box(
+            vec2<f32>(dx, pos_y - (u.resolution_y - p_h)),
+            vec2<f32>(bar_w * 0.5, cap_h * 0.5),
+            cap_r,
+        );
+    }
+    let dy = abs(pos_y - u.resolution_y * 0.5) - p_h * 0.5;
+    return sd_rounded_box(
+        vec2<f32>(dx, dy),
+        vec2<f32>(bar_w * 0.5, cap_h * 0.5),
+        cap_r,
+    );
+}
+
 fn render_bars(uv: vec2<f32>, pos: vec2<f32>, px: f32) -> vec4<f32> {
-    let bars_f = f32(max(1u, u.bars));
+    let bars_i = max(1, i32(u.bars));
+    let bars_f = f32(bars_i);
     let bar_full_w = u.resolution_x / bars_f;
     let bar_idx_i = i32(floor(pos.x / bar_full_w));
-    if (bar_idx_i < 0 || bar_idx_i >= i32(u.bars)) {
+    if (bar_idx_i < 0 || bar_idx_i >= bars_i) {
         return vec4<f32>(0.0);
     }
-    let bar_idx = u32(bar_idx_i);
+
     let gap = bar_full_w * (1.0 - u.thickness);
     let bar_w = max(0.5, bar_full_w - gap);
-    let local_x = fmod_pos(pos.x, bar_full_w);
-    let x_center = gap * 0.5 + bar_w * 0.5;
-    let dx_from_center = local_x - x_center;
-
-    let val = max(0.0, read_data(bar_idx));
-    let peak = max(0.0, read_peak(bar_idx));
-    if (val <= 0.001 && (!flag_peak_caps() || peak <= 0.001)) {
-        return vec4<f32>(0.0);
-    }
-
-    let base_color = sample_ramp(f32(bar_idx) / max(1.0, bars_f - 1.0));
     let pos_mode = position_id();
     let glow_margin = 22.0 * u.bloom;
-    let h_val = val * u.content_height;
+    let cap_h = clamp(u.thickness * 3.5 + 1.5, 2.0, 5.0);
+    let cap_r = select(0.0, min(bar_w * 0.5, cap_h * 0.5), flag_shape_rounded());
+    let cap_glow_margin = 10.0 * u.bloom;
+    let reach = select(0, min(6, i32(ceil(glow_margin / max(1.0, bar_full_w)))), u.bloom > 0.001);
 
-    var bar_col = vec4<f32>(0.0);
-    if (val > 0.001 && h_val > 0.25) {
-        var norm_y: f32;
-        var sd: f32;
+    var halo_acc = vec4<f32>(0.0);
+    var own_body = vec4<f32>(0.0);
+    var own_body_cov = 0.0;
+    var cap_body = vec4<f32>(0.0);
+    var cap_cov = 0.0;
 
-        if (pos_mode == 0u) {
-            norm_y = clamp(pos.y / max(1.0, h_val), 0.0, 1.0);
-            if (flag_shape_rounded()) {
-                let r = min(bar_w * 0.5, h_val * 0.5);
-                // Square base at y = 0, rounded tip at y = h_val.
-                let ext_h = h_val + r;
-                let p_box = vec2<f32>(dx_from_center, pos.y - (h_val - ext_h * 0.5));
-                sd = max(sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, ext_h * 0.5), r), -pos.y);
-            } else {
-                let p_box = vec2<f32>(dx_from_center, pos.y - h_val * 0.5);
-                sd = sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, h_val * 0.5), 0.0);
-            }
-        } else if (pos_mode == 2u) {
-            norm_y = clamp((u.resolution_y - pos.y) / max(1.0, h_val), 0.0, 1.0);
-            let y_top = u.resolution_y - h_val;
-            if (flag_shape_rounded()) {
-                let r = min(bar_w * 0.5, h_val * 0.5);
-                let ext_h = h_val + r;
-                let p_box = vec2<f32>(dx_from_center, pos.y - (y_top + ext_h * 0.5));
-                sd = max(
-                    sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, ext_h * 0.5), r),
-                    pos.y - u.resolution_y,
-                );
-            } else {
-                let p_box = vec2<f32>(dx_from_center, pos.y - (u.resolution_y - h_val * 0.5));
-                sd = sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, h_val * 0.5), 0.0);
-            }
-        } else {
-            // Center mode: symmetric vertical pill with rounded top AND bottom caps.
-            let half_h = h_val * 0.5;
-            norm_y = clamp(abs(pos.y - u.resolution_y * 0.5) / max(1.0, half_h), 0.0, 1.0);
-            let r = select(0.0, min(bar_w * 0.5, half_h), flag_shape_rounded());
-            let p_box = vec2<f32>(dx_from_center, pos.y - u.resolution_y * 0.5);
-            sd = sd_rounded_box(p_box, vec2<f32>(bar_w * 0.5, half_h), r);
+    let j_lo = max(0, bar_idx_i - reach);
+    let j_hi = min(bars_i - 1, bar_idx_i + reach);
+    for (var j = j_lo; j <= j_hi; j = j + 1) {
+        let j_u = u32(j);
+        let val = max(0.0, read_data(j_u));
+        let peak = max(0.0, read_peak(j_u));
+        if (val <= 0.001 && (!flag_peak_caps() || peak <= 0.001)) {
+            continue;
         }
 
-        if (sd <= glow_margin) {
-            if (sd > 0.5 * px) {
-                let halo = exp(-sd / (5.5 * u.bloom + 0.1)) * u.bloom * 0.95;
-                bar_col = vec4<f32>(base_color.rgb * (1.0 + 0.5 * u.bloom), base_color.a * halo);
-            } else {
+        let center_x = (f32(j) + 0.5) * bar_full_w;
+        let dx = pos.x - center_x;
+        let base_color = sample_ramp(f32(j) / max(1.0, bars_f - 1.0));
+        let h_val = val * u.content_height;
+
+        if (val > 0.001 && h_val > 0.25) {
+            let res = bar_sdf_and_norm_y(dx, pos.y, bar_w, h_val, pos_mode);
+            let sd = res.x;
+            let norm_y = res.y;
+
+            if (u.bloom > 0.001 && sd < glow_margin) {
+                let amp_fade = smoothstep(0.002, 0.025, val);
+                let edge_alpha = apply_grad(base_color, norm_y).a;
+                let ha = bloom_falloff(sd, glow_margin, 5.5 * u.bloom + 0.25) * edge_alpha * amp_fade;
+                let hrgb = base_color.rgb * (1.0 + 0.35 * u.bloom);
+                halo_acc = accumulate_bloom(halo_acc, hrgb, ha);
+            }
+
+            if (j == bar_idx_i && sd <= 0.5 * px) {
                 var body = apply_grad(base_color, norm_y);
-                body = apply_inner_effects(body, -sd, uv.x, norm_y, uv, 8.0);
-                body.a = body.a * aa_signed(sd, px);
-                if (sd > -0.5 * px && u.bloom > 0.0) {
-                    let halo = exp(-max(0.0, sd) / (5.5 * u.bloom + 0.1)) * u.bloom * 0.95;
-                    let halo_col = vec4<f32>(base_color.rgb * (1.0 + 0.5 * u.bloom), base_color.a * halo);
-                    bar_col = blend_over(halo_col, body);
-                } else {
-                    bar_col = body;
-                }
+                body = apply_inner_effects(body, -sd, uv.x, norm_y, pos, 8.0);
+                own_body = body;
+                own_body_cov = aa_signed(sd, px);
             }
         }
-    }
 
-    // Optional gravity peak-hold cap.
-    if (flag_peak_caps() && peak > 0.001) {
-        let cap_h = clamp(u.thickness * 3.5 + 1.5, 2.0, 5.0);
-        let cap_r = select(0.0, min(bar_w * 0.5, cap_h * 0.5), flag_shape_rounded());
-        let p_h = peak * u.content_height;
-
-        var cap_sd: f32;
-        if (pos_mode == 0u) {
-            cap_sd = sd_rounded_box(
-                vec2<f32>(dx_from_center, pos.y - p_h),
-                vec2<f32>(bar_w * 0.5, cap_h * 0.5),
-                cap_r,
-            );
-        } else if (pos_mode == 2u) {
-            cap_sd = sd_rounded_box(
-                vec2<f32>(dx_from_center, pos.y - (u.resolution_y - p_h)),
-                vec2<f32>(bar_w * 0.5, cap_h * 0.5),
-                cap_r,
-            );
-        } else {
-            let cy = u.resolution_y * 0.5;
-            let dy = abs(pos.y - cy) - p_h * 0.5;
-            cap_sd = sd_rounded_box(
-                vec2<f32>(dx_from_center, dy),
-                vec2<f32>(bar_w * 0.5, cap_h * 0.5),
-                cap_r,
-            );
-        }
-
-        let cap_glow_margin = 10.0 * u.bloom + px;
-        if (cap_sd <= cap_glow_margin) {
+        if (flag_peak_caps() && peak > 0.001) {
+            let p_h = peak * u.content_height;
+            let cap_sd = bar_cap_sdf(dx, pos.y, bar_w, cap_h, cap_r, p_h, pos_mode);
             let cap_rgb = mix(base_color.rgb, vec3<f32>(1.0), 0.55);
-            if (cap_sd <= 0.5 * px) {
-                let cap_col = vec4<f32>(cap_rgb, base_color.a * aa_signed(cap_sd, px));
-                bar_col = blend_over(bar_col, cap_col);
-            } else if (u.bloom > 0.0) {
-                let halo = exp(-cap_sd / (3.5 * u.bloom + 0.1)) * u.bloom * 0.7;
-                bar_col = blend_over(bar_col, vec4<f32>(cap_rgb, base_color.a * halo));
+
+            if (u.bloom > 0.001 && cap_sd < cap_glow_margin) {
+                let ha = bloom_falloff(cap_sd, cap_glow_margin, 3.5 * u.bloom + 0.25) * base_color.a * 0.75;
+                halo_acc = accumulate_bloom(halo_acc, cap_rgb, ha);
+            }
+            if (j == bar_idx_i && cap_sd <= 0.5 * px) {
+                cap_body = vec4<f32>(cap_rgb, base_color.a);
+                cap_cov = aa_signed(cap_sd, px);
             }
         }
     }
 
-    return bar_col;
+    var out_col = compose_body_and_halo(own_body, own_body_cov, halo_acc);
+    if (cap_cov > 0.0001) {
+        out_col = blend_over(out_col, vec4<f32>(cap_body.rgb, cap_body.a * cap_cov));
+    }
+    return out_col;
 }
 
 // -----------------------------------------------------------------------------
@@ -453,9 +609,6 @@ fn render_segments(pos: vec2<f32>, px: f32) -> vec4<f32> {
     let gap = bar_full_w * (1.0 - u.thickness);
     let bar_w = max(0.5, bar_full_w - gap);
     let local_x = fmod_pos(pos.x, bar_full_w);
-    if (local_x < gap * 0.5 || local_x > gap * 0.5 + bar_w) {
-        return vec4<f32>(0.0);
-    }
 
     let val = max(0.0, read_data(bar_idx));
     let peak = max(0.0, read_peak(bar_idx));
@@ -498,7 +651,13 @@ fn render_segments(pos: vec2<f32>, px: f32) -> vec4<f32> {
         return vec4<f32>(0.0);
     }
 
-    if (local_y < seg_gap * 0.5 || local_y > seg_gap * 0.5 + cell_h) {
+    let center = vec2<f32>(gap * 0.5 + bar_w * 0.5, seg_gap * 0.5 + cell_h * 0.5);
+    let box_half = vec2<f32>(max(0.25, bar_w * 0.5), max(0.5, cell_h * 0.5));
+    let radius = select(0.0, min(min(cell_h, bar_w) * 0.35, min(box_half.x, box_half.y)), flag_shape_rounded());
+    let d = sd_rounded_box(vec2<f32>(local_x, local_y) - center, box_half, radius);
+
+    let cell_glow_margin = min(min(gap, seg_gap) * 0.5, 4.0 * u.bloom);
+    if (d > max(0.5 * px, cell_glow_margin)) {
         return vec4<f32>(0.0);
     }
 
@@ -510,96 +669,119 @@ fn render_segments(pos: vec2<f32>, px: f32) -> vec4<f32> {
         let intensity = 0.4 + 0.6 * (f32(cell_idx) / max(1.0, f32(lit_cells - 1)));
         let norm_y = clamp((f32(cell_idx) + 0.5) / max(1.0, f32(lit_cells)), 0.0, 1.0);
         let grad = apply_grad(base_color, norm_y);
-        color = vec4<f32>(grad.rgb * (1.0 + 0.25 * u.bloom), grad.a * intensity);
+        color = vec4<f32>(grad.rgb * (1.0 + 0.2 * u.bloom), grad.a * intensity);
     }
 
-    if (flag_shape_rounded()) {
-        let center = vec2<f32>(gap * 0.5 + bar_w * 0.5, seg_gap * 0.5 + cell_h * 0.5);
-        let box_half = vec2<f32>(max(0.5, bar_w * 0.5 - 0.5), max(0.5, cell_h * 0.5 - 0.5));
-        let radius = min(min(cell_h, bar_w) * 0.35, min(box_half.x, box_half.y));
-        let d = sd_rounded_box(vec2<f32>(local_x, local_y) - center, box_half, radius);
-        if (d > 0.5 * px) {
-            return vec4<f32>(0.0);
-        }
-        color.a = color.a * aa_signed(d, px);
-    }
-
-    return color;
+    let body_cov = aa_signed(d, px);
+    let ha = bloom_falloff(d, cell_glow_margin, 2.0 * u.bloom + 0.25) * color.a * 0.7;
+    return compose_body_and_halo(color, body_cov, vec4<f32>(color.rgb, ha));
 }
 
 // -----------------------------------------------------------------------------
-// Style 2: Dots (floating glowing orbs)
+// Style 2: Dots (floating glowing orbs with neighbor-cell bloom)
 // -----------------------------------------------------------------------------
 
 fn render_dots(pos: vec2<f32>, px: f32) -> vec4<f32> {
-    let bars_f = f32(max(1u, u.bars));
+    let bars_i = max(1, i32(u.bars));
+    let bars_f = f32(bars_i);
     let bar_full_w = u.resolution_x / bars_f;
     let bar_idx_i = i32(floor(pos.x / bar_full_w));
-    if (bar_idx_i < 0 || bar_idx_i >= i32(u.bars)) {
-        return vec4<f32>(0.0);
-    }
-    let bar_idx = u32(bar_idx_i);
-    let val = max(0.0, read_data(bar_idx));
-    if (val <= 0.001) {
+    if (bar_idx_i < 0 || bar_idx_i >= bars_i) {
         return vec4<f32>(0.0);
     }
 
     let gap = bar_full_w * (1.0 - u.thickness);
     let bar_w = max(1.0, bar_full_w - gap);
-    let center_x = f32(bar_idx) * bar_full_w + gap * 0.5 + bar_w * 0.5;
-    let pos_mode = position_id();
-
-    var center_y: f32;
-    if (pos_mode == 0u) {
-        center_y = val * u.content_height;
-    } else if (pos_mode == 2u) {
-        center_y = u.resolution_y - val * u.content_height;
-    } else {
-        center_y = u.resolution_y * 0.5 - val * u.content_height * 0.5;
-    }
-
     let radius = max(1.0, bar_w * 0.5);
-    let d = length(pos - vec2<f32>(center_x, center_y));
     let glow_margin = 14.0 * u.bloom;
-    if (d > radius + glow_margin) {
-        return vec4<f32>(0.0);
+    let pos_mode = position_id();
+    let reach = select(0, min(6, i32(ceil((radius + glow_margin) / max(1.0, bar_full_w)))), u.bloom > 0.001);
+
+    var halo_acc = vec4<f32>(0.0);
+    var body_col = vec4<f32>(0.0);
+    var body_cov = 0.0;
+
+    let j_lo = max(0, bar_idx_i - reach);
+    let j_hi = min(bars_i - 1, bar_idx_i + reach);
+    for (var j = j_lo; j <= j_hi; j = j + 1) {
+        let val = max(0.0, read_data(u32(j)));
+        if (val <= 0.001) {
+            continue;
+        }
+        let center_x = (f32(j) + 0.5) * bar_full_w;
+        var center_y: f32;
+        if (pos_mode == 0u) {
+            center_y = val * u.content_height;
+        } else if (pos_mode == 2u) {
+            center_y = u.resolution_y - val * u.content_height;
+        } else {
+            center_y = u.resolution_y * 0.5 - val * u.content_height * 0.5;
+        }
+
+        let d = length(pos - vec2<f32>(center_x, center_y)) - radius;
+        if (d > max(0.5 * px, glow_margin)) {
+            continue;
+        }
+
+        let base_color = sample_ramp(f32(j) / max(1.0, bars_f - 1.0));
+        if (u.bloom > 0.001 && d < glow_margin) {
+            let amp_fade = smoothstep(0.002, 0.025, val);
+            let ha = bloom_falloff(d, glow_margin, 4.5 * u.bloom + 0.25) * base_color.a * amp_fade;
+            halo_acc = accumulate_bloom(halo_acc, base_color.rgb * (1.0 + 0.35 * u.bloom), ha);
+        }
+
+        if (d <= 0.5 * px) {
+            let cov = aa_signed(d, px);
+            if (cov > body_cov) {
+                body_cov = cov;
+                body_col = base_color;
+            }
+        }
     }
 
-    let base_color = sample_ramp(f32(bar_idx) / max(1.0, bars_f - 1.0));
-    if (d > radius) {
-        let halo = exp(-(d - radius) / (4.5 * u.bloom + 0.1)) * u.bloom * 0.85;
-        return vec4<f32>(base_color.rgb * (1.0 + 0.4 * u.bloom), base_color.a * halo);
-    }
-
-    let alpha = base_color.a * aa_edge(d, radius, px);
-    return vec4<f32>(base_color.rgb, alpha);
+    return compose_body_and_halo(body_col, body_cov, halo_acc);
 }
 
 // -----------------------------------------------------------------------------
-// Styles 3 & 4: Wave (filled Catmull-Rom) and Line (smooth glowing trace)
+// Styles 3 & 4: Wave (monotone Hermite filled) & Line (smooth glowing trace)
 // -----------------------------------------------------------------------------
 
 fn render_wave_or_line(uv: vec2<f32>, pos: vec2<f32>, px: f32) -> vec4<f32> {
-    let val = max(0.0, get_smooth_val(uv.x));
+    let sampled = sample_smooth_val_and_deriv(uv.x);
+    let val = sampled.x;
+    let dv_dx_norm = sampled.y;
     let color = sample_ramp(uv.x);
     let pos_mode = position_id();
 
     var curve_y: f32;
     var norm_y: f32;
+    var slope_scale: f32;
     if (pos_mode == 0u) {
         curve_y = val * u.content_height;
         norm_y = clamp(pos.y / max(1.0, curve_y), 0.0, 1.0);
+        slope_scale = u.content_height;
     } else if (pos_mode == 2u) {
         curve_y = u.resolution_y - val * u.content_height;
         norm_y = clamp((u.resolution_y - pos.y) / max(1.0, val * u.content_height), 0.0, 1.0);
+        slope_scale = u.content_height;
     } else {
         let half_h = val * u.content_height * 0.5;
         curve_y = u.resolution_y * 0.5 - half_h;
         norm_y = clamp(abs(pos.y - u.resolution_y * 0.5) / max(1.0, half_h), 0.0, 1.0);
+        slope_scale = u.content_height * 0.5;
     }
+
+    let slope = dv_dx_norm * (slope_scale / max(1.0, u.resolution_x));
+    let pf_edge = perp_factor_edge(slope);
+    let pf_bloom = perp_factor_bloom(slope);
 
     // Style 3: Filled Wave
     if (u.style_id == 3u) {
+        let amp_mask = smoothstep(0.0005, 0.005, val);
+        if (amp_mask <= 0.0001) {
+            return vec4<f32>(0.0);
+        }
+
         var d_outside: f32;
         if (pos_mode == 0u) {
             d_outside = pos.y - curve_y;
@@ -609,38 +791,54 @@ fn render_wave_or_line(uv: vec2<f32>, pos: vec2<f32>, px: f32) -> vec4<f32> {
             d_outside = abs(pos.y - u.resolution_y * 0.5) - val * u.content_height * 0.5;
         }
 
+        let d_edge = d_outside * pf_edge;
+        let d_bloom = d_outside * pf_bloom;
         let glow_margin = 28.0 * u.bloom;
-        if (d_outside > glow_margin) {
+
+        if (d_bloom > glow_margin && d_edge > 0.5 * px) {
             return vec4<f32>(0.0);
         }
 
-        if (d_outside > 0.0) {
-            let halo = exp(-d_outside / (7.0 * u.bloom + 0.1)) * u.bloom * 0.95;
-            return vec4<f32>(color.rgb * (1.0 + 0.5 * u.bloom), color.a * halo);
+        let body_cov = aa_signed(d_edge, px) * amp_mask;
+        var body = vec4<f32>(0.0);
+        if (body_cov > 0.0001) {
+            body = apply_grad(color, norm_y);
+            body = apply_inner_effects(body, max(0.0, -d_edge), uv.x, norm_y, pos, 10.0);
         }
 
-        var out_col = apply_grad(color, norm_y);
-        out_col = apply_inner_effects(out_col, -d_outside, uv.x, norm_y, uv, 10.0);
-        return out_col;
+        var halo = vec4<f32>(0.0);
+        if (u.bloom > 0.001 && d_bloom < glow_margin) {
+            let edge_alpha = apply_grad(color, 1.0).a;
+            let amp_bloom = smoothstep(0.002, 0.03, val);
+            let ha = bloom_falloff(d_bloom, glow_margin, 7.0 * u.bloom + 0.25) * edge_alpha * amp_bloom;
+            halo = vec4<f32>(color.rgb * (1.0 + 0.35 * u.bloom), ha);
+        }
+
+        return compose_body_and_halo(body, body_cov, halo);
     }
 
     // Style 4: Smooth Glowing Line
     let lw = u.thickness * 5.0 + 1.0;
     let d = abs(pos.y - curve_y);
+    let d_edge = d * pf_edge - lw;
+    let d_bloom = d * pf_bloom - lw;
     let glow_margin = 16.0 * u.bloom;
-    if (d > lw + glow_margin) {
+
+    if (d_bloom > glow_margin && d_edge > 0.5 * px) {
         return vec4<f32>(0.0);
     }
-    if (d > lw) {
-        let halo = exp(-(d - lw) / (5.0 * u.bloom + 0.1)) * u.bloom * 0.8;
-        return vec4<f32>(color.rgb * (1.0 + 0.4 * u.bloom), color.a * halo);
+
+    let body_cov = aa_signed(d_edge, px);
+    var halo = vec4<f32>(0.0);
+    if (u.bloom > 0.001 && d_bloom < glow_margin) {
+        let ha = bloom_falloff(d_bloom, glow_margin, 5.0 * u.bloom + 0.25) * color.a;
+        halo = vec4<f32>(color.rgb * (1.0 + 0.35 * u.bloom), ha);
     }
-    let alpha = color.a * aa_edge(d, lw, px);
-    return vec4<f32>(color.rgb, alpha);
+    return compose_body_and_halo(color, body_cov, halo);
 }
 
 // -----------------------------------------------------------------------------
-// Styles 5 & 6: Radial (pulsing ring + bars + peak caps) & Circle (liquid blob)
+// Styles 5 & 6: Radial (pulsing ring + neighbor bloom + peak caps) & Circle
 // -----------------------------------------------------------------------------
 
 fn render_radial_or_circle(pos: vec2<f32>, px: f32) -> vec4<f32> {
@@ -654,11 +852,9 @@ fn render_radial_or_circle(pos: vec2<f32>, px: f32) -> vec4<f32> {
 
     let ang = fmod_pos(atan2(d_vec.y, d_vec.x) + TAU, TAU);
     let norm_idx = fmod_pos((ang - PI * 0.5 + TAU) / TAU, 1.0);
-    let bars_f = f32(max(1u, u.bars));
-    let bar_idx = min(u32(floor(norm_idx * bars_f)), max(1u, u.bars) - 1u);
-    let val = max(0.0, read_data(bar_idx));
-    let peak = max(0.0, read_peak(bar_idx));
-    let base_color = sample_ramp(f32(bar_idx) / max(1.0, bars_f - 1.0));
+    let bars_i = max(1, i32(u.bars));
+    let bars_f = f32(bars_i);
+    let bar_idx_i = min(i32(floor(norm_idx * bars_f)), bars_i - 1);
 
     if (u.style_id == 5u) {
         ring_r = ring_r * (1.0 + 0.25 * u.beat_energy);
@@ -666,87 +862,123 @@ fn render_radial_or_circle(pos: vec2<f32>, px: f32) -> vec4<f32> {
         let arc_full_w = (TAU * ring_r) / bars_f;
         let gap = arc_full_w * (1.0 - u.thickness);
         let bar_w = max(1.0, arc_full_w - gap);
-        let bar_h = max(2.0, max_len * val);
-
-        let ang_center = ((f32(bar_idx) + 0.5) / bars_f) * TAU + PI * 0.5;
-        let dir = vec2<f32>(cos(ang_center), sin(ang_center));
-        let radial_y = dot(d_vec, dir) - ring_r;
-        let tangent_x = dot(d_vec, vec2<f32>(-dir.y, dir.x));
-
-        let r_cap = select(0.0, min(bar_w * 0.5, bar_h * 0.5), flag_shape_rounded());
-        let bar_sd = sd_rounded_box(
-            vec2<f32>(tangent_x, radial_y - bar_h * 0.5),
-            vec2<f32>(bar_w * 0.5, bar_h * 0.5),
-            r_cap,
-        );
+        let glow_margin = 14.0 * u.bloom;
+        let reach = select(0, min(6, i32(ceil(glow_margin / max(1.0, arc_full_w)))), u.bloom > 0.001);
 
         let ring_d = abs(dist - ring_r);
-        let ring_aa = 1.0 - smoothstep(0.0, max(2.0, 2.0 * px), ring_d);
-        var out_col = vec4<f32>(0.0);
-
+        let ring_aa = aa_signed(ring_d - 1.0, px);
+        var ring_col = vec4<f32>(0.0);
         if (ring_aa > 0.001) {
-            out_col = vec4<f32>(u.ramp[0].rgb, u.ramp[0].a * ring_aa * 0.6);
+            ring_col = vec4<f32>(u.ramp[0].rgb, u.ramp[0].a * ring_aa * 0.6);
         }
 
-        let glow_margin = 14.0 * u.bloom;
-        if (bar_sd <= 0.5 * px) {
-            var bcol = apply_grad(base_color, clamp(radial_y / max(1.0, bar_h), 0.0, 1.0));
-            bcol.a = bcol.a * aa_signed(bar_sd, px);
-            if (ring_d <= 2.0) {
-                bcol = vec4<f32>(mix(bcol.rgb, u.ramp[0].rgb, ring_aa * 0.5), bcol.a);
-            }
-            out_col = blend_over(out_col, bcol);
-        } else if (u.bloom > 0.0 && bar_sd <= glow_margin) {
-            let halo = exp(-bar_sd / (4.5 * u.bloom + 0.1)) * u.bloom * 0.75;
-            out_col = blend_over(
-                out_col,
-                vec4<f32>(base_color.rgb * (1.0 + 0.4 * u.bloom), base_color.a * halo),
+        var halo_acc = vec4<f32>(0.0);
+        var body_col = vec4<f32>(0.0);
+        var body_cov = 0.0;
+        var cap_col = vec4<f32>(0.0);
+        var cap_cov = 0.0;
+
+        for (var offset = -reach; offset <= reach; offset = offset + 1) {
+            let j_i = ((bar_idx_i + offset) % bars_i + bars_i) % bars_i;
+            let j_u = u32(j_i);
+            let val = max(0.0, read_data(j_u));
+            let peak = max(0.0, read_peak(j_u));
+            let base_color = sample_ramp(f32(j_i) / max(1.0, bars_f - 1.0));
+            let bar_h = max(2.0, max_len * val);
+
+            let ang_center = ((f32(j_i) + 0.5) / bars_f) * TAU + PI * 0.5;
+            let dir = vec2<f32>(cos(ang_center), sin(ang_center));
+            let radial_y = dot(d_vec, dir) - ring_r;
+            let tangent_x = dot(d_vec, vec2<f32>(-dir.y, dir.x));
+
+            let r_cap = select(0.0, min(bar_w * 0.5, bar_h * 0.5), flag_shape_rounded());
+            let bar_sd = sd_rounded_box(
+                vec2<f32>(tangent_x, radial_y - bar_h * 0.5),
+                vec2<f32>(bar_w * 0.5, bar_h * 0.5),
+                r_cap,
             );
-        }
+            let norm_y = clamp(radial_y / max(1.0, bar_h), 0.0, 1.0);
 
-        if (flag_peak_caps() && peak > 0.001) {
-            let peak_h = max(2.0, max_len * peak);
-            let cap_thick = 3.0;
-            let cap_sd = sd_rounded_box(
-                vec2<f32>(tangent_x, radial_y - peak_h),
-                vec2<f32>(bar_w * 0.5, cap_thick * 0.5),
-                select(0.0, min(bar_w * 0.5, cap_thick * 0.5), flag_shape_rounded()),
-            );
-            if (cap_sd <= 0.5 * px) {
-                let cap_rgb = mix(base_color.rgb, vec3<f32>(1.0), 0.55);
-                out_col = blend_over(out_col, vec4<f32>(cap_rgb, base_color.a * aa_signed(cap_sd, px)));
+            if (u.bloom > 0.001 && bar_sd < glow_margin) {
+                let amp_fade = smoothstep(0.002, 0.025, val);
+                let edge_alpha = apply_grad(base_color, norm_y).a;
+                let ha = bloom_falloff(bar_sd, glow_margin, 4.5 * u.bloom + 0.25) * edge_alpha * amp_fade;
+                halo_acc = accumulate_bloom(halo_acc, base_color.rgb * (1.0 + 0.35 * u.bloom), ha);
+            }
+
+            if (bar_sd <= 0.5 * px) {
+                let cov = aa_signed(bar_sd, px);
+                if (cov > body_cov) {
+                    var bcol = apply_grad(base_color, norm_y);
+                    if (ring_aa > 0.001) {
+                        bcol = vec4<f32>(mix(bcol.rgb, u.ramp[0].rgb, ring_aa * 0.5), bcol.a);
+                    }
+                    body_col = bcol;
+                    body_cov = cov;
+                }
+            }
+
+            if (flag_peak_caps() && peak > 0.001) {
+                let peak_h = max(2.0, max_len * peak);
+                let cap_thick = 3.0;
+                let cap_sd = sd_rounded_box(
+                    vec2<f32>(tangent_x, radial_y - peak_h),
+                    vec2<f32>(bar_w * 0.5, cap_thick * 0.5),
+                    select(0.0, min(bar_w * 0.5, cap_thick * 0.5), flag_shape_rounded()),
+                );
+                if (cap_sd <= 0.5 * px) {
+                    let ccov = aa_signed(cap_sd, px);
+                    if (ccov > cap_cov) {
+                        let cap_rgb = mix(base_color.rgb, vec3<f32>(1.0), 0.55);
+                        cap_col = vec4<f32>(cap_rgb, base_color.a);
+                        cap_cov = ccov;
+                    }
+                }
             }
         }
 
+        let bar_and_halo = compose_body_and_halo(body_col, body_cov, halo_acc);
+        var out_col = blend_over(ring_col, bar_and_halo);
+        if (cap_cov > 0.0001) {
+            out_col = blend_over(out_col, vec4<f32>(cap_col.rgb, cap_col.a * cap_cov));
+        }
         return out_col;
     }
 
     // Style 6: Smooth Liquid Circle
-    let target_r = ring_r + max_len * max(0.0, get_smooth_val(norm_idx));
+    let sampled = sample_smooth_val_and_deriv(norm_idx);
+    let target_r = ring_r + max_len * sampled.x;
+    let dr_ds = (max_len * sampled.y / TAU) / max(1.0, dist);
+    let d_out = dist - target_r;
+    let d_edge = d_out * perp_factor_edge(dr_ds);
+    let d_bloom = d_out * perp_factor_bloom(dr_ds);
     let glow_margin = 20.0 * u.bloom;
-    if (dist > target_r + glow_margin) {
+
+    if (d_bloom > glow_margin && d_edge > 0.5 * px) {
         return vec4<f32>(0.0);
     }
 
     let span = ring_r + max_len;
     let smooth_color = sample_ramp(clamp((pos.x - (center.x - span)) / max(1.0, 2.0 * span), 0.0, 1.0));
+    let body_cov = aa_signed(d_edge, px);
 
-    if (dist > target_r) {
-        let halo = exp(-(dist - target_r) / (6.0 * u.bloom + 0.1)) * u.bloom * 0.9;
-        return vec4<f32>(smooth_color.rgb * (1.0 + 0.5 * u.bloom), smooth_color.a * halo);
+    var body = vec4<f32>(0.0);
+    if (body_cov > 0.0001) {
+        let norm_y = clamp((dist - ring_r) / max(1.0, target_r - ring_r), 0.0, 1.0);
+        body = apply_grad(smooth_color, norm_y);
+        let rim = (1.0 - smoothstep(0.0, 3.0, max(0.0, -d_edge))) * (0.25 + 0.65 * u.bloom);
+        let rim_rgb = min(vec3<f32>(1.0), smooth_color.rgb * (1.0 + 0.4 * u.bloom) + vec3<f32>(0.15));
+        body = vec4<f32>(mix(body.rgb, rim_rgb, rim), body.a);
     }
 
-    var out_color = apply_grad(
-        smooth_color,
-        clamp((dist - ring_r) / max(1.0, target_r - ring_r), 0.0, 1.0),
-    );
-    let edge_d = target_r - dist;
-    let glow = (1.0 - smoothstep(0.0, 3.0, edge_d)) * (0.25 + 0.75 * u.bloom);
-    out_color = vec4<f32>(
-        mix(out_color.rgb, min(vec3<f32>(1.0), smooth_color.rgb * (1.0 + 0.5 * u.bloom)), glow),
-        out_color.a * smoothstep(0.0, max(1.5, 1.5 * px), edge_d),
-    );
-    return out_color;
+    var halo = vec4<f32>(0.0);
+    if (u.bloom > 0.001 && d_bloom < glow_margin) {
+        let edge_alpha = apply_grad(smooth_color, 1.0).a;
+        let ha = bloom_falloff(d_bloom, glow_margin, 6.0 * u.bloom + 0.25) * edge_alpha;
+        halo = vec4<f32>(smooth_color.rgb * (1.0 + 0.35 * u.bloom), ha);
+    }
+
+    return compose_body_and_halo(body, body_cov, halo);
 }
 
 // -----------------------------------------------------------------------------
@@ -754,37 +986,50 @@ fn render_radial_or_circle(pos: vec2<f32>, px: f32) -> vec4<f32> {
 // -----------------------------------------------------------------------------
 
 fn render_spectrum(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
-    let val1 = max(0.0, get_smooth_val(uv.x));
-    let val2 = max(0.0, get_smooth_val(uv.x + 0.04 * sin(u.idle_time * 2.0)));
+    let s1 = sample_smooth_val_and_deriv(uv.x);
+    let s2 = sample_smooth_val_and_deriv(clamp(uv.x + 0.04 * sin(u.idle_time * 2.0), 0.0, 1.0));
     let color = sample_ramp(uv.x);
     let pos_mode = position_id();
 
     var curve_y1: f32;
     var curve_y2: f32;
+    var scale1: f32;
+    var scale2: f32;
     if (pos_mode == 0u) {
-        curve_y1 = val1 * u.content_height;
-        curve_y2 = val2 * u.content_height * 0.85;
+        curve_y1 = s1.x * u.content_height;
+        curve_y2 = s2.x * u.content_height * 0.85;
+        scale1 = u.content_height;
+        scale2 = u.content_height * 0.85;
     } else if (pos_mode == 2u) {
-        curve_y1 = u.resolution_y - val1 * u.content_height;
-        curve_y2 = u.resolution_y - val2 * u.content_height * 0.85;
+        curve_y1 = u.resolution_y - s1.x * u.content_height;
+        curve_y2 = u.resolution_y - s2.x * u.content_height * 0.85;
+        scale1 = u.content_height;
+        scale2 = u.content_height * 0.85;
     } else {
-        curve_y1 = u.resolution_y * 0.5 - val1 * u.content_height * 0.5;
-        curve_y2 = u.resolution_y * 0.5 + val2 * u.content_height * 0.5;
+        curve_y1 = u.resolution_y * 0.5 - s1.x * u.content_height * 0.5;
+        curve_y2 = u.resolution_y * 0.5 + s2.x * u.content_height * 0.5;
+        scale1 = u.content_height * 0.5;
+        scale2 = u.content_height * 0.5;
     }
 
-    let d1 = abs(pos.y - curve_y1);
-    let d2 = abs(pos.y - curve_y2);
-    let beam_w = 3.0 + u.thickness * 2.5;
-    let beam1 = exp(-d1 / beam_w);
-    let beam2 = exp(-d2 / beam_w);
-    let interference = beam1 * beam2 * 2.5;
+    let inv_w = 1.0 / max(1.0, u.resolution_x);
+    let d1 = abs(pos.y - curve_y1) * perp_factor_edge(s1.y * scale1 * inv_w);
+    let d2 = abs(pos.y - curve_y2) * perp_factor_edge(s2.y * scale2 * inv_w);
 
-    let rgb = color.rgb * (beam1 + beam2) + vec3<f32>(0.3, 0.8, 1.0) * interference;
+    let beam_w = 3.0 + u.thickness * 2.5;
+    let max_d = beam_w * 5.0;
+    let w1 = max(0.0, 1.0 - d1 / max_d);
+    let w2 = max(0.0, 1.0 - d2 / max_d);
+    let beam1 = exp(-d1 / beam_w) * (w1 * w1);
+    let beam2 = exp(-d2 / beam_w) * (w2 * w2);
+    let interference = beam1 * beam2 * 2.2;
+
     let alpha = clamp(beam1 + beam2 + interference, 0.0, 1.0) * color.a;
-    if (alpha < 0.01) {
+    if (alpha <= 0.0005) {
         return vec4<f32>(0.0);
     }
-    return vec4<f32>(rgb, alpha);
+    let rgb = color.rgb * (beam1 + beam2) + vec3<f32>(0.3, 0.8, 1.0) * interference;
+    return vec4<f32>(rgb / max(0.25, beam1 + beam2 + interference), alpha);
 }
 
 // -----------------------------------------------------------------------------
@@ -792,31 +1037,49 @@ fn render_spectrum(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
 // -----------------------------------------------------------------------------
 
 fn render_aurora(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
-    let val = max(0.0, get_smooth_val(uv.x));
+    let sampled = sample_smooth_val_and_deriv(uv.x);
+    let val = sampled.x;
+    let dv_dx = sampled.y;
     let color = sample_ramp(uv.x);
     let pos_mode = position_id();
 
-    let wave1 = sin(uv.x * 12.0 + u.idle_time * 2.5) * 15.0 * val;
-    let wave2 = cos(uv.x * 20.0 - u.idle_time * 1.8) * 10.0 * val;
+    let s1 = sin(uv.x * 12.0 + u.idle_time * 2.5);
+    let c1 = cos(uv.x * 12.0 + u.idle_time * 2.5);
+    let c2 = cos(uv.x * 20.0 - u.idle_time * 1.8);
+    let s2 = sin(uv.x * 20.0 - u.idle_time * 1.8);
+
+    let wave1 = s1 * 15.0 * val;
+    let wave2 = c2 * 10.0 * val;
+    let dwave1_du = 15.0 * (dv_dx * s1 + val * 12.0 * c1);
+    let dwave2_du = 10.0 * (dv_dx * c2 - val * 20.0 * s2);
 
     var target_y: f32;
+    var dy_du: f32;
     if (pos_mode == 0u) {
         target_y = val * u.content_height + wave1;
+        dy_du = dv_dx * u.content_height + dwave1_du;
     } else if (pos_mode == 2u) {
         target_y = u.resolution_y - val * u.content_height - wave1;
+        dy_du = -(dv_dx * u.content_height + dwave1_du);
     } else {
         target_y = u.resolution_y * 0.5 + wave1 + wave2;
+        dy_du = dwave1_du + dwave2_du;
     }
 
-    let dist = abs(pos.y - target_y);
+    let slope = dy_du / max(1.0, u.resolution_x);
+    let dist = abs(pos.y - target_y) * perp_factor_bloom(slope);
     let ribbon_width = 18.0 * (1.0 + val);
-    if (dist > ribbon_width * 2.2) {
+    let max_dist = ribbon_width * 2.2;
+    if (dist >= max_dist) {
         return vec4<f32>(0.0);
     }
 
-    let plasma = exp(-dist / (ribbon_width * 0.5)) * (0.8 + 0.4 * sin(uv.x * 30.0 + u.idle_time * 4.0));
+    let win = 1.0 - dist / max_dist;
+    let plasma = exp(-dist / (ribbon_width * 0.5))
+        * (win * win)
+        * (0.8 + 0.35 * sin(uv.x * 30.0 + u.idle_time * 4.0));
     let aurora_rgb = mix(color.rgb, vec3<f32>(0.3, 1.0, 0.8), sin(uv.x * 6.0 + u.idle_time) * 0.5 + 0.5);
-    return vec4<f32>(aurora_rgb * (1.0 + plasma), color.a * plasma);
+    return vec4<f32>(aurora_rgb * (0.95 + 0.55 * plasma), color.a * clamp(plasma, 0.0, 1.0));
 }
 
 // -----------------------------------------------------------------------------
@@ -829,7 +1092,7 @@ fn render_psychedelic(pos: vec2<f32>) -> vec4<f32> {
     let d = (pos - c) / min_dim;
     let dist = length(d);
     let max_radius = (u.content_height / max(1.0, u.resolution_y)) * 0.55;
-    if (dist > max_radius || dist < 0.001) {
+    if (dist >= max_radius || dist < 0.001) {
         return vec4<f32>(0.0);
     }
 
@@ -838,9 +1101,7 @@ fn render_psychedelic(pos: vec2<f32>) -> vec4<f32> {
     let z = 0.3 / (norm_d + 0.04) + u.idle_time * 1.5;
 
     let norm_angle = fmod_pos((angle + PI) / TAU, 1.0);
-    let bars_f = f32(max(1u, u.bars));
-    let bar_idx = min(u32(floor(norm_angle * bars_f)), max(1u, u.bars) - 1u);
-    let val = max(0.0, read_data(bar_idx));
+    let val = get_smooth_val(norm_angle);
 
     let twist = angle + sin(z * 2.0 + val * 4.0) * 0.5;
     let pattern = sin(twist * 8.0) * sin(z * 10.0 - val * 8.0);
@@ -849,8 +1110,12 @@ fn render_psychedelic(pos: vec2<f32>) -> vec4<f32> {
 
     let col1 = 0.5 + 0.5 * cos(vec3<f32>(z * 0.8) + vec3<f32>(0.0, 2.0, 4.0));
     let col2 = 0.5 + 0.5 * sin(vec3<f32>(angle * 3.0 + u.idle_time * 2.0) + vec3<f32>(4.0, 2.0, 0.0));
-    let trippy_rgb = mix(col1, col2, 0.5) * (1.2 + trip * 1.5);
-    let alpha = smoothstep(0.1, 0.4, trip) * (1.0 - smoothstep(0.75, 1.0, norm_d)) * sample_ramp(norm_angle).a;
+    let trippy_rgb = mix(col1, col2, 0.5) * (0.95 + trip * 0.65);
+    let center_fade = smoothstep(0.001, 0.03, norm_d);
+    let alpha = smoothstep(0.1, 0.4, trip)
+        * (1.0 - smoothstep(0.72, 1.0, norm_d))
+        * center_fade
+        * sample_ramp(norm_angle).a;
     return vec4<f32>(trippy_rgb, alpha);
 }
 
@@ -864,7 +1129,7 @@ fn render_kaleidoscope(pos: vec2<f32>) -> vec4<f32> {
     let d = (pos - c) / min_dim;
     let dist = length(d);
     let max_radius = (u.content_height / max(1.0, u.resolution_y)) * 0.55;
-    if (dist > max_radius || dist < 0.001) {
+    if (dist >= max_radius || dist < 0.001) {
         return vec4<f32>(0.0);
     }
 
@@ -877,17 +1142,15 @@ fn render_kaleidoscope(pos: vec2<f32>) -> vec4<f32> {
 
     let k_uv = vec2<f32>(cos(k_angle), sin(k_angle)) * norm_d;
     let norm_idx = fmod_pos((atan2(k_uv.y, k_uv.x) + PI) / TAU, 1.0);
-    let bars_f = f32(max(1u, u.bars));
-    let bar_idx = min(u32(floor(norm_idx * bars_f)), max(1u, u.bars) - 1u);
-    let val = max(0.0, read_data(bar_idx));
+    let val = get_smooth_val(norm_idx);
 
     let spoke = sin(k_angle * 10.0 + u.idle_time * 0.8);
     let ring = sin(norm_d * 18.0 - u.idle_time * 1.2 - val * 6.0 + spoke * 0.5);
     let mandala = clamp(ring * 0.5 + 0.5 + val * 0.5, 0.0, 1.0);
 
     let base_color = sample_ramp(norm_idx);
-    let final_rgb = mix(base_color.rgb, vec3<f32>(1.0, 0.95, 0.8), mandala * 0.4) * (0.8 + mandala * 0.7);
-    let alpha = smoothstep(0.15, 0.4, mandala) * (1.0 - smoothstep(0.8, 1.0, norm_d)) * base_color.a;
+    let final_rgb = mix(base_color.rgb, vec3<f32>(1.0, 0.95, 0.8), mandala * 0.38) * (0.85 + mandala * 0.35);
+    let alpha = smoothstep(0.15, 0.42, mandala) * (1.0 - smoothstep(0.78, 1.0, norm_d)) * base_color.a;
     return vec4<f32>(final_rgb, alpha);
 }
 
@@ -895,20 +1158,20 @@ fn render_kaleidoscope(pos: vec2<f32>) -> vec4<f32> {
 // Style 11: Nebula — Audio-Reactive Domain-Warped Plasma Cloud (Fullscreen)
 // -----------------------------------------------------------------------------
 
-fn render_nebula(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
+fn render_nebula(pos: vec2<f32>) -> vec4<f32> {
     let c = vec2<f32>(u.resolution_x * 0.5, u.resolution_y * 0.5);
     let min_dim = max(1.0, min(u.resolution_x, u.resolution_y));
     let d = (pos - c) / min_dim;
     let dist = length(d);
     let max_radius = (u.content_height / max(1.0, u.resolution_y)) * 0.65;
-    if (dist > max_radius) {
+    if (dist >= max_radius) {
         return vec4<f32>(0.0);
     }
 
     let norm_d = dist / max(0.001, max_radius);
     let angle = atan2(d.y, d.x);
     let norm_ang = fmod_pos((angle + PI) / TAU, 1.0);
-    let spec = max(0.0, get_smooth_val(norm_ang));
+    let spec = get_smooth_val(norm_ang);
 
     let p = d * 4.5;
     let t = u.idle_time * 0.28;
@@ -921,64 +1184,94 @@ fn render_nebula(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
 
     let col_a = sample_ramp(fmod_pos(norm_ang + warp.x * 0.25, 1.0));
     let col_b = sample_ramp(clamp(cloud, 0.0, 1.0));
-    var rgb = mix(col_a.rgb, col_b.rgb, 0.55) * (0.85 + filament * (0.9 + u.bloom * 0.7));
-    rgb = rgb + vec3<f32>(0.9, 0.95, 1.0) * calc_stardust(uv) * (1.0 - norm_d * 0.6);
+    var rgb = mix(col_a.rgb, col_b.rgb, 0.55) * (0.85 + filament * (0.65 + u.bloom * 0.45));
+    rgb = rgb + vec3<f32>(0.9, 0.95, 1.0) * calc_stardust(pos) * (1.0 - norm_d * 0.6);
 
     let radial_mask = 1.0 - smoothstep(0.45, 1.0, norm_d);
     let energy = clamp(0.35 + spec * 0.7 + u.beat_energy * 0.45, 0.0, 1.0);
     let alpha = smoothstep(0.18, 0.75, filament) * radial_mask * energy * col_a.a;
-    if (alpha < 0.01) {
-        return vec4<f32>(0.0);
-    }
     return vec4<f32>(rgb, alpha);
 }
 
 // -----------------------------------------------------------------------------
-// Style 12: Electric Lightning & Thunder Arcs
+// Style 12: Electric Lightning & Thunder Arcs (integer-hashed connected bolts)
 // -----------------------------------------------------------------------------
 
+fn bolt_segment_noise(x_px: f32, bucket_px: f32, tick: i32, salt: i32) -> vec2<f32> {
+    let bx = x_px / bucket_px;
+    let bi = i32(floor(bx));
+    let bf = fract(bx);
+    let v0 = hash21_i32(vec2<i32>(bi, tick * 131 + salt)) - 0.5;
+    let v1 = hash21_i32(vec2<i32>(bi + 1, tick * 131 + salt)) - 0.5;
+    return vec2<f32>(mix(v0, v1, bf), (v1 - v0) / bucket_px);
+}
+
 fn render_lightning(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
-    let val = max(0.0, get_smooth_val(uv.x));
+    let sampled = sample_smooth_val_and_deriv(uv.x);
+    let val = sampled.x;
+    let dv_dx = sampled.y;
     let color = sample_ramp(uv.x);
     let pos_mode = position_id();
 
-    let hash1 = fract(sin(uv.x * 147.3 + floor(u.idle_time * 24.0)) * 43758.5453) - 0.5;
-    let hash2 = sin(uv.x * 80.0 + u.idle_time * 35.0);
-    let jagged = (hash1 * 28.0 + hash2 * 12.0) * (0.2 + 0.8 * val);
+    let tick1 = i32(floor(u.idle_time * 24.0));
+    let tick2 = i32(floor(u.idle_time * 18.0));
+    let seg1 = bolt_segment_noise(pos.x, 18.0, tick1, 17);
+    let jitter_scale = 0.2 + 0.8 * val;
+    let wave_hf = sin(uv.x * 80.0 + u.idle_time * 35.0);
+    let jagged = (seg1.x * 32.0 + wave_hf * 10.0) * jitter_scale;
+    let djagged_dx = (seg1.y * 32.0 + cos(uv.x * 80.0 + u.idle_time * 35.0) * (800.0 / max(1.0, u.resolution_x))) * jitter_scale;
 
+    let inv_w = 1.0 / max(1.0, u.resolution_x);
     var curve_y: f32;
+    var slope: f32;
     if (pos_mode == 0u) {
         curve_y = val * u.content_height + jagged;
+        slope = dv_dx * u.content_height * inv_w + djagged_dx;
     } else if (pos_mode == 2u) {
         curve_y = u.resolution_y - val * u.content_height - jagged;
+        slope = -(dv_dx * u.content_height * inv_w + djagged_dx);
     } else {
         curve_y = u.resolution_y * 0.5 + jagged;
+        slope = djagged_dx;
     }
 
-    let dist = abs(pos.y - curve_y);
+    let raw_dist = abs(pos.y - curve_y);
+    let dist_core = raw_dist * perp_factor_edge(slope);
+    let dist_aura = raw_dist * perp_factor_bloom(slope);
+
     let lw = u.thickness * 3.0 + 1.0;
-    let core = exp(-dist / lw);
-    let aura = exp(-dist / (14.0 + 18.0 * val)) * (0.6 + 0.4 * sin(u.idle_time * 25.0 + uv.x * 10.0));
+    let core_max = lw * 5.0;
+    let cw = max(0.0, 1.0 - dist_core / core_max);
+    let core = exp(-dist_core / lw) * (cw * cw);
 
-    let branch_hash = fract(sin(uv.x * 215.1 + floor(u.idle_time * 18.0)) * 39142.1) - 0.5;
-    let branch_dist = abs(pos.y - (curve_y + branch_hash * 60.0 * val));
-    let branch = exp(-branch_dist / 2.5) * step(0.4, val) * 0.6;
+    let aura_decay = 14.0 + 18.0 * val;
+    let aura_max = aura_decay * 3.2;
+    let aw = max(0.0, 1.0 - dist_aura / aura_max);
+    let aura = exp(-dist_aura / aura_decay)
+        * (aw * aw)
+        * (0.55 + 0.35 * sin(u.idle_time * 25.0 + uv.x * 10.0))
+        * (0.25 + 0.75 * u.bloom);
 
-    let total_energy = clamp(core * 1.4 + aura * 0.8 + branch, 0.0, 1.0);
-    if (total_energy < 0.01) {
+    let seg_br = bolt_segment_noise(pos.x, 26.0, tick2, 97);
+    let branch_dist = abs(pos.y - (curve_y + seg_br.x * 58.0 * val));
+    let bw = max(0.0, 1.0 - branch_dist / 14.0);
+    let branch = exp(-branch_dist / 2.5) * (bw * bw) * smoothstep(0.35, 0.55, val) * 0.6;
+
+    let total_energy = clamp(core * 1.15 + aura * 0.55 + branch, 0.0, 1.0);
+    if (total_energy <= 0.0005) {
         return vec4<f32>(0.0);
     }
 
-    var electric_rgb = mix(color.rgb, vec3<f32>(0.4, 0.8, 1.0), 0.6);
-    electric_rgb = mix(electric_rgb, vec3<f32>(1.0), core * 0.8);
+    var electric_rgb = mix(color.rgb, vec3<f32>(0.4, 0.8, 1.0), 0.58);
+    electric_rgb = mix(electric_rgb, vec3<f32>(1.0), clamp(core, 0.0, 1.0) * 0.85);
     return vec4<f32>(electric_rgb, total_energy * color.a);
 }
 
 // -----------------------------------------------------------------------------
-// Style 13: 4-Side Screen Perimeter Frame (Fullscreen)
+// Style 13: 4-Side Screen Perimeter Frame (Fullscreen, AA + windowed bloom)
 // -----------------------------------------------------------------------------
 
-fn render_perimeter(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
+fn render_perimeter(pos: vec2<f32>, px: f32) -> vec4<f32> {
     let d_top = pos.y;
     let d_bottom = u.resolution_y - pos.y;
     let d_left = pos.x;
@@ -986,34 +1279,52 @@ fn render_perimeter(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
     let min_edge = min(min(d_top, d_bottom), min(d_left, d_right));
 
     var perim_t: f32;
+    var edge_len: f32;
     if (min_edge == d_top) {
         perim_t = (pos.x / max(1.0, u.resolution_x)) * 0.25;
+        edge_len = u.resolution_x;
     } else if (min_edge == d_right) {
         perim_t = 0.25 + (pos.y / max(1.0, u.resolution_y)) * 0.25;
+        edge_len = u.resolution_y;
     } else if (min_edge == d_bottom) {
         perim_t = 0.50 + ((u.resolution_x - pos.x) / max(1.0, u.resolution_x)) * 0.25;
+        edge_len = u.resolution_x;
     } else {
         perim_t = 0.75 + ((u.resolution_y - pos.y) / max(1.0, u.resolution_y)) * 0.25;
+        edge_len = u.resolution_y;
     }
 
-    let val = max(0.0, get_smooth_val(perim_t));
+    let sampled = sample_smooth_val_and_deriv(perim_t);
+    let val = sampled.x;
     let color = sample_ramp(perim_t);
     let max_depth = u.content_height * 0.45 * val + 4.0;
+    let slope = (u.content_height * 0.45) * sampled.y * (0.25 / max(1.0, edge_len));
+
+    let d_out = min_edge - max_depth;
+    let d_edge = d_out * perp_factor_edge(slope);
+    let d_bloom = d_out * perp_factor_bloom(slope);
     let glow_margin = 28.0 * u.bloom;
 
-    if (min_edge > max_depth + glow_margin) {
+    if (d_bloom > glow_margin && d_edge > 0.5 * px) {
         return vec4<f32>(0.0);
     }
-    if (min_edge > max_depth) {
-        let halo_dist = min_edge - max_depth;
-        let halo = exp(-halo_dist / (7.0 * u.bloom + 0.1)) * u.bloom * 0.95;
-        return vec4<f32>(color.rgb * (1.0 + 0.5 * u.bloom), color.a * halo);
+
+    let body_cov = aa_signed(d_edge, px);
+    var body = vec4<f32>(0.0);
+    if (body_cov > 0.0001) {
+        let norm_y = clamp(min_edge / max(1.0, max_depth), 0.0, 1.0);
+        body = apply_grad(color, norm_y);
+        body = apply_inner_effects(body, max(0.0, -d_edge), perim_t, norm_y, pos, 10.0);
     }
 
-    let norm_y = clamp(min_edge / max(1.0, max_depth), 0.0, 1.0);
-    var out_col = apply_grad(color, norm_y);
-    out_col = apply_inner_effects(out_col, max_depth - min_edge, perim_t, norm_y, uv, 10.0);
-    return out_col;
+    var halo = vec4<f32>(0.0);
+    if (u.bloom > 0.001 && d_bloom < glow_margin) {
+        let edge_alpha = apply_grad(color, 1.0).a;
+        let ha = bloom_falloff(d_bloom, glow_margin, 7.0 * u.bloom + 0.25) * edge_alpha;
+        halo = vec4<f32>(color.rgb * (1.0 + 0.35 * u.bloom), ha);
+    }
+
+    return compose_body_and_halo(body, body_cov, halo);
 }
 
 // -----------------------------------------------------------------------------
@@ -1021,49 +1332,69 @@ fn render_perimeter(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
 // -----------------------------------------------------------------------------
 
 fn render_monitor(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
-    let val = max(0.0, get_smooth_val(uv.x));
+    let sampled = sample_smooth_val_and_deriv(uv.x);
+    let val = sampled.x;
+    let dv_dx = sampled.y;
     let color = sample_ramp(uv.x);
     let pos_mode = position_id();
 
+    let inv_w = 1.0 / max(1.0, u.resolution_x);
     var base_y: f32;
     var curve_y: f32;
+    var slope: f32;
     if (pos_mode == 0u) {
         base_y = 2.0;
         curve_y = val * u.content_height;
+        slope = dv_dx * u.content_height * inv_w;
     } else if (pos_mode == 2u) {
         base_y = u.resolution_y - 2.0;
         curve_y = u.resolution_y - val * u.content_height;
+        slope = -dv_dx * u.content_height * inv_w;
     } else {
         base_y = u.resolution_y * 0.5;
         let osc = sin(uv.x * TAU * 3.0 + u.idle_time * 3.0);
-        curve_y = base_y - (val * 0.7 + val * 0.3 * osc) * u.content_height * 0.48;
+        let dosc_du = cos(uv.x * TAU * 3.0 + u.idle_time * 3.0) * TAU * 3.0;
+        let amp = 0.7 + 0.3 * osc;
+        curve_y = base_y - (val * amp) * u.content_height * 0.48;
+        slope = -(dv_dx * amp + val * 0.3 * dosc_du) * u.content_height * 0.48 * inv_w;
     }
 
-    let d = abs(pos.y - curve_y);
-    let beam_w = u.thickness * 3.2 + 1.0;
-    let core = exp(-d / beam_w);
-    let phosphor = exp(-d / (10.0 + 18.0 * u.bloom)) * (0.45 + 0.55 * u.bloom);
+    let raw_d = abs(pos.y - curve_y);
+    let d_core = raw_d * perp_factor_edge(slope);
+    let d_phos = raw_d * perp_factor_bloom(slope);
 
-    // Subtle CRT horizontal scanline modulation and faint baseline graticule.
+    let beam_w = u.thickness * 3.2 + 1.0;
+    let cw = max(0.0, 1.0 - d_core / (beam_w * 5.0));
+    let core = exp(-d_core / beam_w) * (cw * cw);
+
+    let phos_decay = 10.0 + 18.0 * u.bloom;
+    let phos_max = phos_decay * 3.0;
+    let pw = max(0.0, 1.0 - d_phos / phos_max);
+    let phosphor = exp(-d_phos / phos_decay) * (pw * pw) * (0.28 + 0.35 * u.bloom);
+
     let scanline = 0.86 + 0.14 * sin(pos.y * PI);
-    let baseline = exp(-abs(pos.y - base_y) / 1.4) * 0.22;
+    let base_d = abs(pos.y - base_y);
+    let bw = max(0.0, 1.0 - base_d / 6.0);
+    let baseline = exp(-base_d / 1.4) * (bw * bw) * 0.22;
     let grid_x = step(0.96, fract(uv.x * 16.0)) * baseline * 1.4;
 
-    let energy = clamp(core * 1.15 + phosphor * 0.75 + baseline + grid_x, 0.0, 1.0) * scanline;
-    if (energy < 0.01) {
+    let energy = clamp(core * 1.1 + phosphor * 0.7 + baseline + grid_x, 0.0, 1.0) * scanline;
+    if (energy <= 0.0005) {
         return vec4<f32>(0.0);
     }
 
-    let hot_core = mix(color.rgb, vec3<f32>(1.0, 1.0, 0.96), core * 0.72);
-    return vec4<f32>(hot_core * (1.0 + 0.35 * u.bloom), energy * color.a);
+    let hot_core = mix(color.rgb, vec3<f32>(1.0, 1.0, 0.96), clamp(core, 0.0, 1.0) * 0.72);
+    return vec4<f32>(hot_core * (1.0 + 0.25 * u.bloom), energy * color.a);
 }
 
 // -----------------------------------------------------------------------------
 // Style 15: Horizon — Dual-Layer Synthwave / Water Reflection Wave
 // -----------------------------------------------------------------------------
 
-fn render_horizon(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
-    let val = max(0.0, get_smooth_val(uv.x));
+fn render_horizon(uv: vec2<f32>, pos: vec2<f32>, px: f32) -> vec4<f32> {
+    let sampled = sample_smooth_val_and_deriv(uv.x);
+    let val = sampled.x;
+    let dv_dx = sampled.y;
     let color = sample_ramp(uv.x);
     let pos_mode = position_id();
 
@@ -1086,43 +1417,75 @@ fn render_horizon(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
 
     let glow_margin = 22.0 * u.bloom;
     let dy = pos.y - horizon_y;
+    let inv_w = 1.0 / max(1.0, u.resolution_x);
 
-    // Bright horizon hairline.
-    let line_alpha = exp(-abs(dy) / 1.8) * 0.55 * color.a;
+    // Smoothly windowed horizon hairline.
+    let lw_win = max(0.0, 1.0 - abs(dy) / 8.0);
+    let line_alpha = exp(-abs(dy) / 1.8) * (lw_win * lw_win) * 0.55 * color.a;
     var accum = vec4<f32>(mix(color.rgb, vec3<f32>(1.0), 0.45), line_alpha);
 
     if (dy <= 0.0) {
-        // Upper sky wave.
-        let h_up = val * upper_span;
-        let dist_up = -dy;
-        let d_out = dist_up - h_up;
-        if (d_out <= glow_margin) {
-            if (d_out > 0.0) {
-                let halo = exp(-d_out / (6.5 * u.bloom + 0.1)) * u.bloom * 0.9;
-                accum = blend_over(accum, vec4<f32>(color.rgb * (1.0 + 0.5 * u.bloom), color.a * halo));
-            } else {
-                let norm_y = clamp(dist_up / max(1.0, h_up), 0.0, 1.0);
-                var sky = apply_grad(color, norm_y);
-                sky = apply_inner_effects(sky, -d_out, uv.x, norm_y, uv, 9.0);
-                accum = blend_over(accum, sky);
+        let amp_mask = smoothstep(0.0005, 0.005, val);
+        if (amp_mask > 0.0001) {
+            let h_up = val * upper_span;
+            let dist_up = -dy;
+            let slope = dv_dx * upper_span * inv_w;
+            let d_out = dist_up - h_up;
+            let d_edge = d_out * perp_factor_edge(slope);
+            let d_bloom = d_out * perp_factor_bloom(slope);
+
+            if (d_bloom < glow_margin || d_edge <= 0.5 * px) {
+                let body_cov = aa_signed(d_edge, px) * amp_mask;
+                var sky = vec4<f32>(0.0);
+                if (body_cov > 0.0001) {
+                    let norm_y = clamp(dist_up / max(1.0, h_up), 0.0, 1.0);
+                    sky = apply_grad(color, norm_y);
+                    sky = apply_inner_effects(sky, max(0.0, -d_edge), uv.x, norm_y, pos, 9.0);
+                }
+                var halo = vec4<f32>(0.0);
+                if (u.bloom > 0.001 && d_bloom < glow_margin) {
+                    let edge_alpha = apply_grad(color, 1.0).a;
+                    let amp_bloom = smoothstep(0.002, 0.03, val);
+                    let ha = bloom_falloff(d_bloom, glow_margin, 6.5 * u.bloom + 0.25) * edge_alpha * amp_bloom;
+                    halo = vec4<f32>(color.rgb * (1.0 + 0.35 * u.bloom), ha);
+                }
+                accum = blend_over(accum, compose_body_and_halo(sky, body_cov, halo));
             }
         }
     } else {
-        // Lower shimmering water reflection with horizontal ripple bands.
         let ripple = sin(dy * 0.65 - u.idle_time * 4.2 + uv.x * 18.0) * 0.012;
-        let refl_val = max(0.0, get_smooth_val(clamp(uv.x + ripple, 0.0, 1.0)));
-        let h_down = refl_val * lower_span;
-        let d_out = dy - h_down;
-        let band_mask = smoothstep(0.15, 0.55, sin(dy * 0.85 - u.idle_time * 3.0) * 0.5 + 0.5);
-        if (d_out <= glow_margin * 0.6) {
-            if (d_out > 0.0) {
-                let halo = exp(-d_out / (5.0 * u.bloom + 0.1)) * u.bloom * 0.45 * band_mask;
-                accum = blend_over(accum, vec4<f32>(color.rgb, color.a * halo));
-            } else {
-                let norm_y = clamp(dy / max(1.0, h_down), 0.0, 1.0);
-                let refl_alpha = (1.0 - norm_y * 0.72) * (0.42 + 0.32 * band_mask) * color.a;
-                let refl_rgb = mix(color.rgb, sample_ramp(1.0 - uv.x).rgb, 0.25);
-                accum = blend_over(accum, vec4<f32>(refl_rgb, refl_alpha));
+        let refl_sampled = sample_smooth_val_and_deriv(clamp(uv.x + ripple, 0.0, 1.0));
+        let refl_val = refl_sampled.x;
+        let amp_mask = smoothstep(0.0005, 0.005, refl_val);
+        if (amp_mask > 0.0001) {
+            let h_down = refl_val * lower_span;
+            let slope = refl_sampled.y * lower_span * inv_w;
+            let d_out = dy - h_down;
+            let d_edge = d_out * perp_factor_edge(slope);
+            let d_bloom = d_out * perp_factor_bloom(slope);
+            let refl_margin = glow_margin * 0.65;
+            let band_mask = smoothstep(0.15, 0.55, sin(dy * 0.85 - u.idle_time * 3.0) * 0.5 + 0.5);
+
+            if (d_bloom < refl_margin || d_edge <= 0.5 * px) {
+                let body_cov = aa_signed(d_edge, px) * amp_mask;
+                var refl_body = vec4<f32>(0.0);
+                if (body_cov > 0.0001) {
+                    let norm_y = clamp(dy / max(1.0, h_down), 0.0, 1.0);
+                    let refl_alpha = (1.0 - norm_y * 0.72) * (0.42 + 0.32 * band_mask) * color.a;
+                    let refl_rgb = mix(color.rgb, sample_ramp(1.0 - uv.x).rgb, 0.25);
+                    refl_body = vec4<f32>(refl_rgb, refl_alpha);
+                }
+                var halo = vec4<f32>(0.0);
+                if (u.bloom > 0.001 && d_bloom < refl_margin) {
+                    let amp_bloom = smoothstep(0.002, 0.03, refl_val);
+                    let ha = bloom_falloff(d_bloom, refl_margin, 5.0 * u.bloom + 0.25)
+                        * color.a
+                        * 0.55
+                        * band_mask
+                        * amp_bloom;
+                    halo = vec4<f32>(color.rgb, ha);
+                }
+                accum = blend_over(accum, compose_body_and_halo(refl_body, body_cov, halo));
             }
         }
     }
@@ -1150,16 +1513,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         case 8u: { out = render_aurora(in.uv, pos); }
         case 9u: { out = render_psychedelic(pos); }
         case 10u: { out = render_kaleidoscope(pos); }
-        case 11u: { out = render_nebula(in.uv, pos); }
+        case 11u: { out = render_nebula(pos); }
         case 12u: { out = render_lightning(in.uv, pos); }
-        case 13u: { out = render_perimeter(in.uv, pos); }
+        case 13u: { out = render_perimeter(pos, px); }
         case 14u: { out = render_monitor(in.uv, pos); }
-        case 15u: { out = render_horizon(in.uv, pos); }
+        case 15u: { out = render_horizon(in.uv, pos, px); }
         default: { out = render_bars(in.uv, pos, px); }
     }
 
-    if (out.a <= 0.0005) {
-        return vec4<f32>(0.0);
-    }
     return finalize(out);
 }

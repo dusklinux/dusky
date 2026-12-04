@@ -4,18 +4,20 @@
 //!
 //! Startup & shutdown ordering invariant:
 //! 1. Acquire exclusive `InstanceLock` (`$XDG_RUNTIME_DIR/dusky_waves.lock`, inode retained).
-//! 2. Pin compositor GPU drivers on the main thread (`gpu::optimize_environment`).
-//! 3. Bind `IpcServer` (`$XDG_RUNTIME_DIR/dusky_waves.sock`, safely replacing any stale socket
+//! 2. Connect Wayland (pure single-threaded Unix socket + one-shot `zwp_linux_dmabuf_v1`
+//!    feedback discovery of the compositor's primary GPU `dev_t`).
+//! 3. Pin compositor GPU drivers strictly on the main thread (`gpu::optimize_environment`).
+//! 4. Bind `IpcServer` (`$XDG_RUNTIME_DIR/dusky_waves.sock`, safely replacing any stale socket
 //!    because this process holds `InstanceLock`).
-//! 4. Connect Wayland, bootstrap config/colors, register `calloop` sources, and start Cava.
-//! 5. On shutdown: stop & reap Cava -> unregister/close all `calloop` sources -> tear down
+//! 5. Bootstrap config/colors, register `calloop` sources, reconcile surfaces, and start Cava.
+//! 6. On shutdown: stop & reap Cava -> unregister/close all `calloop` sources -> tear down
 //!    Wayland/GPU surfaces strictly before closing display -> unlink owned IPC socket ->
 //!    release `InstanceLock` last.
 
-use crate::audio::{AudioReadEvent, AudioStartError, CavaManager};
+use crate::audio::{AudioReadEvent, AudioStartError, CavaManager, reap_exited_children};
 use crate::config::{
-    Config, DEFAULT_LAYER_NAMESPACE, LoadJsonError, config_file, legacy_config_file,
-    load_json_object, load_or_bootstrap_config,
+    Config, DEFAULT_LAYER_NAMESPACE, LoadJsonError, config_file, load_json_object,
+    load_or_bootstrap_config,
 };
 use crate::dsp::DspState;
 use crate::gpu;
@@ -33,6 +35,10 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::ptr;
 use std::time::{Duration, Instant};
+
+/// Upper bound on VSync phase tolerance so early compositor `frame_done` callbacks
+/// present immediately instead of missing the repaint deadline via a short `timerfd` defer.
+const MAX_VSYNC_PHASE_TOLERANCE: Duration = Duration::from_micros(1_500);
 
 /// Runtime configuration options passed from CLI parsing into [`Daemon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,8 +270,8 @@ struct DaemonState {
     cava_pipe_token: Option<RegistrationToken>,
 
     overlay: bool,
-    last_render_time: Option<Instant>,
-    last_dsp_time: Instant,
+    last_dsp_time: Option<Instant>,
+    dsp_force_step: bool,
     frame_timer_armed: bool,
     shutting_down: bool,
 }
@@ -429,13 +435,17 @@ impl DaemonState {
 
     fn execute_reload(&mut self, reload_config: bool, reload_colors: bool) {
         let old_config = self.config.clone();
-        let mut visual_dirty = false;
+        let mut config_changed = false;
+        let mut colors_changed = false;
 
         if reload_config {
             match load_json_object(&self.config_path) {
                 Ok(map) => {
-                    self.config = Config::from_map(&map);
-                    visual_dirty = true;
+                    let parsed = Config::from_map(&map);
+                    if parsed != self.config {
+                        self.config = parsed;
+                        config_changed = true;
+                    }
                 }
                 Err(LoadJsonError::NotFound) => {
                     // Preserve active in-memory settings across transient file absence.
@@ -447,13 +457,14 @@ impl DaemonState {
         }
 
         if reload_colors && self.theme.reload_if_changed() {
-            visual_dirty = true;
+            colors_changed = true;
         }
 
-        if reload_config && self.config != old_config {
+        if config_changed {
             self.apply_config_transition(&old_config);
-        } else if visual_dirty {
+        } else if colors_changed {
             self.dsp.mark_dirty();
+            self.dsp_force_step = true;
             self.wayland.on_visual_change();
             self.maybe_render_or_arm();
         }
@@ -473,12 +484,15 @@ impl DaemonState {
         if old.enabled != new.enabled {
             if new.enabled {
                 self.dsp.mark_dirty();
+                self.dsp_force_step = true;
+                self.last_dsp_time = None;
                 self.wayland.reconcile(&new, self.overlay);
                 self.start_cava();
                 self.maybe_render_or_arm();
             } else {
                 self.stop_cava();
                 self.disarm_frame_timer();
+                self.last_dsp_time = None;
                 self.wayland.reconcile(&new, self.overlay);
             }
             return;
@@ -500,6 +514,7 @@ impl DaemonState {
         }
 
         self.dsp.mark_dirty();
+        self.dsp_force_step = true;
         self.wayland.on_visual_change();
         self.maybe_render_or_arm();
     }
@@ -508,10 +523,12 @@ impl DaemonState {
         if events.outputs_changed || events.surface_closed {
             self.wayland.reconcile(&self.config, self.overlay);
             self.dsp.mark_dirty();
+            self.dsp_force_step = true;
             self.wayland.on_visual_change();
         }
         if events.surfaces_configured {
             self.dsp.mark_dirty();
+            self.dsp_force_step = true;
             self.wayland.on_visual_change();
         }
         if events.outputs_changed
@@ -532,11 +549,20 @@ impl DaemonState {
         }
         if batch.child_exited {
             self.on_cava_sigchld();
+            if reap_exited_children(self.cava.pid()) {
+                self.cava.clear_reaped_child();
+                if let Some(token) = self.cava_pipe_token.take() {
+                    self.loop_handle.remove(token);
+                }
+                self.finish_cava_disconnect();
+            }
         }
         if batch.reload {
             self.debouncer.clear();
             self.debounce_timer.disarm();
+            self.wayland.invalidate_blur_cache();
             self.execute_reload(true, true);
+            self.wayland.sync_blur_rule(self.config.glass_blur);
         }
     }
 
@@ -550,10 +576,6 @@ impl DaemonState {
     }
 
     /// Executes IPC commands synchronously before the socket writes its `ok`/`err` reply.
-    ///
-    /// Note on overlay persistence: `overlay` is a runtime layer-mode toggle (`Layer::Top` vs
-    /// `Layer::Bottom`) preserved in daemon memory across reloads and monitor hotplugs, while
-    /// `enabled` persists atomically to `config.json` without clobbering un-debounced edits.
     fn handle_ipc_command(&mut self, cmd: IpcCommand) -> IpcResponse {
         match cmd {
             IpcCommand::Toggle => self.apply_enabled_command(None),
@@ -562,6 +584,7 @@ impl DaemonState {
             IpcCommand::Overlay => {
                 self.overlay = !self.overlay;
                 self.dsp.mark_dirty();
+                self.dsp_force_step = true;
                 self.wayland.on_visual_change();
                 if self.config.enabled {
                     self.wayland.reconcile(&self.config, self.overlay);
@@ -572,7 +595,9 @@ impl DaemonState {
             IpcCommand::Reload => {
                 self.debouncer.clear();
                 self.debounce_timer.disarm();
+                self.wayland.invalidate_blur_cache();
                 self.execute_reload(true, true);
+                self.wayland.sync_blur_rule(self.config.glass_blur);
                 IpcResponse::ok()
             }
             IpcCommand::Status => {
@@ -580,6 +605,7 @@ impl DaemonState {
                     &self.config,
                     self.overlay,
                     self.wayland.renderer_kind(&self.config).as_str(),
+                    self.wayland.gpu_adapter_name().map(ToString::to_string),
                     self.wayland.active_output_names(),
                     self.cava.is_running(),
                 );
@@ -627,7 +653,7 @@ impl DaemonState {
                             AudioReadEvent::Data(outcome) => {
                                 if outcome.active {
                                     state.dsp.mark_dirty();
-                                    state.wayland.on_visual_change();
+                                    state.wayland.on_audio_activity();
                                     state.maybe_render_or_arm();
                                 }
                                 Ok(PostAction::Continue)
@@ -709,7 +735,7 @@ impl DaemonState {
     }
 
     // -------------------------------------------------------------------------
-    // Dual-gated frame pacing (wl_surface.frame() + timerfd at Config::fps)
+    // Per-surface VSync-tolerant frame pacing (wl_surface.frame() + timerfd)
     // -------------------------------------------------------------------------
 
     fn on_frame_timer(&mut self) {
@@ -723,65 +749,87 @@ impl DaemonState {
             self.frame_timer.disarm();
             self.frame_timer_armed = false;
         }
-        self.last_render_time = None;
     }
 
-    fn needs_render(&self) -> bool {
-        if !self.config.enabled || !self.wayland.has_active_surfaces() {
-            return false;
-        }
-        self.dsp.should_tick(self.cava.target_data(), &self.config)
-            || !self.wayland.all_idle_cleared()
-    }
-
-    /// Renders immediately when at least one configured surface is ready and the configured
-    /// frame interval has elapsed; otherwise arms the `timerfd` for the exact remaining time
-    /// or disarms completely when idle or waiting on compositor `frame_done` callbacks.
+    /// Renders immediately onto every ready surface whose frame interval (within VSync
+    /// phase tolerance) has elapsed; steps DSP at most once per tick; arms `timerfd`
+    /// strictly for ready-but-not-yet-due surfaces and disarms completely when idle or
+    /// waiting on compositor `frame_done` / `wl_buffer::Release` callbacks.
     fn maybe_render_or_arm(&mut self) {
-        if !self.needs_render() {
+        if !self.config.enabled || !self.wayland.has_active_surfaces() {
             self.disarm_frame_timer();
+            self.last_dsp_time = None;
             return;
         }
 
-        if !self.wayland.has_ready_surface() {
-            // Compositor holds frame callbacks (e.g. DPMS-off or VSync wait): sleep at 0% CPU
-            // until `frame_done` or `surfaces_configured` arrives.
-            if self.frame_timer_armed {
-                self.frame_timer.disarm();
-                self.frame_timer_armed = false;
-            }
+        let needs_dsp = self.dsp.should_tick(self.cava.target_data(), &self.config);
+        if !needs_dsp && self.wayland.all_idle_cleared() {
+            self.disarm_frame_timer();
+            self.last_dsp_time = None;
             return;
         }
 
         let now = Instant::now();
         let interval = frame_interval_for_fps(self.config.fps);
+        let phase_tolerance = (interval / 4).min(MAX_VSYNC_PHASE_TOLERANCE);
 
-        if let Some(last) = self.last_render_time {
-            let elapsed = now.saturating_duration_since(last);
-            if elapsed < interval {
-                self.arm_frame_timer(interval - elapsed);
-                return;
-            }
-        }
-
-        let dt = now
-            .saturating_duration_since(self.last_dsp_time)
-            .as_secs_f32();
-        self.last_dsp_time = now;
-
-        let frame = self.dsp.step(self.cava.target_data(), &self.config, dt);
-        let report = self
+        let probe = self
             .wayland
-            .render_ready(&self.config, self.theme.colors(), frame.as_ref());
-        self.last_render_time = Some(now);
-
-        if report.all_idle_cleared && !self.dsp.should_tick(self.cava.target_data(), &self.config) {
-            self.disarm_frame_timer();
+            .probe_pacing(now, interval, phase_tolerance, needs_dsp);
+        if probe.due_count == 0 {
+            if let Some(delay) = probe.next_ready_delay {
+                self.arm_frame_timer(delay);
+            } else {
+                // Every surface is waiting on frame_done or wl_buffer::Release: sleep at 0% CPU.
+                self.disarm_frame_timer();
+            }
             return;
         }
 
-        if self.wayland.has_ready_surface() || self.needs_render() {
+        let should_step_dsp = self.dsp_force_step
+            || self.last_dsp_time.is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= interval / 2
+            })
+            || (needs_dsp && self.dsp.current_frame().is_none());
+
+        if should_step_dsp {
+            let dt = match self.last_dsp_time {
+                Some(prev) => now.saturating_duration_since(prev).as_secs_f32(),
+                // Waking from idle settlement: advance by a single nominal frame step.
+                None => interval.as_secs_f32(),
+            };
+            self.last_dsp_time = Some(now);
+            self.dsp_force_step = false;
+            let _ = self.dsp.step(self.cava.target_data(), &self.config, dt);
+        }
+
+        let frame = self.dsp.current_frame();
+        let report = self.wayland.render_due(
+            &self.config,
+            self.theme.colors(),
+            frame.as_ref(),
+            now,
+            interval,
+            phase_tolerance,
+        );
+
+        let still_ticking = self.dsp.should_tick(self.cava.target_data(), &self.config);
+        if report.all_idle_cleared && !still_ticking {
+            self.disarm_frame_timer();
+            self.last_dsp_time = None;
+            return;
+        }
+
+        let post_probe =
+            self.wayland
+                .probe_pacing(now, interval, phase_tolerance, still_ticking);
+        if let Some(delay) = post_probe.next_ready_delay {
+            self.arm_frame_timer(delay);
+        } else if post_probe.due_count > 0 {
             self.arm_frame_timer(interval);
+        } else {
+            // All surfaces are now awaiting compositor frame_done / wl_buffer::Release.
+            self.disarm_frame_timer();
         }
     }
 
@@ -836,7 +884,7 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    /// Initializes all daemon subsystems in safe lock/socket/GPU/Wayland order.
+    /// Initializes all daemon subsystems in safe lock -> Wayland -> GPU -> IPC order.
     pub fn new(options: DaemonOptions) -> Result<Self, String> {
         // Ignore SIGPIPE so closed client sockets or Cava pipes return EPIPE cleanly.
         unsafe {
@@ -851,21 +899,21 @@ impl Daemon {
             }
         };
 
-        // 2. Pin primary GPU drivers strictly on the main thread before GPU/Wayland/Cava init.
-        gpu::optimize_environment();
-
-        // 3. Bind control Unix socket (safe to replace any stale socket now that lock is held).
-        let ipc_server = IpcServer::bind_default()?;
-
-        // 4. Load or migrate configuration and Matugen colors.
-        let cfg_path = config_file();
-        let legacy_path = legacy_config_file();
-        let config = load_or_bootstrap_config(&cfg_path, Some(&legacy_path));
-        let theme = ThemeLoader::new();
-
-        // 5. Connect to Wayland compositor and discover outputs.
+        // 2. Connect to Wayland compositor (single-threaded Unix socket) and read outputs
+        //    plus optional one-shot zwp_linux_dmabuf_v1 main_device feedback.
         let (wayland, wayland_reg) =
             WaylandManager::connect(options.namespace, options.apply_hyprland_rules)?;
+
+        // 3. Pin primary GPU drivers strictly on the main thread before graphics or child init.
+        gpu::optimize_environment(wayland.main_device_dev_t());
+
+        // 4. Bind control Unix socket (safe to replace any stale socket now that lock is held).
+        let ipc_server = IpcServer::bind_default()?;
+
+        // 5. Load or bootstrap configuration and Matugen colors.
+        let cfg_path = config_file();
+        let config = load_or_bootstrap_config(&cfg_path);
+        let theme = ThemeLoader::new();
 
         // 6. Initialize Linux inotify, signalfd, and monotonic timerfds.
         let watcher = DirWatcher::new_default()?;
@@ -911,8 +959,8 @@ impl Daemon {
             watch_retry_token: None,
             cava_pipe_token: None,
             overlay: false,
-            last_render_time: None,
-            last_dsp_time: Instant::now(),
+            last_dsp_time: None,
+            dsp_force_step: true,
             frame_timer_armed: false,
             shutting_down: false,
         };
@@ -964,6 +1012,7 @@ pub fn build_status_snapshot(
     config: &Config,
     overlay: bool,
     renderer: &str,
+    gpu_adapter: Option<String>,
     outputs: Vec<String>,
     cava_running: bool,
 ) -> StatusSnapshot {
@@ -975,6 +1024,7 @@ pub fn build_status_snapshot(
         bars: config.bars,
         fps: config.fps,
         renderer: renderer.to_string(),
+        gpu_adapter,
         outputs,
         cava_running,
     }
@@ -1035,6 +1085,7 @@ mod tests {
             &cfg,
             true,
             "wgpu-vulkan",
+            Some("Intel(R) Iris(R) Xe Graphics".into()),
             vec!["DP-1".into(), "HDMI-A-1".into()],
             true,
         );
@@ -1043,6 +1094,10 @@ mod tests {
         assert_eq!(parsed, snap);
         assert!(parsed.overlay);
         assert_eq!(parsed.renderer, "wgpu-vulkan");
+        assert_eq!(
+            parsed.gpu_adapter.as_deref(),
+            Some("Intel(R) Iris(R) Xe Graphics")
+        );
         assert_eq!(parsed.outputs.len(), 2);
     }
 }

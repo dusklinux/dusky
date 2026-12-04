@@ -1,9 +1,5 @@
 //! Shared rendering types, WGSL uniform buffer layout (exact 2,208 bytes),
 //! fade-alpha parity helpers, and GPU/software backend routing.
-//!
-//! Immediate sibling submodules emitted in Parts 3b and 3c:
-//! - `gpu_renderer` (Part 3b): shared `wgpu` 27 Vulkan/EGL context & per-output surfaces
-//! - `sw_renderer` (Part 3c): `tiny-skia` -> `wl_shm` ARGB8888 CPU fallback renderer
 
 pub mod gpu_renderer;
 pub mod sw_renderer;
@@ -44,7 +40,7 @@ impl RendererKind {
 /// Outcome of presenting a single output surface frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderOutcome {
-    /// Frame was submitted cleanly (or skipped because dimensions were zero).
+    /// Frame was submitted cleanly (or skipped because dimensions were zero or transient timeout).
     Presented,
     /// Unrecoverable GPU error occurred; caller should switch all outputs to software fallback.
     FallbackToSoftware,
@@ -62,7 +58,7 @@ pub struct SurfaceDimensions {
 }
 
 impl SurfaceDimensions {
-    /// Builds validated surface dimensions from logical size, scale factor, and content height.
+    /// Builds validated surface dimensions from logical size, floating scale factor, and content height.
     pub fn new(logical_w: u32, logical_h: u32, scale_factor: f32, content_height: f32) -> Self {
         let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
@@ -87,6 +83,34 @@ impl SurfaceDimensions {
             content_height: ch,
         }
     }
+
+    /// Builds validated surface dimensions using the exact `wp_fractional_scale_v1`
+    /// integer rounding formula: `floor((logical * scale_120 + 60) / 120)`.
+    pub fn from_fractional_scale_120(
+        logical_w: u32,
+        logical_h: u32,
+        scale_120: u32,
+        content_height: f32,
+    ) -> Self {
+        let s120 = scale_120.max(1);
+        let lw = logical_w.max(1);
+        let lh = logical_h.max(1);
+        let pw = ((u64::from(lw) * u64::from(s120) + 60) / 120).max(1) as u32;
+        let ph = ((u64::from(lh) * u64::from(s120) + 60) / 120).max(1) as u32;
+        let ch = if content_height.is_finite() && content_height > 0.0 {
+            content_height.min(lh as f32)
+        } else {
+            lh as f32
+        };
+        Self {
+            logical_w: lw,
+            logical_h: lh,
+            physical_w: pw,
+            physical_h: ph,
+            scale_factor: s120 as f32 / 120.0,
+            content_height: ch,
+        }
+    }
 }
 
 /// Packed bitfield encoding position, fade direction, boolean flags, and ramp length
@@ -97,6 +121,7 @@ pub const fn pack_modes(
     shape_rounded: bool,
     peak_caps: bool,
     premultiply_alpha: bool,
+    linearize_srgb: bool,
     ramp_len: u32,
 ) -> u32 {
     let pos_bits = position.shader_id() & 0xF;
@@ -104,8 +129,9 @@ pub const fn pack_modes(
     let rounded_bit = if shape_rounded { 1u32 << 8 } else { 0 };
     let peak_bit = if peak_caps { 1u32 << 9 } else { 0 };
     let premul_bit = if premultiply_alpha { 1u32 << 10 } else { 0 };
+    let srgb_bit = if linearize_srgb { 1u32 << 11 } else { 0 };
     let ramp_bits = (ramp_len & 0xFF) << 16;
-    pos_bits | fade_bits | rounded_bit | peak_bit | premul_bit | ramp_bits
+    pos_bits | fade_bits | rounded_bit | peak_bit | premul_bit | srgb_bit | ramp_bits
 }
 
 /// GPU uniform buffer uploaded once per output per frame (`2,208` bytes, 16-byte aligned).
@@ -145,6 +171,7 @@ impl VisualizerUniforms {
         frame: &DspFrame<'_>,
         dims: SurfaceDimensions,
         premultiply_alpha: bool,
+        linearize_srgb: bool,
     ) -> Self {
         let mut data = [[0.0_f32; 4]; PACKED_SPECTRUM_VECS];
         let mut peaks = [[0.0_f32; 4]; PACKED_SPECTRUM_VECS];
@@ -169,6 +196,7 @@ impl VisualizerUniforms {
                 config.shape_rounded,
                 config.peak_caps,
                 premultiply_alpha,
+                linearize_srgb,
                 RAMP_LEN as u32,
             ),
             thickness: config.thickness,
@@ -267,8 +295,8 @@ mod tests {
             idle_time: 12.5,
             beat_energy: 0.42,
         };
-        let dims = SurfaceDimensions::new(1920, 540, 1.5, 480.0);
-        let u = VisualizerUniforms::from_frame(&cfg, &colors, &frame, dims, true);
+        let dims = SurfaceDimensions::from_fractional_scale_120(1920, 540, 180, 480.0);
+        let u = VisualizerUniforms::from_frame(&cfg, &colors, &frame, dims, true, true);
 
         assert_eq!(u.packed_modes & 0xF, Position::Bottom.shader_id());
         assert_eq!(
@@ -278,6 +306,7 @@ mod tests {
         assert_ne!(u.packed_modes & (1 << 8), 0);
         assert_ne!(u.packed_modes & (1 << 9), 0);
         assert_ne!(u.packed_modes & (1 << 10), 0);
+        assert_ne!(u.packed_modes & (1 << 11), 0);
         assert_eq!((u.packed_modes >> 16) & 0xFF, RAMP_LEN as u32);
 
         for i in 0..20 {
@@ -288,6 +317,9 @@ mod tests {
         assert_eq!(u.peaks[5][0], 0.0);
         assert_eq!(dims.physical_w, 2880);
         assert_eq!(dims.physical_h, 810);
+
+        let odd = SurfaceDimensions::from_fractional_scale_120(100, 100, 150, 80.0);
+        assert_eq!((odd.physical_w, odd.physical_h), (125, 125));
     }
 
     #[test]

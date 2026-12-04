@@ -1,10 +1,11 @@
 //! Pure-Rust `tiny-skia` 0.12 CPU software fallback renderer outputting premultiplied
 //! little-endian ARGB8888 (`[B, G, R, A]`) buffers directly for Wayland `wl_shm`.
 //!
-//! All `Pixmap`, `PathBuilder`, and curve scratch buffers are owned by [`SwRenderer`]
-//! and reused across frames so steady-state rendering performs zero heap allocations.
+//! All `Pixmap`, `PathBuilder`, monotone Hermite tangent buffers, and per-column
+//! shading caches are owned by [`SwRenderer`] and reused across frames so steady-state
+//! rendering performs zero heap allocations.
 
-use crate::config::{Config, MAX_BARS, Position, Style};
+use crate::config::{Config, FadeDirection, MAX_BARS, Position, Style};
 use crate::dsp::DspFrame;
 use crate::render::{SurfaceDimensions, apply_fade_alpha};
 use crate::theme::{Colors, RAMP_LEN, interpolate_ramp};
@@ -50,13 +51,16 @@ impl PathScratch {
     }
 }
 
-/// Reusable per-renderer geometric scratch storage (pre-sized to [`MAX_BARS`]).
+/// Reusable per-renderer geometric and per-column shading scratch storage.
 struct SwScratch {
     path: PathScratch,
     points: Vec<(f32, f32)>,
     points2: Vec<(f32, f32)>,
+    tangents: Vec<f32>,
     bar_colors: Vec<[f32; 4]>,
     bar_heights: Vec<f32>,
+    col_heights: Vec<f32>,
+    col_colors: Vec<[f32; 4]>,
 }
 
 impl SwScratch {
@@ -65,8 +69,18 @@ impl SwScratch {
             path: PathScratch::new(),
             points: Vec::with_capacity(MAX_BARS + 2),
             points2: Vec::with_capacity(MAX_BARS + 2),
+            tangents: Vec::with_capacity(MAX_BARS + 2),
             bar_colors: Vec::with_capacity(MAX_BARS),
             bar_heights: Vec::with_capacity(MAX_BARS),
+            col_heights: Vec::new(),
+            col_colors: Vec::new(),
+        }
+    }
+
+    fn ensure_columns(&mut self, physical_w: usize) {
+        if self.col_heights.len() != physical_w {
+            self.col_heights.resize(physical_w, 0.0);
+            self.col_colors.resize(physical_w, [0.0; 4]);
         }
     }
 }
@@ -88,7 +102,7 @@ impl SwRenderer {
         }
     }
 
-    /// Ensures internal color and alpha-mask pixmaps match `(physical_w, physical_h)`.
+    /// Ensures internal color/mask pixmaps and per-column caches match `(physical_w, physical_h)`.
     pub fn ensure_size(&mut self, dims: SurfaceDimensions) -> Result<(), String> {
         let w = dims.physical_w.max(1);
         let h = dims.physical_h.max(1);
@@ -103,6 +117,7 @@ impl SwRenderer {
                 .ok_or_else(|| format!("Failed allocating software mask pixmap ({w}x{h})"))?;
             self.pixmap = Some(pm);
             self.mask_pixmap = Some(mask);
+            self.scratch.ensure_columns(w as usize);
         }
         Ok(())
     }
@@ -184,7 +199,7 @@ impl SwRenderer {
             Style::Dots => render_dots(pixmap, scratch, &ctx),
             Style::Wave => render_wave(pixmap, mask_pixmap, scratch, &ctx),
             Style::Line => render_line(pixmap, scratch, &ctx),
-            Style::Radial => render_radial(pixmap, scratch, &ctx),
+            Style::Radial => render_radial(pixmap, mask_pixmap, scratch, &ctx),
             Style::Circle => render_circle(pixmap, mask_pixmap, scratch, &ctx),
             Style::Spectrum => render_spectrum(pixmap, scratch, &ctx),
             Style::Aurora => render_aurora(pixmap, scratch, &ctx),
@@ -192,7 +207,7 @@ impl SwRenderer {
             Style::Kaleidoscope => render_kaleidoscope(pixmap, scratch, &ctx),
             Style::Nebula => render_nebula(pixmap, scratch, &ctx),
             Style::Lightning => render_lightning(pixmap, scratch, &ctx),
-            Style::Perimeter => render_perimeter(pixmap, scratch, &ctx),
+            Style::Perimeter => render_perimeter(pixmap, mask_pixmap, scratch, &ctx),
             Style::Monitor => render_monitor(pixmap, scratch, &ctx),
             Style::Horizon => render_horizon(pixmap, mask_pixmap, scratch, &ctx),
         }
@@ -258,6 +273,12 @@ impl<'a> DrawCtx<'a> {
     }
 
     #[inline]
+    fn val_clamped(&self, i: isize) -> f32 {
+        let idx = i.clamp(0, (self.bars.saturating_sub(1)) as isize) as usize;
+        self.val(idx)
+    }
+
+    #[inline]
     fn peak(&self, i: usize) -> f32 {
         self.frame
             .peaks
@@ -277,6 +298,145 @@ impl<'a> DrawCtx<'a> {
             Position::Center => self.logical_h() * 0.5 - val * ch * 0.5,
         }
     }
+
+    #[inline]
+    fn has_fade(&self) -> bool {
+        self.config.fade_direction != FadeDirection::Solid && self.config.fade_amount > 0.0
+    }
+}
+
+/// Fritsch-Carlson / Brodlie harmonic-mean tangent guaranteeing monotone cubic Hermite splines
+/// on uniform grids without negative undershoot kinks or `> 1.0` overshoot.
+#[inline]
+fn hermite_tangent(da: f32, db: f32) -> f32 {
+    if da * db <= 0.0 {
+        0.0
+    } else {
+        (2.0 * da * db) / (da + db)
+    }
+}
+
+/// Samples a monotone cubic Hermite spline across `[0, bars - 1]` matching `shader.wgsl`.
+#[inline]
+fn sample_hermite_linear(ctx: &DrawCtx<'_>, x_norm: f32) -> f32 {
+    let n = ctx.bars;
+    if n <= 1 {
+        return ctx.val(0);
+    }
+    let f_idx = x_norm.clamp(0.0, 1.0) * (n - 1) as f32;
+    let i = f_idx.floor() as isize;
+    let t = f_idx - i as f32;
+
+    let y0 = ctx.val_clamped(i - 1);
+    let y1 = ctx.val_clamped(i);
+    let y2 = ctx.val_clamped(i + 1);
+    let y3 = ctx.val_clamped(i + 2);
+
+    let m1 = hermite_tangent(y1 - y0, y2 - y1);
+    let m2 = hermite_tangent(y2 - y1, y3 - y2);
+
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    (h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2).clamp(0.0, 1.0)
+}
+
+/// Populates per-node Fritsch-Carlson Y tangents for a uniformly spaced polyline in `points`.
+fn compute_polyline_tangents(points: &[(f32, f32)], tangents: &mut Vec<f32>) {
+    tangents.clear();
+    let n = points.len();
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        tangents.push(0.0);
+        return;
+    }
+    for i in 0..n {
+        let y_prev = points[i.saturating_sub(1)].1;
+        let y_curr = points[i].1;
+        let y_next = points[(i + 1).min(n - 1)].1;
+        tangents.push(hermite_tangent(y_curr - y_prev, y_next - y_curr));
+    }
+}
+
+/// Appends exact monotone cubic Hermite segments converted to cubic Beziers
+/// (`P1 = p_i + m_i / 3`, `P2 = p_{i+1} - m_{i+1} / 3`) onto `pb` starting after `points[0]`.
+fn push_hermite_segments(pb: &mut PathBuilder, points: &[(f32, f32)], tangents: &[f32]) {
+    for i in 0..points.len().saturating_sub(1) {
+        let p0 = points[i];
+        let p1 = points[i + 1];
+        let dx_third = (p1.0 - p0.0) / 3.0;
+        let c1y = p0.1 + tangents[i] / 3.0;
+        let c2y = p1.1 - tangents[i + 1] / 3.0;
+        pb.cubic_to(p0.0 + dx_third, c1y, p1.0 - dx_third, c2y, p1.0, p1.1);
+    }
+}
+
+/// Appends the exact reversed vertically mirrored Hermite spline (`y' = h - y`) for Center waves.
+fn push_hermite_segments_mirrored_rev(
+    pb: &mut PathBuilder,
+    points: &[(f32, f32)],
+    tangents: &[f32],
+    h: f32,
+) {
+    for i in (0..points.len().saturating_sub(1)).rev() {
+        let p0 = points[i];
+        let p1 = points[i + 1];
+        let dx_third = (p1.0 - p0.0) / 3.0;
+        // Reversing forward Bezier (Q0, Q1, Q2, Q3) yields control points (Q2, Q1, Q0).
+        let q2x = p1.0 - dx_third;
+        let q2y = h - (p1.1 - tangents[i + 1] / 3.0);
+        let q1x = p0.0 + dx_third;
+        let q1y = h - (p0.1 + tangents[i] / 3.0);
+        pb.cubic_to(q2x, q2y, q1x, q1y, p0.0, h - p0.1);
+    }
+}
+
+/// Precomputes monotone Hermite heights and ramp colors once per physical column.
+fn populate_column_cache(scratch: &mut SwScratch, ctx: &DrawCtx<'_>, pw: usize, height_scale: f32) {
+    scratch.ensure_columns(pw);
+    let inv_scale = 1.0 / ctx.dims.scale_factor;
+    let inv_w = 1.0 / ctx.logical_w().max(1.0);
+    for px in 0..pw {
+        let lx = (px as f32 + 0.5) * inv_scale;
+        let u = (lx * inv_w).clamp(0.0, 1.0);
+        scratch.col_heights[px] = sample_hermite_linear(ctx, u) * height_scale;
+        scratch.col_colors[px] = interpolate_ramp(ctx.ramp, u);
+    }
+}
+
+/// Zeroes only the active row range `[py_min, py_max)` inside the reusable mask pixmap.
+#[inline]
+fn clear_mask_rows(mask_pixmap: &mut Pixmap, py_min: usize, py_max: usize) {
+    let pw = mask_pixmap.width() as usize;
+    let ph = mask_pixmap.height() as usize;
+    let y0 = py_min.min(ph);
+    let y1 = py_max.min(ph);
+    if y0 < y1 {
+        let row_bytes = pw * 4;
+        mask_pixmap.data_mut()[y0 * row_bytes..y1 * row_bytes].fill(0);
+    }
+}
+
+/// Computes padded physical Y row bounds `[py_min, py_max)` from a logical Y span.
+#[inline]
+fn physical_y_bounds(y_lo: f32, y_hi: f32, scale: f32, ph: usize) -> (usize, usize) {
+    let py0 = ((y_lo * scale).floor() as isize - 2).clamp(0, ph as isize) as usize;
+    let py1 = ((y_hi * scale).ceil() as isize + 2).clamp(0, ph as isize) as usize;
+    (py0, py1)
+}
+
+/// Computes padded physical X column bounds `[px_min, px_max)` from a logical X span.
+#[inline]
+fn physical_x_bounds(x_lo: f32, x_hi: f32, scale: f32, pw: usize) -> (usize, usize) {
+    let px0 = ((x_lo * scale).floor() as isize - 2).clamp(0, pw as isize) as usize;
+    let px1 = ((x_hi * scale).ceil() as isize + 2).clamp(0, pw as isize) as usize;
+    (px0, px1)
 }
 
 #[inline]
@@ -317,7 +477,8 @@ fn round_stroke(width: f32) -> Stroke {
     }
 }
 
-/// Premultiplied `SourceOver` compositing of a single pixel into an RGBA8888 pixmap slice.
+/// Premultiplied `SourceOver` compositing of a single pixel into an RGBA8888 pixmap slice,
+/// strictly preserving `r, g, b <= a` against rounding error.
 #[inline]
 fn composite_premul_pixel(dst: &mut [u8], rgba: [f32; 4], cov_u8: u8) {
     let cov = cov_u8 as f32 / 255.0;
@@ -325,16 +486,17 @@ fn composite_premul_pixel(dst: &mut [u8], rgba: [f32; 4], cov_u8: u8) {
     if a <= 0.0005 {
         return;
     }
-    let sa = (a * 255.0 + 0.5) as u32;
-    let sr = ((rgba[0].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
-    let sg = ((rgba[1].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
-    let sb = ((rgba[2].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32;
+    let sa = ((a * 255.0 + 0.5) as u32).min(255);
+    let sr = (((rgba[0].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32).min(sa);
+    let sg = (((rgba[1].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32).min(sa);
+    let sb = (((rgba[2].clamp(0.0, 1.0) * a) * 255.0 + 0.5) as u32).min(sa);
 
-    let inv_a = 255 - sa.min(255);
-    dst[0] = (sr + (u32::from(dst[0]) * inv_a + 127) / 255).min(255) as u8;
-    dst[1] = (sg + (u32::from(dst[1]) * inv_a + 127) / 255).min(255) as u8;
-    dst[2] = (sb + (u32::from(dst[2]) * inv_a + 127) / 255).min(255) as u8;
-    dst[3] = (sa + (u32::from(dst[3]) * inv_a + 127) / 255).min(255) as u8;
+    let inv_a = 255 - sa;
+    let out_a = (sa + (u32::from(dst[3]) * inv_a + 127) / 255).min(255);
+    dst[0] = (sr + (u32::from(dst[0]) * inv_a + 127) / 255).min(out_a) as u8;
+    dst[1] = (sg + (u32::from(dst[1]) * inv_a + 127) / 255).min(out_a) as u8;
+    dst[2] = (sb + (u32::from(dst[2]) * inv_a + 127) / 255).min(out_a) as u8;
+    dst[3] = out_a as u8;
 }
 
 /// Appends a rectangle with independent top and bottom corner radii into `pb`.
@@ -379,25 +541,26 @@ fn push_rounded_rect(pb: &mut PathBuilder, x: f32, y: f32, w: f32, h: f32, r_top
     pb.close();
 }
 
-/// Fills a smooth midpoint-Bezier polyline into `scratch.points`.
+/// Populates linear curve sample nodes aligned across `[0.0, logical_w]` (`[0, bars - 1]`).
 fn build_linear_points(ctx: &DrawCtx<'_>, out: &mut Vec<(f32, f32)>) {
     out.clear();
     let w = ctx.logical_w();
     let n = ctx.bars;
-    let step = w / n as f32;
+    let denom = (n.saturating_sub(1)).max(1) as f32;
     for i in 0..n {
-        let x = (i as f32 + 0.5) * step;
+        let x = if n <= 1 { 0.0 } else { (i as f32 / denom) * w };
         let y = ctx.linear_curve_y(ctx.val(i));
         out.push((x, y));
     }
 }
 
-/// Strokes a rainbow-colored smooth curve segment-by-segment using midpoint Beziers.
+/// Strokes a rainbow-colored monotone Hermite curve segment-by-segment.
 #[allow(clippy::too_many_arguments)]
-fn stroke_smooth_ramp_curve(
+fn stroke_hermite_ramp_curve(
     pixmap: &mut Pixmap,
     path_scratch: &mut PathScratch,
     points: &[(f32, f32)],
+    tangents: &[f32],
     bar_colors: &[[f32; 4]],
     stroke_width: f32,
     alpha_scale: f32,
@@ -411,7 +574,9 @@ fn stroke_smooth_ramp_curve(
     for i in 0..points.len() - 1 {
         let p0 = points[i];
         let p1 = points[i + 1];
-        let mx = (p0.0 + p1.0) * 0.5;
+        let dx_third = (p1.0 - p0.0) / 3.0;
+        let c1y = p0.1 + tangents[i] / 3.0;
+        let c2y = p1.1 - tangents[i + 1] / 3.0;
         let base = bar_colors[i];
         let col = [
             (base[0] * (1.0 + bloom_boost)).min(1.0),
@@ -423,7 +588,7 @@ fn stroke_smooth_ramp_curve(
         path_scratch.with_path(
             |pb| {
                 pb.move_to(p0.0, p0.1);
-                pb.cubic_to(mx, p0.1, mx, p1.1, p1.0, p1.1);
+                pb.cubic_to(p0.0 + dx_third, c1y, p1.0 - dx_third, c2y, p1.0, p1.1);
             },
             |path| {
                 pixmap.stroke_path(path, &paint, &stroke, scale_tf, None);
@@ -433,7 +598,7 @@ fn stroke_smooth_ramp_curve(
 }
 
 // -----------------------------------------------------------------------------
-// Style 0: Bars (rounded caps at top/center/bottom, exact fade, bloom, peak caps)
+// Style 0: Bars (rounded caps, tight-Y mask shading or direct Solid fill, peak caps)
 // -----------------------------------------------------------------------------
 
 fn render_bars(
@@ -454,95 +619,136 @@ fn render_bars(
     let bloom = ctx.config.bloom;
 
     scratch.bar_heights.clear();
+    let mut max_bh = 0.0_f32;
     for i in 0..n {
-        scratch.bar_heights.push(ctx.val(i) * ch);
+        let bh = ctx.val(i) * ch;
+        max_bh = max_bh.max(bh);
+        scratch.bar_heights.push(bh);
     }
 
-    // 1. Soft bloom halo underlay drawn directly onto pixmap.
-    if bloom > 0.01 {
-        let expand = (bloom * 4.5).min(gap * 0.45 + 3.0);
-        for i in 0..n {
-            let bh = scratch.bar_heights[i];
-            if bh <= 0.5 {
-                continue;
+    if max_bh > 0.25 {
+        // 1. Soft bloom halo underlay drawn directly onto pixmap.
+        if bloom > 0.01 {
+            let expand = (bloom * 4.5).min(gap * 0.45 + 3.0);
+            for i in 0..n {
+                let bh = scratch.bar_heights[i];
+                if bh <= 0.5 {
+                    continue;
+                }
+                let x = i as f32 * bar_full_w + gap * 0.5 - expand;
+                let bw = bar_w + expand * 2.0;
+                let (y, rect_h, rt, rb) =
+                    bar_rect_and_radii(pos, h, bh + expand * 1.5, bw, rounded);
+                let glow_col = brighten_rgba(scratch.bar_colors[i], bloom * 0.2);
+                let paint = make_paint(rgba_to_color(glow_col, bloom * 0.2));
+                scratch.path.with_path(
+                    |pb| push_rounded_rect(pb, x, y, bw, rect_h, rt, rb),
+                    |path| {
+                        pixmap.fill_path(path, &paint, FillRule::Winding, ctx.scale_tf, None);
+                    },
+                );
             }
-            let x = i as f32 * bar_full_w + gap * 0.5 - expand;
-            let bw = bar_w + expand * 2.0;
-            let (y, rect_h, rt, rb) = bar_rect_and_radii(pos, h, bh + expand * 1.5, bw, rounded);
-            let glow_col = brighten_rgba(scratch.bar_colors[i], bloom * 0.2);
-            let paint = make_paint(rgba_to_color(glow_col, bloom * 0.24));
-            scratch.path.with_path(
-                |pb| push_rounded_rect(pb, x, y, bw, rect_h, rt, rb),
-                |path| {
-                    pixmap.fill_path(path, &paint, FillRule::Winding, ctx.scale_tf, None);
-                },
-            );
         }
-    }
 
-    // 2. Render exact anti-aliased bar silhouettes into reusable alpha mask.
-    mask_pixmap.data_mut().fill(0);
-    let mask_paint = make_paint(Color::WHITE);
-    for i in 0..n {
-        let bh = scratch.bar_heights[i];
-        if bh <= 0.25 {
-            continue;
-        }
-        let x = i as f32 * bar_full_w + gap * 0.5;
-        let (y, rect_h, rt, rb) = bar_rect_and_radii(pos, h, bh, bar_w, rounded);
-        scratch.path.with_path(
-            |pb| push_rounded_rect(pb, x, y, bar_w, rect_h, rt, rb),
-            |path| {
-                mask_pixmap.fill_path(path, &mask_paint, FillRule::Winding, ctx.scale_tf, None);
-            },
-        );
-    }
-
-    // 3. Shade covered mask pixels with exact fade curve and inner tip highlight.
-    let pw = pixmap.width() as usize;
-    let ph = pixmap.height() as usize;
-    let inv_scale = 1.0 / ctx.dims.scale_factor;
-    let fade_dir = ctx.config.fade_direction;
-    let fade_amt = ctx.config.fade_amount;
-    let inner_glow = ctx.config.inner_glow;
-    let mask_data = mask_pixmap.data();
-    let dst_data = pixmap.data_mut();
-
-    for py in 0..ph {
-        let ly = (py as f32 + 0.5) * inv_scale;
-        let row_off = py * pw * 4;
-        for px in 0..pw {
-            let off = row_off + px * 4;
-            let cov = mask_data[off + 3];
-            if cov == 0 {
-                continue;
+        // 2. Direct fill fast path when Solid fade and no inner glow; otherwise tight-Y mask pass.
+        if !ctx.has_fade() && ctx.config.inner_glow <= 0.001 {
+            for i in 0..n {
+                let bh = scratch.bar_heights[i];
+                if bh <= 0.25 {
+                    continue;
+                }
+                let x = i as f32 * bar_full_w + gap * 0.5;
+                let (y, rect_h, rt, rb) = bar_rect_and_radii(pos, h, bh, bar_w, rounded);
+                let paint = make_paint(rgba_to_color(scratch.bar_colors[i], 1.0));
+                scratch.path.with_path(
+                    |pb| push_rounded_rect(pb, x, y, bar_w, rect_h, rt, rb),
+                    |path| {
+                        pixmap.fill_path(path, &paint, FillRule::Winding, ctx.scale_tf, None);
+                    },
+                );
             }
-            let lx = (px as f32 + 0.5) * inv_scale;
-            let idx = ((lx / bar_full_w).floor() as usize).min(n - 1);
-            let bh = scratch.bar_heights[idx].max(1.0);
-            let norm_y = match pos {
-                Position::Top => (ly / bh).clamp(0.0, 1.0),
-                Position::Bottom => ((h - ly) / bh).clamp(0.0, 1.0),
-                Position::Center => ((ly - h * 0.5).abs() / (bh * 0.5).max(1.0)).clamp(0.0, 1.0),
+        } else {
+            let pw = pixmap.width() as usize;
+            let ph = pixmap.height() as usize;
+            let (y_lo, y_hi) = match pos {
+                Position::Top => (0.0, max_bh.min(h)),
+                Position::Bottom => ((h - max_bh).max(0.0), h),
+                Position::Center => (
+                    (h * 0.5 - max_bh * 0.5).max(0.0),
+                    (h * 0.5 + max_bh * 0.5).min(h),
+                ),
             };
-            let base = scratch.bar_colors[idx];
-            let alpha = apply_fade_alpha(base[3], norm_y, fade_dir, fade_amt);
-            let mut rgb = [base[0], base[1], base[2]];
-            if inner_glow > 0.0 && norm_y > 0.72 {
-                let rim = ((norm_y - 0.72) / 0.28) * inner_glow * 0.55;
-                rgb[0] = (rgb[0] + (1.0 - rgb[0]) * rim).min(1.0);
-                rgb[1] = (rgb[1] + (1.0 - rgb[1]) * rim).min(1.0);
-                rgb[2] = (rgb[2] + (1.0 - rgb[2]) * rim).min(1.0);
+            let (py_min, py_max) = physical_y_bounds(y_lo, y_hi, ctx.dims.scale_factor, ph);
+            clear_mask_rows(mask_pixmap, py_min, py_max);
+
+            let mask_paint = make_paint(Color::WHITE);
+            for i in 0..n {
+                let bh = scratch.bar_heights[i];
+                if bh <= 0.25 {
+                    continue;
+                }
+                let x = i as f32 * bar_full_w + gap * 0.5;
+                let (y, rect_h, rt, rb) = bar_rect_and_radii(pos, h, bh, bar_w, rounded);
+                scratch.path.with_path(
+                    |pb| push_rounded_rect(pb, x, y, bar_w, rect_h, rt, rb),
+                    |path| {
+                        mask_pixmap.fill_path(
+                            path,
+                            &mask_paint,
+                            FillRule::Winding,
+                            ctx.scale_tf,
+                            None,
+                        );
+                    },
+                );
             }
-            composite_premul_pixel(
-                &mut dst_data[off..off + 4],
-                [rgb[0], rgb[1], rgb[2], alpha],
-                cov,
-            );
+
+            let inv_scale = 1.0 / ctx.dims.scale_factor;
+            let fade_dir = ctx.config.fade_direction;
+            let fade_amt = ctx.config.fade_amount;
+            let inner_glow = ctx.config.inner_glow;
+            let mask_data = mask_pixmap.data();
+            let dst_data = pixmap.data_mut();
+
+            for py in py_min..py_max {
+                let ly = (py as f32 + 0.5) * inv_scale;
+                let row_off = py * pw * 4;
+                for px in 0..pw {
+                    let off = row_off + px * 4;
+                    let cov = mask_data[off + 3];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let lx = (px as f32 + 0.5) * inv_scale;
+                    let idx = ((lx / bar_full_w).floor() as usize).min(n - 1);
+                    let bh = scratch.bar_heights[idx].max(1.0);
+                    let norm_y = match pos {
+                        Position::Top => (ly / bh).clamp(0.0, 1.0),
+                        Position::Bottom => ((h - ly) / bh).clamp(0.0, 1.0),
+                        Position::Center => {
+                            ((ly - h * 0.5).abs() / (bh * 0.5).max(1.0)).clamp(0.0, 1.0)
+                        }
+                    };
+                    let base = scratch.bar_colors[idx];
+                    let alpha = apply_fade_alpha(base[3], norm_y, fade_dir, fade_amt);
+                    let mut rgb = [base[0], base[1], base[2]];
+                    if inner_glow > 0.0 && norm_y > 0.72 {
+                        let rim = ((norm_y - 0.72) / 0.28) * inner_glow * 0.55;
+                        rgb[0] = (rgb[0] + (1.0 - rgb[0]) * rim).min(1.0);
+                        rgb[1] = (rgb[1] + (1.0 - rgb[1]) * rim).min(1.0);
+                        rgb[2] = (rgb[2] + (1.0 - rgb[2]) * rim).min(1.0);
+                    }
+                    composite_premul_pixel(
+                        &mut dst_data[off..off + 4],
+                        [rgb[0], rgb[1], rgb[2], alpha],
+                        cov,
+                    );
+                }
+            }
         }
     }
 
-    // 4. Optional gravity peak-hold caps.
+    // 3. Optional gravity peak-hold caps.
     if ctx.config.peak_caps {
         let cap_h = (ctx.config.thickness * 3.5 + 1.5).clamp(2.0, 5.0);
         let cap_r = if rounded {
@@ -790,7 +996,7 @@ fn render_dots(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) 
 
         if bloom > 0.01 {
             let glow_r = radius + bloom * 5.0;
-            let glow_paint = make_paint(rgba_to_color(brighten_rgba(base, 0.2), bloom * 0.3));
+            let glow_paint = make_paint(rgba_to_color(brighten_rgba(base, 0.2), bloom * 0.25));
             scratch.path.with_path(
                 |pb| pb.push_circle(cx, cy, glow_r),
                 |path| pixmap.fill_path(path, &glow_paint, FillRule::Winding, ctx.scale_tf, None),
@@ -806,7 +1012,7 @@ fn render_dots(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) 
 }
 
 // -----------------------------------------------------------------------------
-// Style 3: Wave (filled Catmull-Rom/Bezier with ramp, fade, inner glow & bloom)
+// Style 3: Wave (monotone Hermite Bezier + per-column cached tight-Y shading)
 // -----------------------------------------------------------------------------
 
 fn render_wave(
@@ -815,81 +1021,100 @@ fn render_wave(
     scratch: &mut SwScratch,
     ctx: &DrawCtx<'_>,
 ) {
+    let mut max_val = 0.0_f32;
+    for i in 0..ctx.bars {
+        max_val = max_val.max(ctx.val(i));
+    }
+    if max_val <= 0.0005 {
+        return;
+    }
+
     build_linear_points(ctx, &mut scratch.points);
     if scratch.points.len() < 2 {
         return;
     }
+    compute_polyline_tangents(&scratch.points, &mut scratch.tangents);
 
     let w = ctx.logical_w();
     let h = ctx.logical_h();
+    let ch = ctx.content_h();
     let pos = ctx.config.position;
 
-    // 1. Optional outer bloom along crest curve(s).
+    // 1. Optional outer bloom along monotone crest curve(s).
     if ctx.config.bloom > 0.01 {
         let bloom_w = 6.0 + ctx.config.bloom * 12.0;
-        stroke_smooth_ramp_curve(
-            pixmap,
-            &mut scratch.path,
-            &scratch.points,
-            &scratch.bar_colors,
-            bloom_w,
-            ctx.config.bloom * 0.25,
-            0.35,
-            ctx.scale_tf,
-        );
-        if pos == Position::Center {
-            scratch.points2.clear();
-            for &(x, y) in &scratch.points {
-                scratch.points2.push((x, h - y));
-            }
-            stroke_smooth_ramp_curve(
+        let edge_alpha = apply_fade_alpha(1.0, 1.0, ctx.config.fade_direction, ctx.config.fade_amount);
+        let bloom_alpha = ctx.config.bloom * 0.22 * edge_alpha;
+        if bloom_alpha > 0.005 {
+            stroke_hermite_ramp_curve(
                 pixmap,
                 &mut scratch.path,
-                &scratch.points2,
+                &scratch.points,
+                &scratch.tangents,
                 &scratch.bar_colors,
                 bloom_w,
-                ctx.config.bloom * 0.25,
-                0.35,
+                bloom_alpha,
+                0.3,
                 ctx.scale_tf,
             );
+            if pos == Position::Center {
+                scratch.points2.clear();
+                for &(x, y) in &scratch.points {
+                    scratch.points2.push((x, h - y));
+                }
+                let rev_tangents_neg = &mut scratch.bar_heights;
+                rev_tangents_neg.clear();
+                for &m in &scratch.tangents {
+                    rev_tangents_neg.push(-m);
+                }
+                stroke_hermite_ramp_curve(
+                    pixmap,
+                    &mut scratch.path,
+                    &scratch.points2,
+                    rev_tangents_neg,
+                    &scratch.bar_colors,
+                    bloom_w,
+                    bloom_alpha,
+                    0.3,
+                    ctx.scale_tf,
+                );
+            }
         }
     }
 
-    // 2. Fill wave silhouette into reusable alpha mask.
-    mask_pixmap.data_mut().fill(0);
+    // 2. Fill exact monotone Hermite wave silhouette into active rows of mask_pixmap.
+    let pw = pixmap.width() as usize;
+    let ph = pixmap.height() as usize;
+    let max_h = max_val * ch;
+    let (y_lo, y_hi) = match pos {
+        Position::Top => (0.0, max_h.min(h)),
+        Position::Bottom => ((h - max_h).max(0.0), h),
+        Position::Center => (
+            (h * 0.5 - max_h * 0.5).max(0.0),
+            (h * 0.5 + max_h * 0.5).min(h),
+        ),
+    };
+    let (py_min, py_max) = physical_y_bounds(y_lo, y_hi, ctx.dims.scale_factor, ph);
+    clear_mask_rows(mask_pixmap, py_min, py_max);
+
     let mask_paint = make_paint(Color::WHITE);
     let pts = &scratch.points;
+    let tangents = &scratch.tangents;
     scratch.path.with_path(
         |pb| match pos {
             Position::Top | Position::Bottom => {
                 let base_y = if pos == Position::Top { 0.0 } else { h };
                 pb.move_to(0.0, base_y);
-                pb.line_to(0.0, pts[0].1);
                 pb.line_to(pts[0].0, pts[0].1);
-                for i in 0..pts.len() - 1 {
-                    let cx = (pts[i].0 + pts[i + 1].0) * 0.5;
-                    pb.cubic_to(cx, pts[i].1, cx, pts[i + 1].1, pts[i + 1].0, pts[i + 1].1);
-                }
-                pb.line_to(w, pts[pts.len() - 1].1);
+                push_hermite_segments(pb, pts, tangents);
                 pb.line_to(w, base_y);
                 pb.close();
             }
             Position::Center => {
-                pb.move_to(0.0, pts[0].1);
-                pb.line_to(pts[0].0, pts[0].1);
-                for i in 0..pts.len() - 1 {
-                    let cx = (pts[i].0 + pts[i + 1].0) * 0.5;
-                    pb.cubic_to(cx, pts[i].1, cx, pts[i + 1].1, pts[i + 1].0, pts[i + 1].1);
-                }
-                pb.line_to(w, pts[pts.len() - 1].1);
+                pb.move_to(pts[0].0, pts[0].1);
+                push_hermite_segments(pb, pts, tangents);
                 pb.line_to(w, h - pts[pts.len() - 1].1);
-                for i in (0..pts.len() - 1).rev() {
-                    let p_a = (pts[i + 1].0, h - pts[i + 1].1);
-                    let p_b = (pts[i].0, h - pts[i].1);
-                    let cx = (p_a.0 + p_b.0) * 0.5;
-                    pb.cubic_to(cx, p_a.1, cx, p_b.1, p_b.0, p_b.1);
-                }
-                pb.line_to(0.0, h - pts[0].1);
+                push_hermite_segments_mirrored_rev(pb, pts, tangents, h);
                 pb.close();
             }
         },
@@ -898,38 +1123,46 @@ fn render_wave(
         },
     );
 
-    // 3. Shade covered mask pixels with horizontal Matugen ramp + vertical fade.
-    shade_linear_wave_mask(pixmap, mask_pixmap, ctx);
+    // 3. Shade covered mask pixels using smooth per-column Hermite height & ramp cache.
+    populate_column_cache(scratch, ctx, pw, ch);
+    shade_linear_wave_mask(pixmap, mask_pixmap, scratch, ctx, py_min, py_max);
 
     // 4. Crisp inner-glow crest line.
     if ctx.config.inner_glow > 0.05 {
-        stroke_smooth_ramp_curve(
+        stroke_hermite_ramp_curve(
             pixmap,
             &mut scratch.path,
             &scratch.points,
+            &scratch.tangents,
             &scratch.bar_colors,
             2.0,
             ctx.config.inner_glow * 0.65,
-            0.6,
+            0.55,
             ctx.scale_tf,
         );
     }
 }
 
-fn shade_linear_wave_mask(pixmap: &mut Pixmap, mask_pixmap: &Pixmap, ctx: &DrawCtx<'_>) {
+fn shade_linear_wave_mask(
+    pixmap: &mut Pixmap,
+    mask_pixmap: &Pixmap,
+    scratch: &SwScratch,
+    ctx: &DrawCtx<'_>,
+    py_min: usize,
+    py_max: usize,
+) {
     let pw = pixmap.width() as usize;
-    let ph = pixmap.height() as usize;
     let inv_scale = 1.0 / ctx.dims.scale_factor;
-    let w = ctx.logical_w().max(1.0);
     let h = ctx.logical_h().max(1.0);
-    let ch = ctx.content_h().max(1.0);
     let pos = ctx.config.position;
     let fade_dir = ctx.config.fade_direction;
     let fade_amt = ctx.config.fade_amount;
     let mask_data = mask_pixmap.data();
     let dst_data = pixmap.data_mut();
+    let col_heights = &scratch.col_heights;
+    let col_colors = &scratch.col_colors;
 
-    for py in 0..ph {
+    for py in py_min..py_max {
         let ly = (py as f32 + 0.5) * inv_scale;
         let row_off = py * pw * 4;
         for px in 0..pw {
@@ -938,10 +1171,7 @@ fn shade_linear_wave_mask(pixmap: &mut Pixmap, mask_pixmap: &Pixmap, ctx: &DrawC
             if cov == 0 {
                 continue;
             }
-            let lx = (px as f32 + 0.5) * inv_scale;
-            let u = (lx / w).clamp(0.0, 1.0);
-            let idx = ((u * ctx.bars as f32).floor() as usize).min(ctx.bars - 1);
-            let local_h = (ctx.val(idx) * ch).max(1.0);
+            let local_h = col_heights[px].max(1.0);
             let norm_y = match pos {
                 Position::Top => (ly / local_h).clamp(0.0, 1.0),
                 Position::Bottom => ((h - ly) / local_h).clamp(0.0, 1.0),
@@ -949,7 +1179,7 @@ fn shade_linear_wave_mask(pixmap: &mut Pixmap, mask_pixmap: &Pixmap, ctx: &DrawC
                     ((ly - h * 0.5).abs() / (local_h * 0.5).max(1.0)).clamp(0.0, 1.0)
                 }
             };
-            let base = interpolate_ramp(ctx.ramp, u);
+            let base = col_colors[px];
             let alpha = apply_fade_alpha(base[3], norm_y, fade_dir, fade_amt);
             composite_premul_pixel(
                 &mut dst_data[off..off + 4],
@@ -966,23 +1196,26 @@ fn shade_linear_wave_mask(pixmap: &mut Pixmap, mask_pixmap: &Pixmap, ctx: &DrawC
 
 fn render_line(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
     build_linear_points(ctx, &mut scratch.points);
+    compute_polyline_tangents(&scratch.points, &mut scratch.tangents);
     let lw = ctx.config.thickness * 5.0 + 1.0;
     if ctx.config.bloom > 0.01 {
-        stroke_smooth_ramp_curve(
+        stroke_hermite_ramp_curve(
             pixmap,
             &mut scratch.path,
             &scratch.points,
+            &scratch.tangents,
             &scratch.bar_colors,
             lw + ctx.config.bloom * 10.0,
-            ctx.config.bloom * 0.25,
-            0.4,
+            ctx.config.bloom * 0.22,
+            0.35,
             ctx.scale_tf,
         );
     }
-    stroke_smooth_ramp_curve(
+    stroke_hermite_ramp_curve(
         pixmap,
         &mut scratch.path,
         &scratch.points,
+        &scratch.tangents,
         &scratch.bar_colors,
         lw,
         1.0,
@@ -992,10 +1225,15 @@ fn render_line(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) 
 }
 
 // -----------------------------------------------------------------------------
-// Style 5: Radial (pulsing ring + radial bars + peak caps)
+// Style 5: Radial (pulsing ring + seamless mask fade / direct Solid + peak caps)
 // -----------------------------------------------------------------------------
 
-fn render_radial(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
+fn render_radial(
+    pixmap: &mut Pixmap,
+    mask_pixmap: &mut Pixmap,
+    scratch: &mut SwScratch,
+    ctx: &DrawCtx<'_>,
+) {
     let w = ctx.logical_w();
     let h = ctx.logical_h();
     let cx = w * 0.5;
@@ -1011,7 +1249,15 @@ fn render_radial(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
     let rounded = ctx.config.shape_rounded;
     let bloom = ctx.config.bloom;
 
-    // Base ring.
+    scratch.bar_heights.clear();
+    let mut max_bar_h = 2.0_f32;
+    for i in 0..n {
+        let bh = (max_len * ctx.val(i)).max(2.0);
+        max_bar_h = max_bar_h.max(bh);
+        scratch.bar_heights.push(bh);
+    }
+
+    // 1. Base ring.
     let ring_paint = make_paint(rgba_to_color(ctx.ramp[0], 0.55));
     let ring_stroke = round_stroke(2.0);
     scratch.path.with_path(
@@ -1019,21 +1265,20 @@ fn render_radial(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
         |path| pixmap.stroke_path(path, &ring_paint, &ring_stroke, ctx.scale_tf, None),
     );
 
-    for i in 0..n {
-        let val = ctx.val(i);
-        let bar_h = (max_len * val).max(2.0);
-        let deg = (i as f32 / n as f32) * 360.0;
-        let tf = ctx.scale_tf.pre_translate(cx, cy).pre_rotate(deg);
-        let base = scratch.bar_colors[i];
-        let r = if rounded {
-            (arc_w * 0.5).min(bar_h * 0.5)
-        } else {
-            0.0
-        };
-
-        if bloom > 0.01 {
-            let expand = bloom * 2.5;
-            let glow_paint = make_paint(rgba_to_color(brighten_rgba(base, 0.2), bloom * 0.24));
+    // 2. Soft bloom underlay.
+    if bloom > 0.01 {
+        let expand = bloom * 2.5;
+        for i in 0..n {
+            let bar_h = scratch.bar_heights[i];
+            let deg = ((i as f32 + 0.5) / n as f32) * 360.0;
+            let tf = ctx.scale_tf.pre_translate(cx, cy).pre_rotate(deg);
+            let base = scratch.bar_colors[i];
+            let r = if rounded {
+                (arc_w * 0.5).min(bar_h * 0.5)
+            } else {
+                0.0
+            };
+            let glow_paint = make_paint(rgba_to_color(brighten_rgba(base, 0.2), bloom * 0.2));
             scratch.path.with_path(
                 |pb| {
                     push_rounded_rect(
@@ -1049,64 +1294,121 @@ fn render_radial(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
                 |path| pixmap.fill_path(path, &glow_paint, FillRule::Winding, tf, None),
             );
         }
+    }
 
-        // Split radial bar into 3 fade bands with zero heap allocations.
-        let slices = 3usize;
-        let slice_h = bar_h / slices as f32;
-        for s in 0..slices {
-            let norm_y = (s as f32 + 0.5) / slices as f32;
-            let alpha = apply_fade_alpha(
-                base[3],
-                norm_y,
-                ctx.config.fade_direction,
-                ctx.config.fade_amount,
+    // 3. Direct fill for Solid mode; single seamless mask pass for FadeToBase / FadeToTip.
+    if !ctx.has_fade() {
+        for i in 0..n {
+            let bar_h = scratch.bar_heights[i];
+            let deg = ((i as f32 + 0.5) / n as f32) * 360.0;
+            let tf = ctx.scale_tf.pre_translate(cx, cy).pre_rotate(deg);
+            let r = if rounded {
+                (arc_w * 0.5).min(bar_h * 0.5)
+            } else {
+                0.0
+            };
+            let paint = make_paint(rgba_to_color(scratch.bar_colors[i], 1.0));
+            scratch.path.with_path(
+                |pb| push_rounded_rect(pb, -arc_w * 0.5, ring_r, arc_w, bar_h, r, r),
+                |path| pixmap.fill_path(path, &paint, FillRule::Winding, tf, None),
             );
-            let paint = make_paint(rgba_to_color(base, alpha));
-            let y0 = ring_r + s as f32 * slice_h;
-            let rt = if s == 0 { r.min(slice_h * 0.5) } else { 0.0 };
-            let rb = if s + 1 == slices {
-                r.min(slice_h * 0.5)
+        }
+    } else {
+        let pw = pixmap.width() as usize;
+        let ph = pixmap.height() as usize;
+        let max_r = ring_r + max_bar_h + arc_w;
+        let (px_min, px_max) = physical_x_bounds(cx - max_r, cx + max_r, ctx.dims.scale_factor, pw);
+        let (py_min, py_max) = physical_y_bounds(cy - max_r, cy + max_r, ctx.dims.scale_factor, ph);
+        clear_mask_rows(mask_pixmap, py_min, py_max);
+
+        let mask_paint = make_paint(Color::WHITE);
+        for i in 0..n {
+            let bar_h = scratch.bar_heights[i];
+            let deg = ((i as f32 + 0.5) / n as f32) * 360.0;
+            let tf = ctx.scale_tf.pre_translate(cx, cy).pre_rotate(deg);
+            let r = if rounded {
+                (arc_w * 0.5).min(bar_h * 0.5)
             } else {
                 0.0
             };
             scratch.path.with_path(
-                |pb| push_rounded_rect(pb, -arc_w * 0.5, y0, arc_w, slice_h + 0.4, rt, rb),
-                |path| pixmap.fill_path(path, &paint, FillRule::Winding, tf, None),
+                |pb| push_rounded_rect(pb, -arc_w * 0.5, ring_r, arc_w, bar_h, r, r),
+                |path| mask_pixmap.fill_path(path, &mask_paint, FillRule::Winding, tf, None),
             );
         }
 
-        if ctx.config.peak_caps {
-            let peak = ctx.peak(i);
-            if peak > 0.001 {
-                let peak_y = ring_r + (max_len * peak).max(2.0);
-                let cap_h = 3.0;
-                let cap_r = if rounded {
-                    (arc_w * 0.5).min(cap_h * 0.5)
-                } else {
-                    0.0
-                };
-                let cap_paint = make_paint(rgba_to_color(brighten_rgba(base, 0.55), 1.0));
-                scratch.path.with_path(
-                    |pb| {
-                        push_rounded_rect(
-                            pb,
-                            -arc_w * 0.5,
-                            peak_y - cap_h * 0.5,
-                            arc_w,
-                            cap_h,
-                            cap_r,
-                            cap_r,
-                        )
-                    },
-                    |path| pixmap.fill_path(path, &cap_paint, FillRule::Winding, tf, None),
+        let inv_scale = 1.0 / ctx.dims.scale_factor;
+        let fade_dir = ctx.config.fade_direction;
+        let fade_amt = ctx.config.fade_amount;
+        let mask_data = mask_pixmap.data();
+        let dst_data = pixmap.data_mut();
+
+        for py in py_min..py_max {
+            let ly = (py as f32 + 0.5) * inv_scale;
+            let dy = ly - cy;
+            let row_off = py * pw * 4;
+            for px in px_min..px_max {
+                let off = row_off + px * 4;
+                let cov = mask_data[off + 3];
+                if cov == 0 {
+                    continue;
+                }
+                let lx = (px as f32 + 0.5) * inv_scale;
+                let dx = lx - cx;
+                let dist = dx.hypot(dy);
+                let ang = dy.atan2(dx).rem_euclid(TAU);
+                let norm_idx = (ang - PI * 0.5).rem_euclid(TAU) / TAU;
+                let idx = ((norm_idx * n as f32).floor() as usize).min(n - 1);
+                let bar_h = scratch.bar_heights[idx].max(1.0);
+                let norm_y = ((dist - ring_r) / bar_h).clamp(0.0, 1.0);
+                let base = scratch.bar_colors[idx];
+                let alpha = apply_fade_alpha(base[3], norm_y, fade_dir, fade_amt);
+                composite_premul_pixel(
+                    &mut dst_data[off..off + 4],
+                    [base[0], base[1], base[2], alpha],
+                    cov,
                 );
             }
+        }
+    }
+
+    // 4. Optional peak-hold caps.
+    if ctx.config.peak_caps {
+        let cap_h = 3.0;
+        let cap_r = if rounded {
+            (arc_w * 0.5).min(cap_h * 0.5)
+        } else {
+            0.0
+        };
+        for i in 0..n {
+            let peak = ctx.peak(i);
+            if peak <= 0.001 {
+                continue;
+            }
+            let deg = ((i as f32 + 0.5) / n as f32) * 360.0;
+            let tf = ctx.scale_tf.pre_translate(cx, cy).pre_rotate(deg);
+            let peak_y = ring_r + (max_len * peak).max(2.0);
+            let cap_paint = make_paint(rgba_to_color(brighten_rgba(scratch.bar_colors[i], 0.55), 1.0));
+            scratch.path.with_path(
+                |pb| {
+                    push_rounded_rect(
+                        pb,
+                        -arc_w * 0.5,
+                        peak_y - cap_h * 0.5,
+                        arc_w,
+                        cap_h,
+                        cap_r,
+                        cap_r,
+                    )
+                },
+                |path| pixmap.fill_path(path, &cap_paint, FillRule::Winding, tf, None),
+            );
         }
     }
 }
 
 // -----------------------------------------------------------------------------
-// Style 6: Circle (smooth closed liquid radial blob)
+// Style 6: Circle (smooth closed liquid radial blob with tight X/Y mask bounds)
 // -----------------------------------------------------------------------------
 
 fn render_circle(
@@ -1125,9 +1427,11 @@ fn render_circle(
     let n = ctx.bars;
 
     scratch.points.clear();
+    let mut max_r = ring_r;
     for i in 0..n {
         let ang = (i as f32 / n as f32) * TAU + PI * 0.5;
         let radius = ring_r + max_len * ctx.val(i);
+        max_r = max_r.max(radius);
         scratch
             .points
             .push((cx + ang.cos() * radius, cy + ang.sin() * radius));
@@ -1157,7 +1461,7 @@ fn render_circle(
     if ctx.config.bloom > 0.01 {
         let glow_paint = make_paint(rgba_to_color(
             brighten_rgba(ctx.ramp[0], 0.25),
-            ctx.config.bloom * 0.3,
+            ctx.config.bloom * 0.24,
         ));
         let glow_stroke = round_stroke(4.0 + ctx.config.bloom * 10.0);
         scratch.path.with_path(build_loop, |path| {
@@ -1165,32 +1469,36 @@ fn render_circle(
         });
     }
 
-    // 2. Fill silhouette into alpha mask.
-    mask_pixmap.data_mut().fill(0);
+    // 2. Fill silhouette into tight bounding rows of mask_pixmap.
+    let pw = pixmap.width() as usize;
+    let ph = pixmap.height() as usize;
+    let (px_min, px_max) = physical_x_bounds(cx - max_r, cx + max_r, ctx.dims.scale_factor, pw);
+    let (py_min, py_max) = physical_y_bounds(cy - max_r, cy + max_r, ctx.dims.scale_factor, ph);
+    clear_mask_rows(mask_pixmap, py_min, py_max);
+
     let mask_paint = make_paint(Color::WHITE);
     scratch.path.with_path(build_loop, |path| {
         mask_pixmap.fill_path(path, &mask_paint, FillRule::Winding, ctx.scale_tf, None);
     });
 
-    // 3. Shade covered mask pixels with horizontal ramp and radial fade.
-    let pw = pixmap.width() as usize;
-    let ph = pixmap.height() as usize;
+    // 3. Shade covered mask pixels within tight X/Y bounds.
     let inv_scale = 1.0 / ctx.dims.scale_factor;
     let span = (ring_r + max_len).max(1.0);
     let mask_data = mask_pixmap.data();
     let dst_data = pixmap.data_mut();
 
-    for py in 0..ph {
+    for py in py_min..py_max {
         let ly = (py as f32 + 0.5) * inv_scale;
+        let dy = ly - cy;
         let row_off = py * pw * 4;
-        for px in 0..pw {
+        for px in px_min..px_max {
             let off = row_off + px * 4;
             let cov = mask_data[off + 3];
             if cov == 0 {
                 continue;
             }
             let lx = (px as f32 + 0.5) * inv_scale;
-            let dist = ((lx - cx).powi(2) + (ly - cy).powi(2)).sqrt();
+            let dist = (lx - cx).hypot(dy);
             let norm_y = ((dist - ring_r) / max_len.max(1.0)).clamp(0.0, 1.0);
             let ramp_t = ((lx - (cx - span)) / (2.0 * span)).clamp(0.0, 1.0);
             let base = interpolate_ramp(ctx.ramp, ramp_t);
@@ -1225,18 +1533,44 @@ fn render_circle(
 
 fn render_spectrum(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
     build_linear_points(ctx, &mut scratch.points);
+    compute_polyline_tangents(&scratch.points, &mut scratch.tangents);
+
+    let lw = ctx.config.thickness * 3.5 + 1.5;
+    stroke_hermite_ramp_curve(
+        pixmap,
+        &mut scratch.path,
+        &scratch.points,
+        &scratch.tangents,
+        &scratch.bar_colors,
+        lw * 3.0,
+        0.24,
+        0.35,
+        ctx.scale_tf,
+    );
+    stroke_hermite_ramp_curve(
+        pixmap,
+        &mut scratch.path,
+        &scratch.points,
+        &scratch.tangents,
+        &scratch.bar_colors,
+        lw,
+        0.95,
+        0.2,
+        ctx.scale_tf,
+    );
+
     let w = ctx.logical_w();
     let h = ctx.logical_h();
     let ch = ctx.content_h();
     let n = ctx.bars;
-    let step = w / n as f32;
-    let shift = ((0.04 * (ctx.frame.idle_time * 2.0).sin()) * n as f32).round() as isize;
+    let denom = (n.saturating_sub(1)).max(1) as f32;
+    let phase = 0.04 * (ctx.frame.idle_time * 2.0).sin();
 
     scratch.points2.clear();
     for i in 0..n {
-        let j = ((i as isize + shift).clamp(0, (n - 1) as isize)) as usize;
-        let v2 = ctx.val(j);
-        let x = (i as f32 + 0.5) * step;
+        let u = if n <= 1 { 0.0 } else { i as f32 / denom };
+        let v2 = sample_hermite_linear(ctx, (u + phase).clamp(0.0, 1.0));
+        let x = u * w;
         let y = match ctx.config.position {
             Position::Top => v2 * ch * 0.85,
             Position::Bottom => h - v2 * ch * 0.85,
@@ -1244,46 +1578,28 @@ fn render_spectrum(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'
         };
         scratch.points2.push((x, y));
     }
+    compute_polyline_tangents(&scratch.points2, &mut scratch.tangents);
 
-    let lw = ctx.config.thickness * 3.5 + 1.5;
-    stroke_smooth_ramp_curve(
-        pixmap,
-        &mut scratch.path,
-        &scratch.points,
-        &scratch.bar_colors,
-        lw * 3.0,
-        0.25,
-        0.4,
-        ctx.scale_tf,
-    );
-    stroke_smooth_ramp_curve(
+    stroke_hermite_ramp_curve(
         pixmap,
         &mut scratch.path,
         &scratch.points2,
+        &scratch.tangents,
         &scratch.bar_colors,
         lw * 3.0,
-        0.22,
-        0.4,
-        ctx.scale_tf,
-    );
-    stroke_smooth_ramp_curve(
-        pixmap,
-        &mut scratch.path,
-        &scratch.points,
-        &scratch.bar_colors,
-        lw,
-        0.95,
         0.2,
+        0.35,
         ctx.scale_tf,
     );
-    stroke_smooth_ramp_curve(
+    stroke_hermite_ramp_curve(
         pixmap,
         &mut scratch.path,
         &scratch.points2,
+        &scratch.tangents,
         &scratch.bar_colors,
         lw * 0.85,
         0.85,
-        0.3,
+        0.25,
         ctx.scale_tf,
     );
 }
@@ -1297,12 +1613,12 @@ fn render_aurora(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
     let h = ctx.logical_h();
     let ch = ctx.content_h();
     let n = ctx.bars;
-    let step = w / n as f32;
+    let denom = (n.saturating_sub(1)).max(1) as f32;
     let t = ctx.frame.idle_time;
 
     scratch.points.clear();
     for i in 0..n {
-        let u = (i as f32 + 0.5) / n as f32;
+        let u = if n <= 1 { 0.0 } else { i as f32 / denom };
         let val = ctx.val(i);
         let wave1 = (u * 12.0 + t * 2.5).sin() * 15.0 * val;
         let wave2 = (u * 20.0 - t * 1.8).cos() * 10.0 * val;
@@ -1311,41 +1627,41 @@ fn render_aurora(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
             Position::Bottom => h - val * ch - wave1,
             Position::Center => h * 0.5 + wave1 + wave2,
         };
-        scratch.points.push(((i as f32 + 0.5) * step, y));
+        scratch.points.push((u * w, y));
     }
+    compute_polyline_tangents(&scratch.points, &mut scratch.tangents);
 
-    // Layered plasma ribbon strokes shifting toward aurora cyan-mint.
-    stroke_smooth_ramp_curve(
+    stroke_hermite_ramp_curve(
         pixmap,
         &mut scratch.path,
         &scratch.points,
+        &scratch.tangents,
         &scratch.bar_colors,
         24.0,
-        0.22,
+        0.2,
         0.3,
         ctx.scale_tf,
     );
-    stroke_smooth_ramp_curve(
+    stroke_hermite_ramp_curve(
         pixmap,
         &mut scratch.path,
         &scratch.points,
+        &scratch.tangents,
         &scratch.bar_colors,
         12.0,
-        0.45,
-        0.4,
+        0.42,
+        0.35,
         ctx.scale_tf,
     );
     let mint_paint = make_paint(rgba_to_color([0.3, 1.0, 0.8, 0.75], 1.0));
     let stroke = round_stroke(3.5);
     let pts = &scratch.points;
+    let tangents = &scratch.tangents;
     if pts.len() >= 2 {
         scratch.path.with_path(
             |pb| {
                 pb.move_to(pts[0].0, pts[0].1);
-                for i in 0..pts.len() - 1 {
-                    let mx = (pts[i].0 + pts[i + 1].0) * 0.5;
-                    pb.cubic_to(mx, pts[i].1, mx, pts[i + 1].1, pts[i + 1].0, pts[i + 1].1);
-                }
+                push_hermite_segments(pb, pts, tangents);
             },
             |path| pixmap.stroke_path(path, &mint_paint, &stroke, ctx.scale_tf, None),
         );
@@ -1468,7 +1784,6 @@ fn render_nebula(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
     let beat = ctx.frame.beat_energy;
     let n = ctx.bars;
 
-    // Overlapping translucent nebula puffs driven by spectrum bands.
     let puffs = 12usize;
     for i in 0..puffs {
         let u = i as f32 / puffs as f32;
@@ -1487,7 +1802,6 @@ fn render_nebula(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
         );
     }
 
-    // Subtle stardust accents inside cloud.
     if ctx.config.stardust > 0.01 {
         let spark_paint = make_paint(rgba_to_color([0.95, 0.98, 1.0, ctx.config.stardust], 0.9));
         for s in 0..16usize {
@@ -1508,19 +1822,27 @@ fn render_nebula(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>
 // Style 12: Lightning (stylized electric thunder arc fallback)
 // -----------------------------------------------------------------------------
 
+#[inline]
+fn hash_u32(mut x: u32) -> u32 {
+    x = (x ^ (x >> 16)).wrapping_mul(0x7feb_352d);
+    x = (x ^ (x >> 15)).wrapping_mul(0x846c_a68b);
+    x ^ (x >> 16)
+}
+
 fn render_lightning(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
     let w = ctx.logical_w();
     let h = ctx.logical_h();
     let ch = ctx.content_h();
     let n = ctx.bars;
-    let step = w / n as f32;
-    let tick = (ctx.frame.idle_time * 24.0).floor();
+    let denom = (n.saturating_sub(1)).max(1) as f32;
+    let tick = (ctx.frame.idle_time * 24.0).floor() as u32;
 
     scratch.points.clear();
     for i in 0..n {
-        let u = (i as f32 + 0.5) / n as f32;
+        let u = if n <= 1 { 0.0 } else { i as f32 / denom };
         let val = ctx.val(i);
-        let hash = ((u * 147.3 + tick).sin() * 43_758.547).fract() - 0.5;
+        let h_bits = hash_u32((i as u32).wrapping_mul(0x9e37_79b1) ^ tick.wrapping_mul(131));
+        let hash = ((h_bits >> 8) as f32 * (1.0 / 16_777_216.0)) - 0.5;
         let jagged = (hash * 26.0 + (u * 80.0 + ctx.frame.idle_time * 35.0).sin() * 10.0)
             * (0.2 + 0.8 * val);
         let y = match ctx.config.position {
@@ -1528,7 +1850,7 @@ fn render_lightning(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<
             Position::Bottom => h - val * ch - jagged,
             Position::Center => h * 0.5 + jagged,
         };
-        scratch.points.push(((i as f32 + 0.5) * step, y));
+        scratch.points.push((u * w, y));
     }
 
     if scratch.points.len() < 2 {
@@ -1557,54 +1879,165 @@ fn render_lightning(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<
 }
 
 // -----------------------------------------------------------------------------
-// Style 13: Perimeter (4 inward-facing screen edge strips)
+// Style 13: Perimeter (4 inward-facing screen edge strips, seamless mask or direct Solid)
 // -----------------------------------------------------------------------------
 
-fn render_perimeter(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
+fn render_perimeter(
+    pixmap: &mut Pixmap,
+    mask_pixmap: &mut Pixmap,
+    scratch: &mut SwScratch,
+    ctx: &DrawCtx<'_>,
+) {
     let w = ctx.logical_w();
     let h = ctx.logical_h();
     let ch = ctx.content_h();
     let n = ctx.bars;
 
-    for edge in 0..4usize {
-        let (tf, length) = match edge {
-            0 => (ctx.scale_tf, w),
-            1 => (ctx.scale_tf.pre_translate(w, 0.0).pre_rotate(90.0), h),
-            2 => (ctx.scale_tf.pre_translate(w, h).pre_rotate(180.0), w),
-            _ => (ctx.scale_tf.pre_translate(0.0, h).pre_rotate(-90.0), h),
-        };
+    let mut max_depth = 4.0_f32;
+    for i in 0..n {
+        max_depth = max_depth.max(ch * 0.45 * ctx.val(i) + 4.0);
+    }
 
-        // Matches legacy exact partition so non-divisible-by-4 bar counts include the final band.
-        let start = edge * n / 4;
-        let end = (edge + 1) * n / 4;
-        let count = end.saturating_sub(start).max(1);
-        let pitch = length / count as f32;
+    // Direct fill fast path for Solid fade (zero mask scan, single rect per band).
+    if !ctx.has_fade() {
+        for edge in 0..4usize {
+            let (tf, length) = perimeter_edge_transform(edge, w, h, ctx.scale_tf);
+            let start = edge * n / 4;
+            let end = (edge + 1) * n / 4;
+            let count = end.saturating_sub(start).max(1);
+            let pitch = length / count as f32;
 
-        for i in 0..count {
-            let idx = (start + i).min(n - 1);
-            let depth = ch * 0.45 * ctx.val(idx) + 4.0;
-            let x = i as f32 * pitch;
-            let base = scratch.bar_colors[idx];
-
-            // 3 fade slices inward from screen edge with zero heap allocations.
-            let slices = 3usize;
-            let slice_d = depth / slices as f32;
-            for s in 0..slices {
-                let norm_y = (s as f32 + 0.5) / slices as f32;
-                let alpha = apply_fade_alpha(
-                    base[3],
-                    norm_y,
-                    ctx.config.fade_direction,
-                    ctx.config.fade_amount,
-                );
-                let paint = make_paint(rgba_to_color(base, alpha));
-                if let Some(rect) =
-                    Rect::from_xywh(x, s as f32 * slice_d, pitch + 0.6, slice_d + 0.4)
-                {
+            for i in 0..count {
+                let idx = (start + i).min(n - 1);
+                let depth = ch * 0.45 * ctx.val(idx) + 4.0;
+                let paint = make_paint(rgba_to_color(scratch.bar_colors[idx], 1.0));
+                if let Some(rect) = Rect::from_xywh(i as f32 * pitch, 0.0, pitch + 0.5, depth) {
                     pixmap.fill_rect(rect, &paint, tf, None);
                 }
             }
         }
+        return;
+    }
+
+    // Fading path: rasterize all 4 edges into edge-bounded bands of mask_pixmap and shade
+    // cleanly along the nearest edge (45-degree miter corners, zero slice overlap seams).
+    let pw = pixmap.width() as usize;
+    let ph = pixmap.height() as usize;
+    let band = ((max_depth * ctx.dims.scale_factor).ceil() as usize + 2)
+        .min(pw)
+        .min(ph);
+    let full_scan = band * 2 >= ph || band * 2 >= pw;
+
+    if full_scan {
+        mask_pixmap.data_mut().fill(0);
+    } else {
+        clear_mask_rows(mask_pixmap, 0, band);
+        clear_mask_rows(mask_pixmap, ph - band, ph);
+        let data = mask_pixmap.data_mut();
+        for py in band..(ph - band) {
+            let row_off = py * pw * 4;
+            data[row_off..row_off + band * 4].fill(0);
+            data[row_off + (pw - band) * 4..row_off + pw * 4].fill(0);
+        }
+    }
+
+    let mask_paint = make_paint(Color::WHITE);
+    for edge in 0..4usize {
+        let (tf, length) = perimeter_edge_transform(edge, w, h, ctx.scale_tf);
+        let start = edge * n / 4;
+        let end = (edge + 1) * n / 4;
+        let count = end.saturating_sub(start).max(1);
+        let pitch = length / count as f32;
+        for i in 0..count {
+            let idx = (start + i).min(n - 1);
+            let depth = ch * 0.45 * ctx.val(idx) + 4.0;
+            if let Some(rect) = Rect::from_xywh(i as f32 * pitch, 0.0, pitch + 0.5, depth) {
+                mask_pixmap.fill_rect(rect, &mask_paint, tf, None);
+            }
+        }
+    }
+
+    let inv_scale = 1.0 / ctx.dims.scale_factor;
+    let fade_dir = ctx.config.fade_direction;
+    let fade_amt = ctx.config.fade_amount;
+    let mask_data = mask_pixmap.data();
+    let dst_data = pixmap.data_mut();
+
+    let mut shade_pixel = |px: usize, py: usize| {
+        let off = (py * pw + px) * 4;
+        let cov = mask_data[off + 3];
+        if cov == 0 {
+            return;
+        }
+        let lx = (px as f32 + 0.5) * inv_scale;
+        let ly = (py as f32 + 0.5) * inv_scale;
+        let d_top = ly;
+        let d_bottom = (h - ly).max(0.0);
+        let d_left = lx;
+        let d_right = (w - lx).max(0.0);
+        let min_edge = d_top.min(d_bottom).min(d_left).min(d_right);
+
+        let (edge, along, length) = if min_edge == d_top {
+            (0usize, lx, w)
+        } else if min_edge == d_right {
+            (1usize, ly, h)
+        } else if min_edge == d_bottom {
+            (2usize, (w - lx).max(0.0), w)
+        } else {
+            (3usize, (h - ly).max(0.0), h)
+        };
+
+        let start = edge * n / 4;
+        let end = (edge + 1) * n / 4;
+        let count = end.saturating_sub(start).max(1);
+        let local_i = ((along / length.max(1.0) * count as f32).floor() as usize).min(count - 1);
+        let idx = (start + local_i).min(n - 1);
+        let depth = (ch * 0.45 * ctx.val(idx) + 4.0).max(1.0);
+        let norm_y = (min_edge / depth).clamp(0.0, 1.0);
+        let base = scratch.bar_colors[idx];
+        let alpha = apply_fade_alpha(base[3], norm_y, fade_dir, fade_amt);
+        composite_premul_pixel(
+            &mut dst_data[off..off + 4],
+            [base[0], base[1], base[2], alpha],
+            cov,
+        );
+    };
+
+    if full_scan {
+        for py in 0..ph {
+            for px in 0..pw {
+                shade_pixel(px, py);
+            }
+        }
+    } else {
+        for py in 0..band {
+            for px in 0..pw {
+                shade_pixel(px, py);
+            }
+        }
+        for py in band..(ph - band) {
+            for px in 0..band {
+                shade_pixel(px, py);
+            }
+            for px in (pw - band)..pw {
+                shade_pixel(px, py);
+            }
+        }
+        for py in (ph - band)..ph {
+            for px in 0..pw {
+                shade_pixel(px, py);
+            }
+        }
+    }
+}
+
+#[inline]
+fn perimeter_edge_transform(edge: usize, w: f32, h: f32, scale_tf: Transform) -> (Transform, f32) {
+    match edge {
+        0 => (scale_tf, w),
+        1 => (scale_tf.pre_translate(w, 0.0).pre_rotate(90.0), h),
+        2 => (scale_tf.pre_translate(w, h).pre_rotate(180.0), w),
+        _ => (scale_tf.pre_translate(0.0, h).pre_rotate(-90.0), h),
     }
 }
 
@@ -1617,7 +2050,7 @@ fn render_monitor(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_
     let h = ctx.logical_h();
     let ch = ctx.content_h();
     let n = ctx.bars;
-    let step = w / n as f32;
+    let denom = (n.saturating_sub(1)).max(1) as f32;
 
     let base_y = match ctx.config.position {
         Position::Top => 2.0,
@@ -1638,7 +2071,7 @@ fn render_monitor(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_
 
     scratch.points.clear();
     for i in 0..n {
-        let u = (i as f32 + 0.5) / n as f32;
+        let u = if n <= 1 { 0.0 } else { i as f32 / denom };
         let val = ctx.val(i);
         let y = match ctx.config.position {
             Position::Top => val * ch,
@@ -1648,44 +2081,43 @@ fn render_monitor(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_
                 base_y - (val * 0.7 + val * 0.3 * osc) * ch * 0.48
             }
         };
-        scratch.points.push(((i as f32 + 0.5) * step, y));
+        scratch.points.push((u * w, y));
     }
+    compute_polyline_tangents(&scratch.points, &mut scratch.tangents);
 
     let lw = ctx.config.thickness * 3.2 + 1.0;
-    // Wide phosphor bloom.
-    stroke_smooth_ramp_curve(
+    stroke_hermite_ramp_curve(
         pixmap,
         &mut scratch.path,
         &scratch.points,
+        &scratch.tangents,
         &scratch.bar_colors,
         lw + 8.0 + ctx.config.bloom * 12.0,
-        0.22 + ctx.config.bloom * 0.18,
+        0.2 + ctx.config.bloom * 0.16,
         0.35,
         ctx.scale_tf,
     );
-    // Colored phosphor body.
-    stroke_smooth_ramp_curve(
+    stroke_hermite_ramp_curve(
         pixmap,
         &mut scratch.path,
         &scratch.points,
+        &scratch.tangents,
         &scratch.bar_colors,
         lw * 1.4,
         0.85,
         0.25,
         ctx.scale_tf,
     );
-    // Bright near-white CRT hot core.
+
     let core_paint = make_paint(rgba_to_color([1.0, 1.0, 0.96, 0.9], 1.0));
     let core_stroke = round_stroke((lw * 0.55).max(1.0));
     let pts = &scratch.points;
+    let tangents = &scratch.tangents;
     if pts.len() >= 2 {
         scratch.path.with_path(
             |pb| {
                 pb.move_to(pts[0].0, pts[0].1);
-                for i in 0..pts.len() - 1 {
-                    let mx = (pts[i].0 + pts[i + 1].0) * 0.5;
-                    pb.cubic_to(mx, pts[i].1, mx, pts[i + 1].1, pts[i + 1].0, pts[i + 1].1);
-                }
+                push_hermite_segments(pb, pts, tangents);
             },
             |path| pixmap.stroke_path(path, &core_paint, &core_stroke, ctx.scale_tf, None),
         );
@@ -1709,7 +2141,7 @@ fn render_monitor(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_
 }
 
 // -----------------------------------------------------------------------------
-// Style 15: Horizon (dual-layer synthwave sky wave + shimmering reflection)
+// Style 15: Horizon (monotone Hermite dual-layer sky + water reflection)
 // -----------------------------------------------------------------------------
 
 fn render_horizon(
@@ -1722,7 +2154,7 @@ fn render_horizon(
     let h = ctx.logical_h();
     let ch = ctx.content_h();
     let n = ctx.bars;
-    let step = w / n as f32;
+    let denom = (n.saturating_sub(1)).max(1) as f32;
 
     let (horizon_y, upper_span, lower_span) = match ctx.config.position {
         Position::Top => (ch * 0.58, ch * 0.55, ch * 0.40),
@@ -1730,141 +2162,134 @@ fn render_horizon(
         Position::Center => (h * 0.5, ch * 0.48, ch * 0.42),
     };
 
+    let mut max_val = 0.0_f32;
     scratch.points.clear();
     scratch.points2.clear();
     for i in 0..n {
-        let x = (i as f32 + 0.5) * step;
+        let x = if n <= 1 { 0.0 } else { (i as f32 / denom) * w };
         let val = ctx.val(i);
+        max_val = max_val.max(val);
         scratch.points.push((x, horizon_y - val * upper_span));
         scratch.points2.push((x, horizon_y + val * lower_span));
     }
-    if scratch.points.len() < 2 {
-        return;
-    }
 
-    // 1. Upper sky wave filled into reusable mask and shaded.
-    mask_pixmap.data_mut().fill(0);
-    let mask_paint = make_paint(Color::WHITE);
-    let pts_up = &scratch.points;
-    scratch.path.with_path(
-        |pb| {
-            pb.move_to(0.0, horizon_y);
-            pb.line_to(0.0, pts_up[0].1);
-            pb.line_to(pts_up[0].0, pts_up[0].1);
-            for i in 0..pts_up.len() - 1 {
-                let cx = (pts_up[i].0 + pts_up[i + 1].0) * 0.5;
-                pb.cubic_to(
-                    cx,
-                    pts_up[i].1,
-                    cx,
-                    pts_up[i + 1].1,
-                    pts_up[i + 1].0,
-                    pts_up[i + 1].1,
+    if scratch.points.len() >= 2 && max_val > 0.0005 {
+        let pw = pixmap.width() as usize;
+        let ph = pixmap.height() as usize;
+        let inv_scale = 1.0 / ctx.dims.scale_factor;
+        let mask_paint = make_paint(Color::WHITE);
+
+        // Precompute smooth normalized Hermite heights (1.0 scale) and ramp colors once per column.
+        populate_column_cache(scratch, ctx, pw, 1.0);
+
+        // 1. Upper sky wave filled into tight-Y mask rows and shaded smoothly.
+        compute_polyline_tangents(&scratch.points, &mut scratch.tangents);
+        let (py_up_min, py_up_max) = physical_y_bounds(
+            (horizon_y - max_val * upper_span).max(0.0),
+            horizon_y,
+            ctx.dims.scale_factor,
+            ph,
+        );
+        clear_mask_rows(mask_pixmap, py_up_min, py_up_max);
+
+        let pts_up = &scratch.points;
+        let tangents_up = &scratch.tangents;
+        scratch.path.with_path(
+            |pb| {
+                pb.move_to(0.0, horizon_y);
+                pb.line_to(pts_up[0].0, pts_up[0].1);
+                push_hermite_segments(pb, pts_up, tangents_up);
+                pb.line_to(w, horizon_y);
+                pb.close();
+            },
+            |path| mask_pixmap.fill_path(path, &mask_paint, FillRule::Winding, ctx.scale_tf, None),
+        );
+
+        let mask_data = mask_pixmap.data();
+        let dst_data = pixmap.data_mut();
+        for py in py_up_min..py_up_max {
+            let ly = (py as f32 + 0.5) * inv_scale;
+            if ly > horizon_y + 1.0 {
+                break;
+            }
+            let row_off = py * pw * 4;
+            for px in 0..pw {
+                let off = row_off + px * 4;
+                let cov = mask_data[off + 3];
+                if cov == 0 {
+                    continue;
+                }
+                let local_h = (scratch.col_heights[px] * upper_span).max(1.0);
+                let norm_y = ((horizon_y - ly) / local_h).clamp(0.0, 1.0);
+                let base = scratch.col_colors[px];
+                let alpha = apply_fade_alpha(
+                    base[3],
+                    norm_y,
+                    ctx.config.fade_direction,
+                    ctx.config.fade_amount,
+                );
+                composite_premul_pixel(
+                    &mut dst_data[off..off + 4],
+                    [base[0], base[1], base[2], alpha],
+                    cov,
                 );
             }
-            pb.line_to(w, pts_up[pts_up.len() - 1].1);
-            pb.line_to(w, horizon_y);
-            pb.close();
-        },
-        |path| mask_pixmap.fill_path(path, &mask_paint, FillRule::Winding, ctx.scale_tf, None),
-    );
-
-    let pw = pixmap.width() as usize;
-    let ph = pixmap.height() as usize;
-    let inv_scale = 1.0 / ctx.dims.scale_factor;
-    let mask_data = mask_pixmap.data();
-    let dst_data = pixmap.data_mut();
-    for py in 0..ph {
-        let ly = (py as f32 + 0.5) * inv_scale;
-        if ly > horizon_y + 2.0 {
-            break;
         }
-        let row_off = py * pw * 4;
-        for px in 0..pw {
-            let off = row_off + px * 4;
-            let cov = mask_data[off + 3];
-            if cov == 0 {
+
+        // 2. Shimmering lower reflection filled into tight-Y mask rows.
+        compute_polyline_tangents(&scratch.points2, &mut scratch.tangents);
+        let (py_dn_min, py_dn_max) = physical_y_bounds(
+            horizon_y,
+            (horizon_y + max_val * lower_span).min(h),
+            ctx.dims.scale_factor,
+            ph,
+        );
+        clear_mask_rows(mask_pixmap, py_dn_min, py_dn_max);
+
+        let pts_dn = &scratch.points2;
+        let tangents_dn = &scratch.tangents;
+        scratch.path.with_path(
+            |pb| {
+                pb.move_to(0.0, horizon_y);
+                pb.line_to(pts_dn[0].0, pts_dn[0].1);
+                push_hermite_segments(pb, pts_dn, tangents_dn);
+                pb.line_to(w, horizon_y);
+                pb.close();
+            },
+            |path| mask_pixmap.fill_path(path, &mask_paint, FillRule::Winding, ctx.scale_tf, None),
+        );
+
+        let mask_data = mask_pixmap.data();
+        let dst_data = pixmap.data_mut();
+        let t = ctx.frame.idle_time;
+        for py in py_dn_min..py_dn_max {
+            let ly = (py as f32 + 0.5) * inv_scale;
+            if ly < horizon_y - 1.0 {
                 continue;
             }
-            let lx = (px as f32 + 0.5) * inv_scale;
-            let u = (lx / w.max(1.0)).clamp(0.0, 1.0);
-            let idx = ((u * n as f32).floor() as usize).min(n - 1);
-            let local_h = (ctx.val(idx) * upper_span).max(1.0);
-            let norm_y = ((horizon_y - ly) / local_h).clamp(0.0, 1.0);
-            let base = interpolate_ramp(ctx.ramp, u);
-            let alpha = apply_fade_alpha(
-                base[3],
-                norm_y,
-                ctx.config.fade_direction,
-                ctx.config.fade_amount,
-            );
-            composite_premul_pixel(
-                &mut dst_data[off..off + 4],
-                [base[0], base[1], base[2], alpha],
-                cov,
-            );
-        }
-    }
-
-    // 2. Shimmering lower reflection via mask + horizontal water ripple bands.
-    mask_pixmap.data_mut().fill(0);
-    let pts_dn = &scratch.points2;
-    scratch.path.with_path(
-        |pb| {
-            pb.move_to(0.0, horizon_y);
-            pb.line_to(0.0, pts_dn[0].1);
-            pb.line_to(pts_dn[0].0, pts_dn[0].1);
-            for i in 0..pts_dn.len() - 1 {
-                let cx = (pts_dn[i].0 + pts_dn[i + 1].0) * 0.5;
-                pb.cubic_to(
-                    cx,
-                    pts_dn[i].1,
-                    cx,
-                    pts_dn[i + 1].1,
-                    pts_dn[i + 1].0,
-                    pts_dn[i + 1].1,
+            let dy = (ly - horizon_y).max(0.0);
+            let band = ((dy * 0.85 - t * 3.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let row_off = py * pw * 4;
+            for px in 0..pw {
+                let off = row_off + px * 4;
+                let cov = mask_data[off + 3];
+                if cov == 0 {
+                    continue;
+                }
+                let local_h = (scratch.col_heights[px] * lower_span).max(1.0);
+                let norm_y = (dy / local_h).clamp(0.0, 1.0);
+                let base = scratch.col_colors[px];
+                let alpha = (1.0 - norm_y * 0.72) * (0.42 + 0.32 * band) * base[3];
+                composite_premul_pixel(
+                    &mut dst_data[off..off + 4],
+                    [base[0], base[1], base[2], alpha],
+                    cov,
                 );
             }
-            pb.line_to(w, pts_dn[pts_dn.len() - 1].1);
-            pb.line_to(w, horizon_y);
-            pb.close();
-        },
-        |path| mask_pixmap.fill_path(path, &mask_paint, FillRule::Winding, ctx.scale_tf, None),
-    );
-
-    let mask_data = mask_pixmap.data();
-    let dst_data = pixmap.data_mut();
-    let t = ctx.frame.idle_time;
-    for py in 0..ph {
-        let ly = (py as f32 + 0.5) * inv_scale;
-        if ly < horizon_y - 1.0 {
-            continue;
-        }
-        let dy = (ly - horizon_y).max(0.0);
-        let band = ((dy * 0.85 - t * 3.0).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
-        let row_off = py * pw * 4;
-        for px in 0..pw {
-            let off = row_off + px * 4;
-            let cov = mask_data[off + 3];
-            if cov == 0 {
-                continue;
-            }
-            let lx = (px as f32 + 0.5) * inv_scale;
-            let u = (lx / w.max(1.0)).clamp(0.0, 1.0);
-            let idx = ((u * n as f32).floor() as usize).min(n - 1);
-            let local_h = (ctx.val(idx) * lower_span).max(1.0);
-            let norm_y = (dy / local_h).clamp(0.0, 1.0);
-            let base = interpolate_ramp(ctx.ramp, u);
-            let alpha = (1.0 - norm_y * 0.72) * (0.42 + 0.32 * band) * base[3];
-            composite_premul_pixel(
-                &mut dst_data[off..off + 4],
-                [base[0], base[1], base[2], alpha],
-                cov,
-            );
         }
     }
 
-    // 3. Horizon hairline and upper bloom accent.
+    // 3. Horizon hairline.
     let line_paint = make_paint(rgba_to_color(brighten_rgba(ctx.ramp[0], 0.45), 0.7));
     let line_stroke = round_stroke(1.8);
     scratch.path.with_path(
@@ -2007,7 +2432,7 @@ mod tests {
         assert!(bgra.iter().all(|&b| b == 0));
 
         // 18 is not divisible by 4; changing the 18th band must change rendered output.
-        let mut low = vec![0.0_f32; 18];
+        let low = vec![0.0_f32; 18];
         let mut high = vec![0.0_f32; 18];
         high[17] = 1.0;
         let peaks = vec![0.0_f32; 18];
@@ -2040,7 +2465,42 @@ mod tests {
         let mut swapped = [0u8; 4];
         copy_rgba_to_bgra(&rgba, &mut swapped);
         assert_eq!(swapped, [30, 20, 10, 200]);
+    }
 
-        low[0] = 0.0;
+    #[test]
+    fn hermite_interpolation_is_monotone_bounded_and_hits_exact_endpoints() {
+        let cfg = Config::default();
+        let colors = Colors::default();
+        let dims = SurfaceDimensions::new(320, 180, 1.0, 120.0);
+        let data = [0.0_f32, 0.0, 1.0, 0.0, 0.5];
+        let peaks = [0.0_f32; 5];
+        let frame = DspFrame {
+            data: &data,
+            peaks: &peaks,
+            idle_time: 0.0,
+            beat_energy: 0.0,
+        };
+        let ctx = DrawCtx {
+            config: &cfg,
+            ramp: colors.ramp(),
+            frame: &frame,
+            dims,
+            bars: data.len(),
+            scale_tf: Transform::identity(),
+        };
+
+        assert!((sample_hermite_linear(&ctx, 0.0) - 0.0).abs() < 1e-6);
+        assert!((sample_hermite_linear(&ctx, 0.5) - 1.0).abs() < 1e-6);
+        assert!((sample_hermite_linear(&ctx, 1.0) - 0.5).abs() < 1e-6);
+
+        // No negative undershoot or >1.0 overshoot across a sharp isolated impulse.
+        for s in 0..=200 {
+            let u = s as f32 / 200.0;
+            let v = sample_hermite_linear(&ctx, u);
+            assert!(
+                (0.0..=1.0).contains(&v),
+                "out-of-bounds Hermite value {v} at u={u}"
+            );
+        }
     }
 }

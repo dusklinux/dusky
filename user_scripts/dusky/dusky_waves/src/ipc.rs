@@ -136,6 +136,7 @@ pub struct StatusSnapshot {
     pub bars: u32,
     pub fps: u32,
     pub renderer: String,
+    pub gpu_adapter: Option<String>,
     pub outputs: Vec<String>,
     pub cava_running: bool,
 }
@@ -424,9 +425,11 @@ pub fn dispatch_client_command(cmd: IpcCommand) -> Result<IpcResponse, String> {
 
 /// Dispatches a control command with injectable socket, lock path, timeout, and service controller.
 ///
-/// Shortcut commands (`toggle`, `overlay`, `enable`) serialize on `client_lock_path`, start the
-/// user service if inactive (translating `toggle` -> idempotent `enable`), and retry until the
-/// daemon socket accepts and acknowledges the applied command.
+/// Shortcut commands (`toggle`, `overlay`, `enable`) first attempt a direct control-socket
+/// send to avoid lockfile contention and `systemctl --user` fork/exec latency when the daemon
+/// is already running. If the socket is unavailable, they serialize on `client_lock_path`,
+/// start the user service if inactive (translating `toggle` -> idempotent `enable`), and retry
+/// until the daemon socket accepts and acknowledges the applied command.
 pub fn dispatch_client_command_with<S: ServiceController>(
     cmd: IpcCommand,
     sock_path: &Path,
@@ -443,6 +446,13 @@ pub fn dispatch_client_command_with<S: ServiceController>(
             )),
             Err(ClientSendError::Failed(err)) => Err(err),
         };
+    }
+
+    // Fast path: talk straight to the live daemon socket with zero systemd/lock overhead.
+    match send_command_once(sock_path, cmd) {
+        Ok(resp) => return Ok(resp),
+        Err(ClientSendError::Failed(err)) => return Err(err),
+        Err(ClientSendError::Unavailable(_)) => {}
     }
 
     if let Some(parent) = client_lock.parent() {
@@ -665,6 +675,7 @@ mod tests {
                     bars: 72,
                     fps: 60,
                     renderer: "gpu".into(),
+                    gpu_adapter: Some("Intel Iris Xe".into()),
                     outputs: vec!["DP-1".into()],
                     cava_running: true,
                 };
@@ -732,7 +743,7 @@ mod tests {
         assert_eq!(r1, IpcResponse::ok());
         assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
 
-        // Case 2: Now active + Toggle -> sends Toggle without restarting.
+        // Case 2: Now active + Toggle -> fast-path direct socket send without restarting.
         let r2 = dispatch_client_command_with(
             IpcCommand::Toggle,
             &sock,
@@ -744,7 +755,8 @@ mod tests {
         assert_eq!(r2, IpcResponse::ok());
         assert_eq!(fake.starts.load(Ordering::SeqCst), 1);
 
-        // Case 3: Inactive + Overlay -> starts service and sends Overlay (not Enable).
+        // Case 3: Stopped daemon (no socket) + Overlay -> starts service and sends Overlay (not Enable).
+        drop(srv_holder.lock().unwrap().take());
         fake.active.store(false, Ordering::SeqCst);
         let r3 = dispatch_client_command_with(
             IpcCommand::Overlay,

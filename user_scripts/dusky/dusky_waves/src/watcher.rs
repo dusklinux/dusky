@@ -21,7 +21,6 @@ pub const MISSING_DIR_RETRY: Duration = Duration::from_secs(2);
 const WATCH_MASK: u32 = libc::IN_CLOSE_WRITE
     | libc::IN_MOVED_TO
     | libc::IN_CREATE
-    | libc::IN_ATTRIB
     | libc::IN_DELETE_SELF
     | libc::IN_MOVE_SELF;
 
@@ -190,33 +189,33 @@ impl DirWatcher {
         }
 
         let dir_gone = (mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_IGNORED)) != 0;
+        let mut removed_wd = false;
 
         if self.config_wd == Some(wd) {
             if dir_gone {
-                if (mask & libc::IN_IGNORED) == 0 {
+                if (mask & libc::IN_IGNORED) == 0 && !removed_wd {
                     unsafe {
                         let _ = libc::inotify_rm_watch(self.fd.as_raw_fd(), wd);
                     }
+                    removed_wd = true;
                 }
                 self.config_wd = None;
                 out.watches_invalidated = true;
-                return;
-            }
-            if name == Some(self.config_filename.as_str()) {
+            } else if name == Some(self.config_filename.as_str()) {
                 out.config_changed = true;
             }
-        } else if self.colors_wd == Some(wd) {
+        }
+
+        if self.colors_wd == Some(wd) {
             if dir_gone {
-                if (mask & libc::IN_IGNORED) == 0 {
+                if (mask & libc::IN_IGNORED) == 0 && !removed_wd {
                     unsafe {
                         let _ = libc::inotify_rm_watch(self.fd.as_raw_fd(), wd);
                     }
                 }
                 self.colors_wd = None;
                 out.watches_invalidated = true;
-                return;
-            }
-            if let Some(fname) = name
+            } else if let Some(fname) = name
                 && COLOR_FILENAMES.contains(&fname)
             {
                 out.colors_changed = true;

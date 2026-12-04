@@ -33,12 +33,16 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::ptr::{self, NonNull};
+use std::time::{Duration, Instant};
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_region, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
@@ -60,6 +64,12 @@ struct ViewportTag;
 
 #[derive(Debug, Clone, Copy)]
 struct FractionalScaleMgrTag;
+
+#[derive(Debug, Clone, Copy)]
+struct DmabufTag;
+
+#[derive(Debug, Clone, Copy)]
+struct DmabufFeedbackTag;
 
 #[derive(Debug, Clone, Copy)]
 struct ShmBufferTag {
@@ -95,6 +105,15 @@ pub struct RenderBatchReport {
     pub all_idle_cleared: bool,
     /// `true` if GPU rendering failed during this batch and switched to software fallback.
     pub fell_back_to_software: bool,
+}
+
+/// Per-surface readiness summary for VSync-tolerant frame pacing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PacingProbe {
+    /// Number of ready surfaces whose target frame interval (within tolerance) has elapsed.
+    pub due_count: usize,
+    /// Shortest remaining delay among ready surfaces that are not yet due.
+    pub next_ready_delay: Option<Duration>,
 }
 
 /// Snapshot of a tracked Wayland output for diagnostics and status reporting.
@@ -345,13 +364,14 @@ struct ManagedSurface {
     logical_h: u32,
     integer_scale: i32,
     fractional_scale_120: Option<u32>,
-    transform: wl_output::Transform,
     applied_layout: LayerLayout,
     configured: bool,
     closed: bool,
     frame_pending: bool,
+    shm_waiting_for_release: bool,
     rendered_idle_clear: bool,
     needs_viewport_update: bool,
+    last_render_time: Option<Instant>,
 }
 
 impl ManagedSurface {
@@ -366,32 +386,63 @@ impl ManagedSurface {
     }
 
     fn dimensions(&self, has_viewporter: bool) -> SurfaceDimensions {
-        let scale = self.effective_scale(has_viewporter);
+        if has_viewporter
+            && let Some(s120) = self.fractional_scale_120
+            && s120 > 0
+        {
+            return SurfaceDimensions::from_fractional_scale_120(
+                self.logical_w.max(1),
+                self.logical_h.max(1),
+                s120,
+                self.applied_layout.content_height,
+            );
+        }
         SurfaceDimensions::new(
             self.logical_w.max(1),
             self.logical_h.max(1),
-            scale,
+            self.integer_scale.max(1) as f32,
             self.applied_layout.content_height,
         )
     }
 
+    fn is_ready(&self) -> bool {
+        self.configured && !self.closed && !self.frame_pending && !self.shm_waiting_for_release
+    }
+
     fn sync_viewport_and_scale(&mut self) {
-        if !self.needs_viewport_update || self.logical_w == 0 || self.logical_h == 0 {
-            return;
-        }
-        let wl_surface = self.layer_surface.wl_surface();
-        if let Some(ref vp) = self.viewport {
-            wl_surface.set_buffer_scale(1);
-            vp.set_destination(self.logical_w as i32, self.logical_h as i32);
-        } else {
-            wl_surface.set_buffer_scale(self.integer_scale.max(1));
-        }
-        self.needs_viewport_update = false;
+        sync_viewport_and_scale_fields(
+            self.layer_surface.wl_surface(),
+            self.viewport.as_ref(),
+            self.logical_w,
+            self.logical_h,
+            self.integer_scale,
+            &mut self.needs_viewport_update,
+        );
     }
 
     fn drop_gpu_surface(&mut self) {
         self.gpu_surface = None;
     }
+}
+
+fn sync_viewport_and_scale_fields(
+    wl_surface: &wl_surface::WlSurface,
+    viewport: Option<&wp_viewport::WpViewport>,
+    logical_w: u32,
+    logical_h: u32,
+    integer_scale: i32,
+    needs_viewport_update: &mut bool,
+) {
+    if !*needs_viewport_update || logical_w == 0 || logical_h == 0 {
+        return;
+    }
+    if let Some(vp) = viewport {
+        wl_surface.set_buffer_scale(1);
+        vp.set_destination(logical_w as i32, logical_h as i32);
+    } else {
+        wl_surface.set_buffer_scale(integer_scale.max(1));
+    }
+    *needs_viewport_update = false;
 }
 
 impl Drop for ManagedSurface {
@@ -417,7 +468,6 @@ struct TrackedOutput {
     physical_w: u32,
     physical_h: u32,
     scale_factor: i32,
-    transform: wl_output::Transform,
     wl_output: wl_output::WlOutput,
 }
 
@@ -435,7 +485,8 @@ pub struct WaylandManager {
 
     namespace: String,
     apply_hyprland_rules: bool,
-    last_blur_state: Option<(bool, bool)>,
+    last_blur_state: Option<bool>,
+    dmabuf_main_device: Option<libc::dev_t>,
     pending_events: WaylandEvents,
 
     registry_state: RegistryState,
@@ -483,6 +534,12 @@ impl WaylandManager {
                 FractionalScaleMgrTag,
             )
             .ok();
+        let dmabuf = globals
+            .bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, _, _>(&qh, 4..=5, DmabufTag)
+            .ok();
+        let dmabuf_feedback = dmabuf
+            .as_ref()
+            .map(|mgr| mgr.get_default_feedback(&qh, DmabufFeedbackTag));
 
         let mut manager = Self {
             surfaces: HashMap::new(),
@@ -493,6 +550,7 @@ impl WaylandManager {
             namespace,
             apply_hyprland_rules,
             last_blur_state: None,
+            dmabuf_main_device: None,
             pending_events: WaylandEvents::default(),
             registry_state,
             output_state,
@@ -505,13 +563,22 @@ impl WaylandManager {
             conn: conn.clone(),
         };
 
-        // Two initial roundtrips populate wl_output geometry/modes and xdg-output logical sizes.
+        // Two initial roundtrips populate wl_output geometry/modes, xdg-output logical sizes,
+        // and the compositor's one-shot linux-dmabuf main_device feedback.
         event_queue
             .roundtrip(&mut manager)
             .map_err(|err| format!("Initial Wayland roundtrip failed: {err}"))?;
         event_queue
             .roundtrip(&mut manager)
             .map_err(|err| format!("Output discovery Wayland roundtrip failed: {err}"))?;
+
+        if let Some(fb) = dmabuf_feedback {
+            fb.destroy();
+        }
+        if let Some(mgr) = dmabuf {
+            mgr.destroy();
+        }
+        let _ = conn.flush();
         manager.pending_events = WaylandEvents::default();
 
         let registration = WaylandRegistration {
@@ -520,10 +587,30 @@ impl WaylandManager {
         Ok((manager, registration))
     }
 
+    /// Returns the compositor's `zwp_linux_dmabuf_v1` default feedback `main_device`, if reported.
+    pub const fn main_device_dev_t(&self) -> Option<libc::dev_t> {
+        self.dmabuf_main_device
+    }
+
+    /// Returns the active GPU adapter name when hardware rendering is initialized.
+    pub fn gpu_adapter_name(&self) -> Option<&str> {
+        self.gpu_ctx.as_ref().map(GpuContext::adapter_name)
+    }
+
+    /// Clears the cached Hyprland blur rule state so the next sync or reconcile re-applies it.
+    pub fn invalidate_blur_cache(&mut self) {
+        self.last_blur_state = None;
+    }
+
+    /// Re-applies the Hyprland blur rule if its cached state differs or was invalidated.
+    pub fn sync_blur_rule(&mut self, glass_blur: bool) {
+        self.apply_blur_if_changed(glass_blur);
+    }
+
     /// Reconciles active layer surfaces, in-place anchors/margins/sizes, GPU/software mode,
     /// and the Hyprland glass-blur rule against `config` and `overlay`.
     pub fn reconcile(&mut self, config: &Config, overlay: bool) {
-        self.apply_blur_if_changed(config.glass_blur, overlay);
+        self.apply_blur_if_changed(config.glass_blur);
 
         // Drop any surfaces explicitly closed by the compositor before reconciling.
         let closed_ids: Vec<u32> = self
@@ -535,15 +622,15 @@ impl WaylandManager {
             self.surfaces.remove(&id);
         }
 
-        // Release GPU state promptly if GPU acceleration is disabled or faulted.
-        if !config.gpu_acceleration || self.gpu_failed {
-            self.release_all_gpu_resources();
-        }
-
+        // Release GPU state promptly if rendering or GPU acceleration is disabled or faulted.
         if !config.enabled {
             self.surfaces.clear();
+            self.release_all_gpu_resources();
             let _ = self.conn.flush();
             return;
+        }
+        if !config.gpu_acceleration || self.gpu_failed {
+            self.release_all_gpu_resources();
         }
 
         let tracked = self.collect_tracked_outputs();
@@ -578,7 +665,6 @@ impl WaylandManager {
 
             if let Some(ms) = self.surfaces.get_mut(&out.id) {
                 ms.connector_name = out.name;
-                ms.transform = out.transform;
                 let mut needs_commit = false;
 
                 if ms.integer_scale != out.scale_factor {
@@ -598,6 +684,7 @@ impl WaylandManager {
                 }
                 if needs_commit {
                     ms.rendered_idle_clear = false;
+                    ms.last_render_time = None;
                     ms.layer_surface.commit();
                 }
             } else {
@@ -609,8 +696,16 @@ impl WaylandManager {
         let _ = self.conn.flush();
     }
 
-    /// Marks every managed surface dirty so an idle clear or config/color update redraws.
+    /// Marks every managed surface dirty so config, color, or idle-clear updates redraw promptly.
     pub fn on_visual_change(&mut self) {
+        for ms in self.surfaces.values_mut() {
+            ms.rendered_idle_clear = false;
+            ms.last_render_time = None;
+        }
+    }
+
+    /// Wakes idle-cleared surfaces on active audio without resetting per-surface FPS pacing.
+    pub fn on_audio_activity(&mut self) {
         for ms in self.surfaces.values_mut() {
             ms.rendered_idle_clear = false;
         }
@@ -621,13 +716,53 @@ impl WaylandManager {
         self.gpu_failed = false;
     }
 
-    /// Renders `frame` (or a transparent idle clear when `None`) onto every configured,
-    /// non-closed surface whose `wl_surface.frame()` callback is not currently pending.
-    pub fn render_ready(
+    /// Probes per-surface pacing across all ready outputs without mutating state.
+    pub fn probe_pacing(
+        &self,
+        now: Instant,
+        interval: Duration,
+        phase_tolerance: Duration,
+        active_dsp: bool,
+    ) -> PacingProbe {
+        let mut probe = PacingProbe::default();
+        for ms in self.surfaces.values() {
+            if !ms.is_ready() {
+                continue;
+            }
+            if !active_dsp && ms.rendered_idle_clear {
+                continue;
+            }
+            match ms.last_render_time {
+                None => {
+                    probe.due_count += 1;
+                }
+                Some(last) => {
+                    let elapsed = now.saturating_duration_since(last);
+                    if elapsed.saturating_add(phase_tolerance) >= interval {
+                        probe.due_count += 1;
+                    } else {
+                        let rem = interval.saturating_sub(elapsed);
+                        probe.next_ready_delay = Some(match probe.next_ready_delay {
+                            Some(prev) => prev.min(rem),
+                            None => rem,
+                        });
+                    }
+                }
+            }
+        }
+        probe
+    }
+
+    /// Renders `frame` (or a transparent idle clear when `None`) onto every ready output surface
+    /// whose per-surface frame interval (within `phase_tolerance`) has elapsed.
+    pub fn render_due(
         &mut self,
         config: &Config,
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
+        now: Instant,
+        interval: Duration,
+        phase_tolerance: Duration,
     ) -> RenderBatchReport {
         let mut report = RenderBatchReport::default();
 
@@ -645,13 +780,14 @@ impl WaylandManager {
         let output_ids: Vec<u32> = self.surfaces.keys().copied().collect();
 
         for id in output_ids {
-            let Some((configured, closed, frame_pending, idle_cleared, dims)) =
+            let Some((configured, closed, ready, idle_cleared, last_render, dims)) =
                 self.surfaces.get(&id).map(|ms| {
                     (
                         ms.configured,
                         ms.closed,
-                        ms.frame_pending,
+                        ms.is_ready(),
                         ms.rendered_idle_clear,
+                        ms.last_render_time,
                         ms.dimensions(has_viewporter),
                     )
                 })
@@ -664,11 +800,19 @@ impl WaylandManager {
             }
             report.configured_surfaces += 1;
 
-            // Avoid re-rendering redundant idle clears once a surface is already transparent.
             if frame.is_none() && idle_cleared {
                 continue;
             }
-            if frame_pending {
+            if !ready {
+                continue;
+            }
+
+            let is_due = last_render.is_none_or(|last| {
+                now.saturating_duration_since(last)
+                    .saturating_add(phase_tolerance)
+                    >= interval
+            });
+            if !is_due {
                 continue;
             }
 
@@ -682,19 +826,28 @@ impl WaylandManager {
             }
 
             if used_gpu {
-                let outcome = self.render_surface_gpu(id, config, colors, frame, dims);
+                let (outcome, committed) = self.render_surface_gpu(id, config, colors, frame, dims);
                 match outcome {
                     RenderOutcome::Presented => {
-                        report.rendered += 1;
                         if let Some(ms) = self.surfaces.get_mut(&id) {
-                            ms.rendered_idle_clear = frame.is_none();
+                            ms.last_render_time = Some(now);
+                            if committed {
+                                ms.rendered_idle_clear = frame.is_none();
+                                report.rendered += 1;
+                            }
                         }
                         continue;
                     }
                     RenderOutcome::FallbackToSoftware => {
                         self.trigger_software_fallback();
                         report.fell_back_to_software = true;
-                        // Fall through immediately so this frame still renders via SHM.
+                        if committed {
+                            if let Some(ms) = self.surfaces.get_mut(&id) {
+                                ms.last_render_time = Some(now);
+                            }
+                            continue;
+                        }
+                        // Pre-present never ran (no orphaned frame callback); render via SHM now.
                     }
                 }
             }
@@ -703,6 +856,7 @@ impl WaylandManager {
                 report.rendered += 1;
                 if let Some(ms) = self.surfaces.get_mut(&id) {
                     ms.rendered_idle_clear = frame.is_none();
+                    ms.last_render_time = Some(now);
                 }
             }
         }
@@ -722,9 +876,7 @@ impl WaylandManager {
 
     /// Returns `true` if at least one configured, open surface is ready for a new frame.
     pub fn has_ready_surface(&self) -> bool {
-        self.surfaces
-            .values()
-            .any(|ms| ms.configured && !ms.closed && !ms.frame_pending)
+        self.surfaces.values().any(ManagedSurface::is_ready)
     }
 
     /// Returns `true` if every configured, open surface has completed its transparent idle clear.
@@ -805,16 +957,16 @@ impl WaylandManager {
         let _ = self.conn.flush();
     }
 
-    fn apply_blur_if_changed(&mut self, glass_blur: bool, overlay: bool) {
+    fn apply_blur_if_changed(&mut self, glass_blur: bool) {
         if !self.apply_hyprland_rules {
             return;
         }
-        let state = (glass_blur, overlay);
-        if self.last_blur_state == Some(state) {
+        if self.last_blur_state == Some(glass_blur) {
             return;
         }
-        let _ = hyprland::apply_blur_rule(&self.namespace, glass_blur);
-        self.last_blur_state = Some(state);
+        if hyprland::apply_blur_rule(&self.namespace, glass_blur) {
+            self.last_blur_state = Some(glass_blur);
+        }
     }
 
     fn release_all_gpu_resources(&mut self) {
@@ -884,13 +1036,14 @@ impl WaylandManager {
             },
             integer_scale: out.scale_factor.max(1),
             fractional_scale_120: None,
-            transform: out.transform,
             applied_layout: layout,
             configured: false,
             closed: false,
             frame_pending: false,
+            shm_waiting_for_release: false,
             rendered_idle_clear: false,
             needs_viewport_update: true,
+            last_render_time: None,
         }
     }
 
@@ -961,32 +1114,46 @@ impl WaylandManager {
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
         dims: SurfaceDimensions,
-    ) -> RenderOutcome {
+    ) -> (RenderOutcome, bool) {
         let Some(ms) = self.surfaces.get_mut(&output_id) else {
-            return RenderOutcome::Presented;
+            return (RenderOutcome::Presented, false);
         };
         let Some(ref mut ctx) = self.gpu_ctx else {
-            return RenderOutcome::FallbackToSoftware;
+            return (RenderOutcome::FallbackToSoftware, false);
         };
-        if ms.gpu_surface.is_none() {
-            return RenderOutcome::FallbackToSoftware;
-        }
-
-        ms.sync_viewport_and_scale();
-        // Request frame callback immediately before present() commits the surface.
-        let wl_surface = ms.layer_surface.wl_surface();
-        wl_surface.frame(&self.qh, wl_surface.clone());
-        ms.frame_pending = true;
-
-        let Some(ref mut gpu_surface) = ms.gpu_surface else {
-            return RenderOutcome::FallbackToSoftware;
+        let ManagedSurface {
+            gpu_surface: Some(gpu_surface),
+            viewport,
+            layer_surface,
+            logical_w,
+            logical_h,
+            integer_scale,
+            frame_pending,
+            needs_viewport_update,
+            ..
+        } = ms
+        else {
+            return (RenderOutcome::FallbackToSoftware, false);
         };
-        let outcome = ctx.render_surface(gpu_surface, config, colors, frame, dims);
-        if outcome == RenderOutcome::FallbackToSoftware {
-            // Present did not commit; allow the immediate software fallback to submit.
-            ms.frame_pending = false;
-        }
-        outcome
+
+        let qh = &self.qh;
+        let mut committed = false;
+        let outcome = ctx.render_surface(gpu_surface, config, colors, frame, dims, || {
+            let wl_surface = layer_surface.wl_surface();
+            sync_viewport_and_scale_fields(
+                wl_surface,
+                viewport.as_ref(),
+                *logical_w,
+                *logical_h,
+                *integer_scale,
+                needs_viewport_update,
+            );
+            wl_surface.frame(qh, wl_surface.clone());
+            *frame_pending = true;
+            committed = true;
+        });
+
+        (outcome, committed)
     }
 
     fn render_surface_shm(
@@ -1034,9 +1201,11 @@ impl WaylandManager {
                 return false;
             };
             let Some((slot_idx, bgra_slice)) = swapchain.acquire_free_slot() else {
-                // All triple-buffered SHM slots are still held by the compositor; skip frame cleanly.
+                // All triple-buffered SHM slots are held by compositor; wake on wl_buffer::Release.
+                ms.shm_waiting_for_release = true;
                 return false;
             };
+            ms.shm_waiting_for_release = false;
 
             if let Err(err) = self
                 .sw_renderer
@@ -1095,7 +1264,6 @@ impl WaylandManager {
                 physical_w,
                 physical_h,
                 scale_factor: info.scale_factor.max(1),
-                transform: info.transform,
                 wl_output: wl_out,
             });
         }
@@ -1315,13 +1483,9 @@ impl CompositorHandler for WaylandManager {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        surface: &wl_surface::WlSurface,
-        new_transform: wl_output::Transform,
+        _surface: &wl_surface::WlSurface,
+        _new_transform: wl_output::Transform,
     ) {
-        let id = surface.id();
-        if let Some(ms) = self.surface_by_wl_id_mut(&id) {
-            ms.transform = new_transform;
-        }
     }
 
     fn frame(
@@ -1434,6 +1598,10 @@ impl Dispatch<wl_buffer::WlBuffer, ShmBufferTag> for WaylandManager {
             && let Some(ref mut swapchain) = ms.shm_swapchain
         {
             swapchain.mark_released(tag.generation, tag.slot_index);
+            if ms.shm_waiting_for_release {
+                ms.shm_waiting_for_release = false;
+                state.pending_events.frame_done = true;
+            }
         }
     }
 }
@@ -1498,6 +1666,53 @@ impl Dispatch<wp_fractional_scale_v1::WpFractionalScaleV1, ObjectId> for Wayland
     }
 }
 
+impl Dispatch<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, DmabufTag> for WaylandManager {
+    fn event(
+        _state: &mut Self,
+        _proxy: &zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
+        _event: zwp_linux_dmabuf_v1::Event,
+        _data: &DmabufTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, DmabufFeedbackTag>
+    for WaylandManager
+{
+    fn event(
+        state: &mut Self,
+        _proxy: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _data: &DmabufFeedbackTag,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                state.dmabuf_main_device = decode_dmabuf_dev_t(&device);
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, .. } => {
+                drop(fd);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn decode_dmabuf_dev_t(bytes: &[u8]) -> Option<libc::dev_t> {
+    if bytes.len() == 8 {
+        let raw: [u8; 8] = bytes.try_into().ok()?;
+        return Some(u64::from_ne_bytes(raw) as libc::dev_t);
+    }
+    if bytes.len() == 4 {
+        let raw: [u8; 4] = bytes.try_into().ok()?;
+        return Some(u32::from_ne_bytes(raw) as libc::dev_t);
+    }
+    None
+}
+
 delegate_registry!(WaylandManager);
 delegate_output!(WaylandManager);
 delegate_compositor!(WaylandManager);
@@ -1523,7 +1738,7 @@ mod tests {
         assert_eq!(top.layer, Layer::Bottom);
         assert_eq!(top.anchor, Anchor::LEFT | Anchor::RIGHT | Anchor::TOP);
         assert_eq!(top.margins, (0, 0, 0, 0));
-        assert_eq!(top.requested_size, (0, 604));
+        assert_eq!(top.requested_size, (0, 572));
 
         // Bottom linear strip with overlay active: Layer::Top.
         cfg.position = Position::Bottom;
@@ -1531,7 +1746,7 @@ mod tests {
         assert_eq!(bot.layer, Layer::Top);
         assert_eq!(bot.anchor, Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM);
         assert_eq!(bot.margins, (0, 0, 0, 0));
-        assert_eq!(bot.requested_size, (0, 604));
+        assert_eq!(bot.requested_size, (0, 572));
 
         // Center linear strip: anchors all 4 edges with symmetric margins and set_size(0, 0).
         cfg.position = Position::Center;

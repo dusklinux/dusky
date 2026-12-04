@@ -1,12 +1,12 @@
 //! Single-binary CLI entrypoint for Dusky Waves (`dusky_waves`).
 //!
 //! Dispatches between the Wayland layer-shell daemon, synchronous Unix-socket
-//! control commands, configuration deployment/migration/reset, and fast
-//! non-graphical `--help` / `--version` / `--config` queries.
+//! control commands, configuration deployment/reset, and fast non-graphical
+//! `--help` / `--version` / `--config` queries.
 
 use dusky_waves::config::{
     APP_NAME, DEFAULT_LAYER_NAMESPACE, DeployOutcome, config_file, control_socket_path,
-    deploy_or_migrate_config, legacy_config_file,
+    deploy_config,
 };
 use dusky_waves::daemon::{self, DaemonOptions};
 use dusky_waves::ipc::{IpcCommand, IpcResponse, dispatch_client_command};
@@ -92,7 +92,7 @@ where
             "--version" | "-V" | "-v" => set_mode(&mut mode, PrimaryMode::Version)?,
             "--daemon" => set_mode(&mut mode, PrimaryMode::Daemon)?,
             "--config" => set_mode(&mut mode, PrimaryMode::ConfigPath)?,
-            "--setup" | "--deploy" => set_mode(&mut mode, PrimaryMode::Setup)?,
+            "--setup" => set_mode(&mut mode, PrimaryMode::Setup)?,
             "--reset" => set_mode(&mut mode, PrimaryMode::Reset)?,
             "--no-hyprland-rules" => {
                 if no_hyprland_rules {
@@ -198,7 +198,7 @@ Options:\n\
   --daemon                Run the Wayland visualizer daemon (default when no args are given)\n\
   --namespace <NAME>      Override layer-shell namespace (default: {DEFAULT_LAYER_NAMESPACE})\n\
   --no-hyprland-rules     Skip pushing Hyprland blur layer rules over IPC\n\
-  --setup                 Create, migrate, or normalize config.json without modifying systemd units\n\
+  --setup                 Create or normalize config.json without modifying systemd units\n\
   --reset                 Overwrite config.json with factory defaults\n\
   --config                Print the resolved configuration file path and existence status\n\
   --version, -V           Print version and exit\n\
@@ -240,18 +240,11 @@ fn run_client_command(cmd: IpcCommand) -> ExitCode {
 
 fn run_setup(force: bool) -> ExitCode {
     let target = config_file();
-    let legacy = legacy_config_file();
-    match deploy_or_migrate_config(&target, Some(&legacy), force) {
+    match deploy_config(&target, force) {
         Ok((_cfg, outcome)) => {
             match outcome {
                 DeployOutcome::CreatedDefaults => {
                     println!("[OK] Created default configuration at {}", target.display());
-                }
-                DeployOutcome::MigratedLegacy => {
-                    println!(
-                        "[OK] Migrated legacy visualizer configuration to {}",
-                        target.display()
-                    );
                 }
                 DeployOutcome::MergedExisting => {
                     println!(
@@ -370,7 +363,6 @@ mod tests {
             ("-v", CliAction::Version),
             ("--config", CliAction::ConfigPath),
             ("--setup", CliAction::Setup),
-            ("--deploy", CliAction::Setup),
             ("--reset", CliAction::Reset),
         ] {
             assert_eq!(parse_args(os_args(&[arg])).unwrap(), expected, "arg={arg}");
@@ -381,6 +373,7 @@ mod tests {
     fn rejects_unknown_ambiguous_and_non_utf8_arguments() {
         for bad in [
             &["--bogus"][..],
+            &["--deploy"][..],
             &["--daemon", "--setup"][..],
             &["--setup", "--reset"][..],
             &["toggle", "overlay"][..],

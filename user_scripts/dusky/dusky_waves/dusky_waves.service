@@ -2,6 +2,7 @@
 Description=Dusky Waves Audio Visualizer Daemon
 PartOf=graphical-session.target
 After=graphical-session.target pipewire.service wireplumber.service
+ConditionEnvironment=WAYLAND_DISPLAY
 StartLimitIntervalSec=30
 StartLimitBurst=5
 

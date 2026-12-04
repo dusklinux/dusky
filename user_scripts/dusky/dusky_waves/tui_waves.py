@@ -313,9 +313,9 @@ SCHEMA = {
             key="glass_blur",
             scope="DEFAULT",
             type_="bool",
-            default=True,
+            default=False,
             group="Visual Effects",
-            extended_help="Applies the Hyprland dusky_waves_blur layer rule behind the visualizer surface.",
+            extended_help="Applies the Hyprland dusky_waves_blur layer rule (ignore_alpha = 0.5). Works best on solid or low-bloom bar styles; disabled by default to avoid frosted contours around soft glow halos.",
         ),
     ],
     # -------------------------------------------------------------------------

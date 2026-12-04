@@ -1,5 +1,5 @@
 //! Configuration schema, XDG/runtime path discovery, atomic JSON persistence,
-//! unknown-key preservation, and legacy `visualizer.json` migration.
+//! and unknown-key preservation.
 
 use serde_json::{Map, Number, Value};
 use std::env;
@@ -356,7 +356,7 @@ impl Default for Config {
             idle_wave: true,
             fade_direction: FadeDirection::FadeToBase,
             fade_amount: 0.80,
-            glass_blur: true,
+            glass_blur: false,
             segments_count: 18,
             cava_noise_reduction: 0.77,
             cava_lower_freq: 50,
@@ -543,13 +543,47 @@ impl Config {
             || self.cava_source != other.cava_source
     }
 
-    /// Returns `true` if layer surface geometry, anchoring, or output selection changed.
+    /// Returns `true` if layer surface geometry, anchoring, margins, or output selection changed.
     pub fn surface_layout_differs(&self, other: &Self) -> bool {
-        self.monitors != other.monitors
+        if self.monitors != other.monitors
             || self.position != other.position
             || self.style.is_fullscreen() != other.style.is_fullscreen()
             || (self.height_pct - other.height_pct).abs() > 1e-6
-            || self.bars != other.bars
+        {
+            return true;
+        }
+        if self.style.is_fullscreen() {
+            return false;
+        }
+        self.style != other.style
+            || (self.bloom - other.bloom).abs() > 1e-6
+            || (self.style == Style::Dots && self.bars != other.bars)
+            || (matches!(self.style, Style::Line | Style::Spectrum)
+                && (self.thickness - other.thickness).abs() > 1e-6)
+    }
+
+    /// Computes the extra vertical margin (in logical pixels) needed on one outer edge
+    /// so bloom halos, dot radii, plasma ribbons, and lightning arcs never clip.
+    fn single_edge_margin_px(&self, monitor_w: u32) -> u32 {
+        let bloom = self.bloom.clamp(0.0, 1.0);
+        let thickness = self.thickness.clamp(0.05, 1.0);
+        let raw = match self.style {
+            Style::Bars => 24.0 * bloom + 8.0,
+            Style::Segments => 6.0 * bloom + 4.0,
+            Style::Dots => {
+                let dot_radius = (monitor_w.max(1) as f32) / (self.bars.max(1) as f32) * 0.5;
+                dot_radius + 16.0 * bloom + 4.0
+            }
+            Style::Wave => 30.0 * bloom + 4.0,
+            Style::Line => (thickness * 5.0 + 1.0) + 18.0 * bloom + 4.0,
+            Style::Spectrum => (3.0 + thickness * 2.5) * 5.0 + 4.0,
+            Style::Aurora => 108.0,
+            Style::Lightning => 132.0,
+            Style::Monitor => (10.0 + 18.0 * bloom) * 3.0 + 6.0,
+            Style::Horizon => 24.0 * bloom + 8.0,
+            _ => 0.0,
+        };
+        raw.ceil() as u32
     }
 
     /// Computes logical `(surface_height, content_height, top_margin)` for a monitor height.
@@ -562,10 +596,13 @@ impl Config {
             return (mon_h, content_h, 0);
         }
 
-        // Leave room for bloom halos and dot radii without allocating a full-screen buffer.
-        let dot_margin = (mon_w as f32) / (self.bars.max(1) as f32) * 0.5;
-        let margin = dot_margin.max(64.0).ceil() as u32;
-        let win_h = (content_h as u32).saturating_add(margin).min(mon_h).max(1);
+        let edge_margin = self.single_edge_margin_px(mon_w);
+        // Center-anchored linear styles radiate symmetrically both upward and downward.
+        let total_margin = match self.position {
+            Position::Center => edge_margin.saturating_mul(2),
+            Position::Top | Position::Bottom => edge_margin,
+        };
+        let win_h = (content_h as u32).saturating_add(total_margin).min(mon_h).max(1);
 
         let top_margin = match self.position {
             Position::Top | Position::Bottom => 0,
@@ -582,11 +619,10 @@ pub enum LoadJsonError {
     Invalid(String),
 }
 
-/// Result of `--setup` / first-boot configuration deployment or migration.
+/// Result of `--setup` / first-boot configuration deployment or normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeployOutcome {
     CreatedDefaults,
-    MigratedLegacy,
     MergedExisting,
     ResetDefaults,
 }
@@ -649,16 +685,6 @@ pub fn config_dir() -> PathBuf {
 /// Canonical Dusky Waves configuration file (`~/.config/dusky/waves/config.json`).
 pub fn config_file() -> PathBuf {
     config_dir().join("config.json")
-}
-
-/// Legacy Python visualizer configuration path used exclusively for one-time migration.
-pub fn legacy_config_file() -> PathBuf {
-    xdg_config_dir()
-        .join("dusky")
-        .join("settings")
-        .join("way_layers")
-        .join("visualizer")
-        .join("visualizer.json")
 }
 
 /// Cache path for the generated Cava 1.0.0 configuration file.
@@ -779,17 +805,12 @@ pub fn save_config_to(path: &Path, config: &Config) -> Result<(), String> {
     atomic_write_json(path, &merged)
 }
 
-/// Deploys, migrates, normalizes, or resets `target` according to Phase 3 rules:
+/// Deploys, normalizes, or resets `target`:
 /// - `force == true`: overwrites `target` with factory defaults.
 /// - Existing valid `target`: merges & normalizes while preserving unknown extension keys.
 /// - Existing malformed `target`: refuses overwrite and returns `Err`.
-/// - Missing `target` + valid `legacy`: migrates and normalizes into `target` without touching `legacy`.
-/// - Missing `target` + missing/malformed `legacy`: writes clean factory defaults to `target`.
-pub fn deploy_or_migrate_config(
-    target: &Path,
-    legacy: Option<&Path>,
-    force: bool,
-) -> Result<(Config, DeployOutcome), String> {
+/// - Missing `target`: writes clean factory defaults to `target`.
+pub fn deploy_config(target: &Path, force: bool) -> Result<(Config, DeployOutcome), String> {
     if force {
         let cfg = Config::default();
         atomic_write_json(target, &cfg.to_map())?;
@@ -807,22 +828,6 @@ pub fn deploy_or_migrate_config(
             "Refusing to overwrite invalid configuration: {reason}"
         )),
         Err(LoadJsonError::NotFound) => {
-            if let Some(legacy_path) = legacy {
-                match load_json_object(legacy_path) {
-                    Ok(legacy_map) => {
-                        let cfg = Config::from_map(&legacy_map);
-                        let merged = merge_config_document(&legacy_map, &cfg);
-                        atomic_write_json(target, &merged)?;
-                        return Ok((cfg, DeployOutcome::MigratedLegacy));
-                    }
-                    Err(LoadJsonError::NotFound) => {}
-                    Err(LoadJsonError::Invalid(reason)) => {
-                        eprintln!(
-                            "Warning: ignoring malformed legacy config ({reason}); deploying defaults."
-                        );
-                    }
-                }
-            }
             let cfg = Config::default();
             atomic_write_json(target, &cfg.to_map())?;
             Ok((cfg, DeployOutcome::CreatedDefaults))
@@ -830,23 +835,16 @@ pub fn deploy_or_migrate_config(
     }
 }
 
-/// Loads initial daemon configuration, performing one-time migration/creation if absent
-/// while falling back to in-memory defaults without overwriting if `target` is malformed.
-pub fn load_or_bootstrap_config(target: &Path, legacy: Option<&Path>) -> Config {
+/// Loads initial daemon configuration, creating defaults if absent while falling back
+/// to in-memory defaults without overwriting if `target` is malformed.
+pub fn load_or_bootstrap_config(target: &Path) -> Config {
     match load_json_object(target) {
         Ok(map) => Config::from_map(&map),
         Err(LoadJsonError::Invalid(reason)) => {
             eprintln!("Error: {reason}; starting with default settings without overwriting file.");
             Config::default()
         }
-        Err(LoadJsonError::NotFound) => match deploy_or_migrate_config(target, legacy, false) {
-            Ok((cfg, DeployOutcome::MigratedLegacy)) => {
-                eprintln!(
-                    "Migrated legacy visualizer configuration to {}.",
-                    target.display()
-                );
-                cfg
-            }
+        Err(LoadJsonError::NotFound) => match deploy_config(target, false) {
             Ok((cfg, _)) => cfg,
             Err(err) => {
                 eprintln!("Warning: could not write initial config ({err}); using defaults.");
@@ -1033,47 +1031,37 @@ mod tests {
     }
 
     #[test]
-    fn deploy_migrates_valid_legacy_and_handles_malformed_legacy_safely() {
-        let dir = temp_dir("migrate");
+    fn deploy_creates_normalizes_resets_and_protects_malformed() {
+        let dir = temp_dir("deploy");
         let target = dir.join("waves/config.json");
-        let legacy = dir.join("legacy/visualizer.json");
-        fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+
+        let (created_cfg, created_outcome) = deploy_config(&target, false).unwrap();
+        assert_eq!(created_outcome, DeployOutcome::CreatedDefaults);
+        assert_eq!(created_cfg, Config::default());
+        assert!(!created_cfg.glass_blur);
 
         fs::write(
-            &legacy,
+            &target,
             r#"{"style":"circle","bars":97,"gain":2.5,"extension":"preserve-me"}"#,
         )
         .unwrap();
-
-        let (cfg, outcome) = deploy_or_migrate_config(&target, Some(&legacy), false).unwrap();
-        assert_eq!(outcome, DeployOutcome::MigratedLegacy);
-        assert_eq!(cfg.style, Style::Circle);
-        assert_eq!(cfg.bars, 96);
-        assert_eq!(cfg.gain, 2.5);
-        assert!(legacy.is_file());
-
+        let (merged_cfg, merged_outcome) = deploy_config(&target, false).unwrap();
+        assert_eq!(merged_outcome, DeployOutcome::MergedExisting);
+        assert_eq!(merged_cfg.style, Style::Circle);
+        assert_eq!(merged_cfg.bars, 96);
+        assert_eq!(merged_cfg.gain, 2.5);
         let saved = load_json_object(&target).unwrap();
         assert_eq!(saved.get("extension"), Some(&Value::from("preserve-me")));
 
         // Existing malformed target must never be clobbered without --reset.
         fs::write(&target, "{malformed").unwrap();
-        assert!(deploy_or_migrate_config(&target, Some(&legacy), false).is_err());
+        assert!(deploy_config(&target, false).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "{malformed");
 
         // --reset restores factory defaults cleanly.
-        let (reset_cfg, reset_outcome) =
-            deploy_or_migrate_config(&target, Some(&legacy), true).unwrap();
+        let (reset_cfg, reset_outcome) = deploy_config(&target, true).unwrap();
         assert_eq!(reset_outcome, DeployOutcome::ResetDefaults);
         assert_eq!(reset_cfg, Config::default());
-
-        // Malformed legacy with missing target falls back to defaults without failing.
-        let target2 = dir.join("waves2/config.json");
-        let bad_legacy = dir.join("legacy/bad.json");
-        fs::write(&bad_legacy, "not-json").unwrap();
-        let (fallback_cfg, fallback_outcome) =
-            deploy_or_migrate_config(&target2, Some(&bad_legacy), false).unwrap();
-        assert_eq!(fallback_outcome, DeployOutcome::CreatedDefaults);
-        assert_eq!(fallback_cfg, Config::default());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1091,16 +1079,36 @@ mod tests {
     }
 
     #[test]
-    fn linear_surface_geometry_clamps_and_centers() {
+    fn linear_surface_geometry_scales_with_style_bloom_and_center_doubling() {
         let mut cfg = Config::default();
         cfg.style = Style::Bars;
-        cfg.position = Position::Center;
+        cfg.bloom = 1.0;
         cfg.height_pct = 0.5;
         cfg.bars = 72;
-        let (h, content_h, top_margin) = cfg.surface_vertical_geometry(1920, 1080);
+
+        cfg.position = Position::Top;
+        let (h_top, content_h, top_margin_top) = cfg.surface_vertical_geometry(1920, 1080);
         assert_eq!(content_h, 540.0);
-        assert_eq!(h, 604);
-        assert_eq!(top_margin, 238);
+        assert_eq!(h_top, 540 + 32);
+        assert_eq!(top_margin_top, 0);
+
+        cfg.position = Position::Center;
+        let (h_ctr, _, top_margin_ctr) = cfg.surface_vertical_geometry(1920, 1080);
+        // Center doubles the single-edge margin (32 * 2 = 64).
+        assert_eq!(h_ctr, 540 + 64);
+        assert_eq!(top_margin_ctr, (1080 - h_ctr) as i32 / 2);
+
+        // Lightning and Aurora allocate wider margins than Bars.
+        let mut cfg_lightning = cfg.clone();
+        cfg_lightning.style = Style::Lightning;
+        assert!(cfg.surface_layout_differs(&cfg_lightning));
+        let (h_light, _, _) = cfg_lightning.surface_vertical_geometry(1920, 1080);
+        assert!(h_light > h_ctr);
+
+        // Changing bloom on a linear style triggers layout reconciliation.
+        let mut cfg_no_bloom = cfg.clone();
+        cfg_no_bloom.bloom = 0.0;
+        assert!(cfg.surface_layout_differs(&cfg_no_bloom));
 
         cfg.style = Style::Perimeter;
         let (fh, fcontent, fmargin) = cfg.surface_vertical_geometry(1920, 1080);

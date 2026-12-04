@@ -39,6 +39,9 @@ pub fn send_command_to(sock_path: &Path, command: &str) -> Option<String> {
 }
 
 /// Builds the Hyprland Lua `hl.layer_rule` command for the visualizer namespace.
+///
+/// Uses `ignore_alpha = 0.5` when blur is enabled so backdrop blur hugs dense
+/// visualizer bodies without activating on soft bloom halos or anti-aliased edges.
 pub fn format_blur_rule_command(namespace: &str, glass_blur: bool) -> String {
     let safe_ns: String = namespace
         .chars()
@@ -46,7 +49,7 @@ pub fn format_blur_rule_command(namespace: &str, glass_blur: bool) -> String {
         .collect();
     if glass_blur {
         format!(
-            "eval hl.layer_rule({{ name = \"dusky_waves_blur\", match = {{ namespace = \"{safe_ns}\" }}, blur = true, ignore_alpha = 0.0 }})"
+            "eval hl.layer_rule({{ name = \"dusky_waves_blur\", match = {{ namespace = \"{safe_ns}\" }}, blur = true, ignore_alpha = 0.5 }})"
         )
     } else {
         format!(
@@ -102,7 +105,7 @@ mod tests {
         let on = format_blur_rule_command("dusky-waves", true);
         assert!(on.contains("name = \"dusky_waves_blur\""));
         assert!(on.contains("namespace = \"dusky-waves\""));
-        assert!(on.contains("blur = true, ignore_alpha = 0.0"));
+        assert!(on.contains("blur = true, ignore_alpha = 0.5"));
 
         let off = format_blur_rule_command("dusky\"waves\n", false);
         assert!(off.contains("namespace = \"duskywaves\""));

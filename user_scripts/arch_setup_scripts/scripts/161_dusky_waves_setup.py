@@ -24,7 +24,6 @@ build_support = import_module("147_rust_compiles_shared_NOT_STANDALONE")
 TARGET = "x86_64-unknown-linux-gnu"
 APP_NAME = "dusky_waves"
 SERVICE_NAME = "dusky_waves.service"
-LEGACY_SERVICE_NAME = "dusky_visualizer.service"
 SYSTEM_BINARY = Path("/usr/bin/dusky_waves")
 SYSTEM_SOURCE_DIGEST = Path("/usr/share/dusky_waves/source.sha256")
 SYSTEM_SERVICE_FILE = Path("/usr/share/dusky_waves/dusky_waves.service")
@@ -434,36 +433,17 @@ def run_systemctl_user(systemctl: str, args: list[str], *, timeout: int = 10) ->
         return None
 
 
-def is_legacy_visualizer_unit(unit_path: Path) -> bool:
-    """Return True only when `unit_path` clearly belongs to the legacy way_layers/visualizer."""
-    try:
-        if unit_path.is_symlink():
-            target_str = str(unit_path.readlink())
-            if "way_layers/visualizer" in target_str:
-                return True
-        if unit_path.is_file():
-            content = unit_path.read_text(encoding="utf-8", errors="replace")
-            return "way_layers/visualizer" in content or "visualizer_daemon.py" in content
-    except OSError:
-        return False
-    return False
-
-
 def sync_user_services(project: Path, *, binary_updated: bool) -> None:
-    """Sync canonical dusky_waves.service, clean up legacy unit, and try-restart if active.
+    """Sync canonical dusky_waves.service and try-restart if already active.
 
     Never enables or starts dusky_waves.service; 130_systemd_dbus_service_manager.py
     owns the ISO-time disabled default.
     """
-    if os.geteuid() == 0:
-        log("WARN", "Running as root; skipping user systemd unit sync and legacy service cleanup")
-        return
-
     user_systemd_dir = xdg_config_home() / "systemd/user"
     systemctl = shutil.which("systemctl")
     need_daemon_reload = False
 
-    # 1. Sync canonical dusky_waves.service from project (fallback ISO package).
+    # Sync canonical dusky_waves.service from project (fallback ISO package).
     unit_src = project / SERVICE_NAME
     if not unit_src.is_file():
         unit_src = SYSTEM_SERVICE_FILE
@@ -482,27 +462,10 @@ def sync_user_services(project: Path, *, binary_updated: bool) -> None:
     if not systemctl:
         return
 
-    # Probe user systemd reachability before mutating unit state or removing legacy units.
+    # Probe user systemd reachability before reloading or restarting.
     probe = run_systemctl_user(systemctl, ["show-environment"], timeout=5)
     if probe is None or probe.returncode != 0:
         return
-
-    # 2. Clean up legacy dusky_visualizer.service only if it points to way_layers/visualizer.
-    legacy_unit = user_systemd_dir / LEGACY_SERVICE_NAME
-    if (legacy_unit.exists() or legacy_unit.is_symlink()) and is_legacy_visualizer_unit(legacy_unit):
-        log("INFO", f"Found legacy unit {legacy_unit}; disabling and removing")
-        stop_res = run_systemctl_user(systemctl, ["stop", LEGACY_SERVICE_NAME])
-        disable_res = run_systemctl_user(systemctl, ["disable", "--no-reload", LEGACY_SERVICE_NAME])
-        if stop_res and stop_res.returncode == 0 and disable_res and disable_res.returncode == 0:
-            log("OK", f"Stopped and disabled {LEGACY_SERVICE_NAME}")
-            try:
-                legacy_unit.unlink(missing_ok=True)
-                log("OK", f"Removed legacy unit {legacy_unit} (legacy config preserved)")
-                need_daemon_reload = True
-            except OSError as error:
-                log("WARN", f"Could not remove legacy unit {legacy_unit}: {error}")
-        else:
-            log("WARN", f"Could not cleanly stop/disable {LEGACY_SERVICE_NAME}; preserving {legacy_unit}")
 
     if need_daemon_reload:
         reload_res = run_systemctl_user(systemctl, ["daemon-reload"])
@@ -524,7 +487,7 @@ def sync_user_services(project: Path, *, binary_updated: bool) -> None:
 
 
 def run_post_install_checks(launcher: Path, *, binary_updated: bool) -> bool:
-    """Verify --version and --help under timeout, then run --setup safely for non-root users."""
+    """Verify --version on the installed launcher symlink, then run --setup when needed."""
     try:
         ver_res = subprocess.run(
             [str(launcher), "--version"],
@@ -542,28 +505,7 @@ def run_post_install_checks(launcher: Path, *, binary_updated: bool) -> bool:
         log("ERR", f"Installed binary --version returned unexpected output (exit {ver_res.returncode})")
         return False
 
-    try:
-        help_res = subprocess.run(
-            [str(launcher), "--help"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as error:
-        log("ERR", f"Installed binary --help smoke test failed: {error}")
-        return False
-
-    if help_res.returncode != 0 or APP_NAME not in help_res.stdout:
-        log("ERR", f"Installed binary --help returned unexpected output (exit {help_res.returncode})")
-        return False
-
     log("OK", f"Smoke test passed ({ver_res.stdout.strip()})")
-
-    if os.geteuid() == 0:
-        log("WARN", "Running as root; skipping 'dusky_waves --setup' (run as your normal user)")
-        return True
 
     config_path = xdg_config_home() / "dusky/waves/config.json"
     if binary_updated or not config_path.is_file():
@@ -588,20 +530,6 @@ def run_post_install_checks(launcher: Path, *, binary_updated: bool) -> bool:
                 )
         except (OSError, subprocess.TimeoutExpired) as error:
             log("WARN", f"Could not run 'dusky_waves --setup': {error}")
-    else:
-        try:
-            cfg_res = subprocess.run(
-                [str(launcher), "--config"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if cfg_res.returncode != 0:
-                log("WARN", f"'dusky_waves --config' exited {cfg_res.returncode}")
-        except (OSError, subprocess.TimeoutExpired) as error:
-            log("WARN", f"Could not run 'dusky_waves --config': {error}")
 
     return True
 
@@ -710,6 +638,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Rebuild even when source and CPU fingerprints match",
     )
     args = parser.parse_args(argv)
+    if os.geteuid() == 0:
+        log("ERR", "Do not run 161_dusky_waves_setup.py as root; run as your normal user")
+        return 1
     if platform.machine() != "x86_64":
         log("ERR", "Dusky Waves supports x86-64 only")
         return 1

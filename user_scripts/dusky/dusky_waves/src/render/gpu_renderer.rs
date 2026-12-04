@@ -1,4 +1,5 @@
 //! Shared `wgpu` 27 GPU renderer (Vulkan-first, Wayland EGL fallback) with
+//! primary-GPU PCI matching, software-driver (`DeviceType::Cpu`) rejection,
 //! per-output surfaces, swapchains, and dedicated 2,208-byte uniform buffers.
 //!
 //! Lifetime invariant: every [`GpuSurface`] borrows raw Wayland `wl_display`
@@ -7,6 +8,7 @@
 
 use crate::config::Config;
 use crate::dsp::DspFrame;
+use crate::gpu::{self, PrimaryGpu};
 use crate::render::{
     RenderOutcome, RendererKind, SurfaceDimensions, UNIFORMS_SIZE_BYTES, VisualizerUniforms,
     WGSL_SHADER_SOURCE,
@@ -57,6 +59,7 @@ pub struct GpuSurface {
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     premultiply_alpha: bool,
+    linearize_srgb: bool,
     needs_reconfigure: bool,
     consecutive_timeouts: u32,
 }
@@ -70,6 +73,11 @@ impl GpuSurface {
     /// Whether the WGSL shader must premultiply RGB by alpha for this surface's alpha mode.
     pub const fn premultiply_alpha(&self) -> bool {
         self.premultiply_alpha
+    }
+
+    /// Whether the WGSL shader must linearize sRGB output for an sRGB-only swapchain format.
+    pub const fn linearize_srgb(&self) -> bool {
+        self.linearize_srgb
     }
 
     /// Current configured physical swapchain dimensions `(width, height)`.
@@ -96,9 +104,10 @@ pub struct GpuContext {
 impl GpuContext {
     /// Initializes the shared GPU context together with the first Wayland output surface.
     ///
-    /// Selecting the adapter against the first real surface avoids creating and destroying
-    /// a temporary Wayland EGL window and guarantees presentation compatibility on both
-    /// Vulkan and Wayland EGL.
+    /// Selecting the adapter against the first real surface guarantees presentation
+    /// compatibility on both Vulkan and Wayland EGL, matches the primary compositor GPU's
+    /// PCI identity when known, and rejects slow CPU adapters (`lavapipe`/`llvmpipe`)
+    /// unless `WGPU_ADAPTER_NAME` is explicitly set.
     ///
     /// # Safety
     /// `handles.display` and `handles.surface` must be valid Wayland pointers that remain
@@ -109,8 +118,10 @@ impl GpuContext {
     ) -> Result<(Self, GpuSurface), String> {
         let env_override = env::var("WGPU_BACKEND").ok();
         let attempts = resolve_backend_attempts(env_override.as_deref());
-        let power_pref =
-            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+        let preferred_gpu = gpu::primary_gpu();
+        let explicit_adapter_name = env::var_os("WGPU_ADAPTER_NAME")
+            .is_some_and(|v| !v.is_empty());
+        let power_pref = default_power_preference(preferred_gpu);
 
         let mut errors = Vec::with_capacity(attempts.len());
         for backends in attempts {
@@ -129,18 +140,20 @@ impl GpuContext {
                 }
             };
 
-            let adapter =
-                match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: power_pref,
-                    force_fallback_adapter: false,
-                    compatible_surface: Some(&surface),
-                })) {
-                    Ok(adapter) => adapter,
-                    Err(err) => {
-                        errors.push(format!("{backends:?} adapter request failed: {err}"));
-                        continue;
-                    }
-                };
+            let adapter = match select_adapter(
+                &instance,
+                backends,
+                Some(&surface),
+                power_pref,
+                preferred_gpu,
+                explicit_adapter_name,
+            ) {
+                Ok(adapter) => adapter,
+                Err(err) => {
+                    errors.push(format!("{backends:?} adapter selection failed: {err}"));
+                    continue;
+                }
+            };
 
             let mut ctx = match Self::from_instance_and_adapter(instance, adapter) {
                 Ok(ctx) => ctx,
@@ -163,19 +176,22 @@ impl GpuContext {
 
     /// Initializes a headless GPU context without a Wayland surface (used for offscreen tests).
     pub fn new_headless(backends: wgpu::Backends) -> Result<Self, String> {
-        let power_pref =
-            wgpu::PowerPreference::from_env().unwrap_or(wgpu::PowerPreference::LowPower);
+        let preferred_gpu = gpu::primary_gpu();
+        let explicit_adapter_name = env::var_os("WGPU_ADAPTER_NAME")
+            .is_some_and(|v| !v.is_empty());
+        let power_pref = default_power_preference(preferred_gpu);
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
             ..Default::default()
         });
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: power_pref,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-        }))
-        .map_err(|err| format!("{backends:?} adapter request failed: {err}"))?;
-
+        let adapter = select_adapter(
+            &instance,
+            backends,
+            None,
+            power_pref,
+            preferred_gpu,
+            explicit_adapter_name,
+        )?;
         Self::from_instance_and_adapter(instance, adapter)
     }
 
@@ -257,7 +273,7 @@ impl GpuContext {
         self.kind
     }
 
-    /// Driver-reported GPU adapter name for startup logs.
+    /// Driver-reported GPU adapter name for startup logs and `dusky_waves status`.
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
     }
@@ -292,14 +308,17 @@ impl GpuContext {
     ) -> Result<GpuSurface, String> {
         let caps = surface.get_capabilities(&self.adapter);
         let (format, is_srgb_fallback) = select_surface_format(&caps.formats)?;
+        let linearize_srgb = format.is_srgb();
         if is_srgb_fallback {
-            eprintln!("Note: GPU surface only exposes sRGB formats; using {format:?} as fallback.");
+            eprintln!(
+                "Note: GPU surface only exposes sRGB formats; using {format:?} with shader sRGB linearization."
+            );
         }
 
         let (present_mode, present_fallback) = select_present_mode(&caps.present_modes)?;
         if present_fallback {
             eprintln!(
-                "Note: Mailbox/Immediate/Fifo unavailable on output; using fallback present mode {present_mode:?}."
+                "Note: Standard Wayland present modes unavailable on output; using fallback {present_mode:?}."
             );
         }
 
@@ -341,6 +360,7 @@ impl GpuContext {
             uniform_buffer,
             bind_group,
             premultiply_alpha,
+            linearize_srgb,
             needs_reconfigure: false,
             consecutive_timeouts: 0,
         })
@@ -373,14 +393,23 @@ impl GpuContext {
 
     /// Renders either a live spectrum frame (`Some`) or a clean transparent idle clear (`None`)
     /// onto `surface` without blocking the event loop.
-    pub fn render_surface(
+    ///
+    /// `pre_present` is invoked strictly after swapchain texture acquisition and GPU command
+    /// submission succeed, immediately before `output.present()` commits the Wayland surface.
+    /// This guarantees Wayland `wl_surface.frame()` callbacks are never orphaned on timeout
+    /// or fallback.
+    pub fn render_surface<F>(
         &mut self,
         surface: &mut GpuSurface,
         config: &Config,
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
         dims: SurfaceDimensions,
-    ) -> RenderOutcome {
+        pre_present: F,
+    ) -> RenderOutcome
+    where
+        F: FnOnce(),
+    {
         if self.is_faulted() {
             return RenderOutcome::FallbackToSoftware;
         }
@@ -441,6 +470,7 @@ impl GpuContext {
                 dsp_frame,
                 dims,
                 surface.premultiply_alpha,
+                surface.linearize_srgb,
             );
             self.queue
                 .write_buffer(&surface.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -485,6 +515,7 @@ impl GpuContext {
         }
 
         self.queue.submit(Some(encoder.finish()));
+        pre_present();
         output.present();
 
         // Drain any asynchronous driver validation or device-loss notifications non-blockingly.
@@ -542,7 +573,8 @@ impl GpuContext {
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        // Fullscreen triangle writes premultiplied RGBA directly over a transparent clear.
+                        // Fullscreen triangle writes premultiplied (or straight) RGBA directly
+                        // over the transparent clear attachment.
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -552,6 +584,103 @@ impl GpuContext {
             });
         self.pipelines.insert(format, pipeline);
     }
+}
+
+fn default_power_preference(preferred_gpu: Option<&PrimaryGpu>) -> wgpu::PowerPreference {
+    wgpu::PowerPreference::from_env().unwrap_or_else(|| {
+        if preferred_gpu.is_some_and(|g| g.is_discrete_primary) {
+            wgpu::PowerPreference::HighPerformance
+        } else {
+            wgpu::PowerPreference::LowPower
+        }
+    })
+}
+
+fn select_adapter(
+    instance: &wgpu::Instance,
+    backends: wgpu::Backends,
+    surface: Option<&wgpu::Surface<'_>>,
+    power_pref: wgpu::PowerPreference,
+    preferred_gpu: Option<&PrimaryGpu>,
+    explicit_adapter_name: bool,
+) -> Result<wgpu::Adapter, String> {
+    if !explicit_adapter_name {
+        let mut candidates: Vec<wgpu::Adapter> = instance
+            .enumerate_adapters(backends)
+            .into_iter()
+            .filter(|adapter| {
+                surface.is_none_or(|surf| adapter.is_surface_supported(surf))
+                    && adapter.get_info().device_type != wgpu::DeviceType::Cpu
+            })
+            .collect();
+
+        if !candidates.is_empty() {
+            candidates.sort_by_key(|adapter| {
+                let info = adapter.get_info();
+                adapter_rank(&info, preferred_gpu, power_pref)
+            });
+            return Ok(candidates.swap_remove(0));
+        }
+    }
+
+    // Fallback to request_adapter (honors WGPU_ADAPTER_NAME and Wayland EGL surface hints).
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: power_pref,
+        force_fallback_adapter: false,
+        compatible_surface: surface,
+    }))
+    .map_err(|err| format!("request_adapter failed: {err}"))?;
+
+    let info = adapter.get_info();
+    if !explicit_adapter_name && info.device_type == wgpu::DeviceType::Cpu {
+        return Err(format!(
+            "rejecting CPU software GPU adapter '{}' in favor of tiny-skia renderer",
+            info.name
+        ));
+    }
+
+    Ok(adapter)
+}
+
+/// Lower tuple values sort first (higher priority).
+fn adapter_rank(
+    info: &wgpu::AdapterInfo,
+    preferred_gpu: Option<&PrimaryGpu>,
+    power_pref: wgpu::PowerPreference,
+) -> (u8, u8) {
+    let pci_tier = if let Some(primary) = preferred_gpu {
+        if info.vendor == primary.vendor_id
+            && primary.device_id != 0
+            && info.device == primary.device_id
+        {
+            0
+        } else if info.vendor == primary.vendor_id {
+            1
+        } else {
+            2
+        }
+    } else {
+        2
+    };
+
+    let type_tier = match power_pref {
+        wgpu::PowerPreference::HighPerformance => match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
+        },
+        wgpu::PowerPreference::LowPower | wgpu::PowerPreference::None => match info.device_type {
+            wgpu::DeviceType::IntegratedGpu => 0,
+            wgpu::DeviceType::VirtualGpu => 1,
+            wgpu::DeviceType::DiscreteGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
+        },
+    };
+
+    (pci_tier, type_tier)
 }
 
 unsafe fn create_raw_surface(
@@ -610,8 +739,9 @@ pub fn select_surface_format(
     Ok((formats[0], true))
 }
 
-/// Selects non-blocking presentation first (`Mailbox` -> `Immediate` -> `Fifo`),
-/// returning `used_fallback = true` if a driver exposes none of the three.
+/// Selects non-blocking Wayland presentation first (`Mailbox` -> `Immediate` -> `Fifo` -> `FifoRelaxed`)
+/// because the daemon paces frames explicitly via `wl_surface.frame()` callbacks and `Fifo` can block
+/// the single-threaded event loop when surfaces are occluded or DPMS-off.
 pub fn select_present_mode(
     modes: &[wgpu::PresentMode],
 ) -> Result<(wgpu::PresentMode, bool), String> {
@@ -622,6 +752,7 @@ pub fn select_present_mode(
         wgpu::PresentMode::Mailbox,
         wgpu::PresentMode::Immediate,
         wgpu::PresentMode::Fifo,
+        wgpu::PresentMode::FifoRelaxed,
     ] {
         if modes.contains(&preferred) {
             return Ok((preferred, false));
@@ -630,23 +761,20 @@ pub fn select_present_mode(
     Ok((modes[0], true))
 }
 
-/// Selects premultiplied transparency when supported, returning `(alpha_mode, premultiply_alpha)`.
+/// Selects transparent compositing strictly (`PreMultiplied` -> `PostMultiplied`),
+/// rejecting opaque-only surfaces so the visualizer never paints a solid black rectangle.
 pub fn select_alpha_mode(
     modes: &[wgpu::CompositeAlphaMode],
 ) -> Result<(wgpu::CompositeAlphaMode, bool), String> {
-    if modes.is_empty() {
-        return Err("Surface reported zero supported composite alpha modes".to_string());
-    }
     if modes.contains(&wgpu::CompositeAlphaMode::PreMultiplied) {
         return Ok((wgpu::CompositeAlphaMode::PreMultiplied, true));
     }
     if modes.contains(&wgpu::CompositeAlphaMode::PostMultiplied) {
         return Ok((wgpu::CompositeAlphaMode::PostMultiplied, false));
     }
-    if modes.contains(&wgpu::CompositeAlphaMode::Auto) {
-        return Ok((wgpu::CompositeAlphaMode::Auto, true));
-    }
-    Ok((modes[0], true))
+    Err(format!(
+        "Surface does not support transparent composite alpha (available: {modes:?})"
+    ))
 }
 
 #[cfg(test)]
@@ -685,7 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn present_mode_selection_prefers_mailbox_then_immediate_then_fifo() {
+    fn present_mode_selection_prefers_nonblocking_modes_first() {
         assert_eq!(
             select_present_mode(&[
                 wgpu::PresentMode::Fifo,
@@ -705,13 +833,13 @@ mod tests {
         );
         assert_eq!(
             select_present_mode(&[wgpu::PresentMode::FifoRelaxed]).unwrap(),
-            (wgpu::PresentMode::FifoRelaxed, true)
+            (wgpu::PresentMode::FifoRelaxed, false)
         );
         assert!(select_present_mode(&[]).is_err());
     }
 
     #[test]
-    fn alpha_mode_selection_prefers_premultiplied_then_postmultiplied() {
+    fn alpha_mode_selection_requires_transparency_and_rejects_opaque_only() {
         assert_eq!(
             select_alpha_mode(&[
                 wgpu::CompositeAlphaMode::Opaque,
@@ -729,6 +857,8 @@ mod tests {
             .unwrap(),
             (wgpu::CompositeAlphaMode::PostMultiplied, false)
         );
+        assert!(select_alpha_mode(&[wgpu::CompositeAlphaMode::Opaque]).is_err());
+        assert!(select_alpha_mode(&[wgpu::CompositeAlphaMode::Auto]).is_err());
         assert!(select_alpha_mode(&[]).is_err());
     }
 
@@ -749,6 +879,39 @@ mod tests {
         assert_eq!(
             resolve_backend_attempts(Some("unknown")),
             vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+        );
+    }
+
+    #[test]
+    fn adapter_ranking_prefers_exact_primary_pci_match() {
+        let primary = PrimaryGpu {
+            vendor_id: 0x8086,
+            device_id: 0x46a6,
+            driver: "i915".into(),
+            pci_bdf: "0000:00:02.0".into(),
+            is_discrete_primary: false,
+        };
+        let intel = wgpu::AdapterInfo {
+            name: "Intel Iris Xe".into(),
+            vendor: 0x8086,
+            device: 0x46a6,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            driver: "intel".into(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+        };
+        let nvidia = wgpu::AdapterInfo {
+            name: "NVIDIA RTX 3050 Ti".into(),
+            vendor: 0x10de,
+            device: 0x25a0,
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            driver: "nvidia".into(),
+            driver_info: String::new(),
+            backend: wgpu::Backend::Vulkan,
+        };
+        assert!(
+            adapter_rank(&intel, Some(&primary), wgpu::PowerPreference::LowPower)
+                < adapter_rank(&nvidia, Some(&primary), wgpu::PowerPreference::LowPower)
         );
     }
 
@@ -798,7 +961,8 @@ mod tests {
         });
 
         if let Some(dsp_frame) = frame {
-            let uniforms = VisualizerUniforms::from_frame(config, colors, dsp_frame, dims, true);
+            let uniforms =
+                VisualizerUniforms::from_frame(config, colors, dsp_frame, dims, true, false);
             ctx.queue
                 .write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         }
@@ -936,12 +1100,17 @@ mod tests {
             cfg.peak_caps = true;
             let pixels =
                 render_offscreen_rgba(&mut ctx, &cfg, &colors, Some(&frame), dims).unwrap();
-            let lit_pixels = pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|px| px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0))
-                .count();
+            let mut lit_pixels = 0usize;
+            for px in pixels.as_chunks::<4>().0 {
+                assert!(
+                    px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                    "{label} style {} emitted illegal premultiplied pixel {px:?}",
+                    style.as_str()
+                );
+                if px[3] > 0 && (px[0] > 0 || px[1] > 0 || px[2] > 0) {
+                    lit_pixels += 1;
+                }
+            }
             assert!(
                 lit_pixels > 0,
                 "{label} ({}) produced zero visible pixels for style {}",

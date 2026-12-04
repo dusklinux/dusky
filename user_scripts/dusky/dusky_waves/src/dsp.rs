@@ -34,9 +34,12 @@ pub struct DspState {
     smoothed: Vec<f32>,
     peaks: Vec<f32>,
     peak_velocities: Vec<f32>,
+    idle_scratch: Vec<f32>,
     render_data: Vec<f32>,
     render_peaks: Vec<f32>,
     idle_time: f32,
+    last_beat_energy: f32,
+    has_active_frame: bool,
     has_rendered_idle_clear: bool,
 }
 
@@ -48,9 +51,12 @@ impl DspState {
             smoothed: vec![0.0; n],
             peaks: vec![0.0; n],
             peak_velocities: vec![0.0; n],
+            idle_scratch: vec![0.0; n],
             render_data: vec![0.0; n],
             render_peaks: vec![0.0; n],
             idle_time: 0.0,
+            last_beat_energy: 0.0,
+            has_active_frame: false,
             has_rendered_idle_clear: false,
         }
     }
@@ -65,10 +71,14 @@ impl DspState {
             self.peaks.resize(n, 0.0);
             self.peak_velocities.clear();
             self.peak_velocities.resize(n, 0.0);
+            self.idle_scratch.clear();
+            self.idle_scratch.resize(n, 0.0);
             self.render_data.clear();
             self.render_data.resize(n, 0.0);
             self.render_peaks.clear();
             self.render_peaks.resize(n, 0.0);
+            self.last_beat_energy = 0.0;
+            self.has_active_frame = false;
             self.has_rendered_idle_clear = false;
         }
     }
@@ -76,6 +86,19 @@ impl DspState {
     /// Marks the idle clear dirty so at least one frame renders after config, color, or monitor changes.
     pub fn mark_dirty(&mut self) {
         self.has_rendered_idle_clear = false;
+    }
+
+    /// Returns the most recently computed frame (or `None` when settled to transparent idle clear).
+    pub fn current_frame(&self) -> Option<DspFrame<'_>> {
+        if !self.has_active_frame {
+            return None;
+        }
+        Some(DspFrame {
+            data: &self.render_data,
+            peaks: &self.render_peaks,
+            idle_time: self.idle_time,
+            beat_energy: self.last_beat_energy,
+        })
     }
 
     /// Returns `true` if the frame timer should remain armed.
@@ -95,6 +118,9 @@ impl DspState {
 
     /// Advances smoothing, peak caps, and idle animation by `dt_secs`, returning `None`
     /// once a silent `idle_wave = false` visualizer has settled and should clear to transparent.
+    ///
+    /// Both live audio and synthesized `idle_wave` pass through the same exponential smoothing
+    /// filter so transitions between audio and silence never snap abruptly.
     pub fn step(&mut self, target: &[f32], config: &Config, dt_secs: f32) -> Option<DspFrame<'_>> {
         let n = (config.bars as usize).clamp(1, MAX_BARS);
         self.ensure_bars(n);
@@ -105,7 +131,12 @@ impl DspState {
             0.0
         };
 
-        // Frame-rate-independent exponential smoothing calibrated to match legacy feel at 60 FPS.
+        self.idle_time += dt;
+        if self.idle_time > 86_400.0 {
+            self.idle_time -= 86_400.0;
+        }
+
+        // Frame-rate-independent exponential smoothing calibrated to match 60 FPS feel.
         let alpha = config.smoothing.clamp(0.0, 0.99);
         let factor = if alpha <= 0.0 || dt <= 0.0 {
             if alpha <= 0.0 { 1.0 } else { 0.0 }
@@ -113,34 +144,32 @@ impl DspState {
             1.0 - alpha.powf(dt * REFERENCE_FPS)
         };
 
-        let mut target_active = false;
-        for (i, smooth) in self.smoothed.iter_mut().enumerate().take(n) {
-            let t_val = target.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-            if t_val > AUDIO_ACTIVE_THRESHOLD {
-                target_active = true;
-            }
-            *smooth += (t_val - *smooth) * factor;
-            if *smooth < 0.0 {
-                *smooth = 0.0;
-            }
-        }
-
-        self.idle_time += dt;
-        if self.idle_time > 86_400.0 {
-            self.idle_time -= 86_400.0;
-        }
+        let target_active = (0..n)
+            .any(|i| target.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0) > AUDIO_ACTIVE_THRESHOLD);
 
         if target_active {
             self.has_rendered_idle_clear = false;
+            for (i, smooth) in self.smoothed.iter_mut().enumerate().take(n) {
+                let t_val = target.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                *smooth = (*smooth + (t_val - *smooth) * factor).max(0.0);
+            }
             self.render_data.copy_from_slice(&self.smoothed);
         } else if config.idle_wave {
             self.has_rendered_idle_clear = false;
             synthesize_idle_wave(
-                &mut self.render_data,
+                &mut self.idle_scratch,
                 self.idle_time,
                 config.style.is_circular(),
             );
+            for (i, smooth) in self.smoothed.iter_mut().enumerate().take(n) {
+                let idle_val = self.idle_scratch[i];
+                *smooth = (*smooth + (idle_val - *smooth) * factor).max(0.0);
+            }
+            self.render_data.copy_from_slice(&self.smoothed);
         } else {
+            for smooth in self.smoothed.iter_mut().take(n) {
+                *smooth = (*smooth + (0.0 - *smooth) * factor).max(0.0);
+            }
             let smooth_alive = self.smoothed.iter().any(|&v| v > IDLE_SETTLE_THRESHOLD);
             let peaks_alive =
                 config.peak_caps && self.peaks.iter().any(|&v| v > IDLE_SETTLE_THRESHOLD);
@@ -148,6 +177,10 @@ impl DspState {
                 self.smoothed.fill(0.0);
                 self.peaks.fill(0.0);
                 self.peak_velocities.fill(0.0);
+                self.render_data.fill(0.0);
+                self.render_peaks.fill(0.0);
+                self.last_beat_energy = 0.0;
+                self.has_active_frame = false;
                 self.has_rendered_idle_clear = true;
                 return None;
             }
@@ -182,23 +215,36 @@ impl DspState {
             }
         }
 
-        let bass_count = n.min(4);
-        let beat_energy = self.render_data[..bass_count].iter().sum::<f32>() / bass_count as f32;
+        self.last_beat_energy = compute_stereo_bass_energy(&self.render_data, config.mirror);
+        self.has_active_frame = true;
 
-        Some(DspFrame {
-            data: &self.render_data,
-            peaks: &self.render_peaks,
-            idle_time: self.idle_time,
-            beat_energy,
-        })
+        self.current_frame()
     }
+}
+
+/// Computes bass energy across both left and right stereo Cava channels (or the mirrored
+/// spectrum's active bass bands when `mirror` is enabled).
+fn compute_stereo_bass_energy(data: &[f32], mirrored: bool) -> f32 {
+    let n = data.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let half = n / 2;
+    if mirrored || half == 0 {
+        let count = n.min(4);
+        return data[..count].iter().sum::<f32>() / count as f32;
+    }
+    let bass_per_ch = half.min(4);
+    let left_sum: f32 = data[..bass_per_ch].iter().sum();
+    let right_sum: f32 = data[half..half + bass_per_ch].iter().sum();
+    (left_sum + right_sum) / (bass_per_ch * 2) as f32
 }
 
 fn synthesize_idle_wave(out: &mut [f32], t: f32, circular: bool) {
     let n = out.len().max(1);
     for (i, slot) in out.iter_mut().enumerate() {
-        let x = i as f32 / n as f32;
         let (w1, w2, w3, edge_fade) = if circular {
+            let x = i as f32 / n as f32;
             (
                 (t * 0.5 + x * PI * 4.0).sin(),
                 (t * 0.8 - x * PI * 6.0).sin() * 0.35,
@@ -206,6 +252,8 @@ fn synthesize_idle_wave(out: &mut [f32], t: f32, circular: bool) {
                 1.0,
             )
         } else {
+            // Centered bin coordinate guarantees exact left/right edge-fade symmetry.
+            let x = (i as f32 + 0.5) / n as f32;
             (
                 (t * 0.5 + x * PI * 3.0).sin(),
                 (t * 0.8 - x * PI * 5.0).sin() * 0.35,
@@ -319,14 +367,50 @@ mod tests {
     }
 
     #[test]
-    fn idle_wave_produces_nonzero_bounded_samples() {
+    fn idle_wave_transitions_smoothly_and_converges_to_bounded_samples() {
         let mut cfg = Config::default();
         cfg.bars = 32;
+        cfg.smoothing = 0.5;
         cfg.idle_wave = true;
         let mut dsp = DspState::new(32);
-        let silent = vec![0.0_f32; 32];
 
-        let frame = dsp.step(&silent, &cfg, 0.016).unwrap();
-        assert!(frame.data.iter().all(|&v| (0.005..=1.0).contains(&v)));
+        // Loud audio followed by silence decays smoothly toward idle_wave without snapping.
+        let loud = vec![0.9_f32; 32];
+        let f_loud = dsp.step(&loud, &cfg, 1.0 / 60.0).unwrap();
+        let after_loud = f_loud.data[16];
+        assert!(after_loud > 0.4);
+
+        let silent = vec![0.0_f32; 32];
+        let f_next = dsp.step(&silent, &cfg, 1.0 / 60.0).unwrap();
+        assert!(
+            f_next.data[16] > 0.15 && f_next.data[16] < after_loud,
+            "idle transition snapped abruptly: prev={after_loud}, next={}",
+            f_next.data[16]
+        );
+
+        // After settling into idle_wave, every sample sits in [0.005, 1.0].
+        let mut settled_data = Vec::new();
+        for _ in 0..30 {
+            let f = dsp.step(&silent, &cfg, 1.0 / 60.0).unwrap();
+            settled_data = f.data.to_vec();
+        }
+        assert!(settled_data.iter().all(|&v| (0.005..=1.0).contains(&v)));
+    }
+
+    #[test]
+    fn stereo_bass_energy_averages_both_channels() {
+        let mut cfg = Config::default();
+        cfg.bars = 16;
+        cfg.smoothing = 0.0;
+        cfg.mirror = false;
+        let mut dsp = DspState::new(16);
+
+        // Right-channel-only bass signal (bands 8..12) must drive beat_energy.
+        let mut right_only = vec![0.0_f32; 16];
+        for slot in &mut right_only[8..12] {
+            *slot = 1.0;
+        }
+        let frame = dsp.step(&right_only, &cfg, 1.0 / 60.0).unwrap();
+        assert!((frame.beat_energy - 0.5).abs() < 1e-5);
     }
 }

@@ -7,8 +7,9 @@ Renders directly onto transparent, click-through Wayland layer surfaces using `w
 ## Features
 
 - **16 built-in styles:** `bars`, `segments`, `dots`, `wave`, `line`, `radial`, `circle`, `spectrum`, `aurora`, `psychedelic`, `kaleidoscope`, `nebula`, `lightning`, `perimeter`, `monitor` (CRT phosphor oscilloscope), `horizon` (dual-layer reflection).
-- **Wayland / Hyprland native:** `BOTTOM` layer by default with `TOP` overlay toggle, full input passthrough, `wp_fractional_scale_v1` + `wp_viewporter` HiDPI scaling, multi-monitor targeting (`primary`, `all`, or named connector), and Hyprland `dusky_waves_blur` layer rules.
-- **Zero-idle overhead:** Dual-gated on `wl_surface.frame()` callbacks and `CLOCK_MONOTONIC` `timerfd`; settles to 0% CPU when disabled or silent with `idle_wave = false`.
+- **Wayland / Hyprland native:** `BOTTOM` layer by default with `TOP` overlay toggle, full input passthrough, exact `wp_fractional_scale_v1` + `wp_viewporter` HiDPI scaling, multi-monitor targeting (`primary`, `all`, or named connector), and opt-in Hyprland `dusky_waves_blur` layer rules (`glass_blur: false` by default, `ignore_alpha = 0.5`).
+- **Zero-wakeup primary GPU discovery:** Resolves the compositor's primary GPU via a 3-tier zero-wakeup chain (`AQ_DRM_DEVICES` -> Wayland `zwp_linux_dmabuf_v1` `main_device` -> zero-wakeup sysfs `boot_vga` / `power/runtime_status`), pins Vulkan ICDs and EGL vendor JSONs, disables implicit Vulkan layers (`~implicit~`), and rejects slow CPU Vulkan/GL adapters so hybrid dGPUs stay in D3cold suspend.
+- **Zero-idle overhead:** Per-surface VSync-tolerant pacing gated on `wl_surface.frame()` callbacks and `CLOCK_MONOTONIC` `timerfd`; releases GPU resources when disabled and settles to 0% CPU when silent with `idle_wave = false`.
 - **Live hot reload & Matugen theming:** Linux `inotify` reloads `config.json` and Matugen palettes atomically without clobbering malformed JSON or unknown extension keys.
 
 ## Requirements
@@ -58,9 +59,9 @@ dusky_waves <--setup|--reset|--config|--version|--help>
 - `overlay` — Toggle `TOP` / `BOTTOM` layer mode (starts service if stopped).
 - `enable` — Enable rendering (starts service if stopped).
 - `disable` — Disable rendering on the running daemon.
-- `reload` — Reload `config.json` and Matugen colors immediately.
-- `status` — Print live daemon status as single-line JSON.
-- `--setup` (`--deploy`) — Create, migrate legacy `visualizer.json`, or normalize `config.json` without modifying systemd units. Refuses to overwrite malformed JSON.
+- `reload` — Reload `config.json`, Matugen colors, and Hyprland blur rules immediately.
+- `status` — Print live daemon status as single-line JSON (including `renderer` and active `gpu_adapter`).
+- `--setup` — Create or normalize `config.json` without modifying systemd units. Refuses to overwrite malformed JSON.
 - `--reset` — Overwrite `config.json` with factory defaults.
 - `--config` — Print the resolved configuration file path and existence status.
 - `--namespace <NAME>` — Override the `zwlr_layer_shell_v1` namespace (default: `dusky-waves`).
@@ -72,7 +73,6 @@ dusky_waves <--setup|--reset|--config|--version|--help>
 | Item | Path |
 | --- | --- |
 | Config file | `$XDG_CONFIG_HOME/dusky/waves/config.json` (`~/.config/dusky/waves/config.json`) |
-| Legacy migration source (read-only) | `$XDG_CONFIG_HOME/dusky/settings/way_layers/visualizer/visualizer.json` |
 | Matugen colors (priority order) | `$XDG_CONFIG_HOME/matugen/generated/dusky_waves_colors.json`, then `dusky_visualizer_colors.json`, then `dusky.json` |
 | Generated Cava config | `$XDG_CACHE_HOME/dusky/cava_waves.conf` |
 | Control socket & locks | `$XDG_RUNTIME_DIR/dusky_waves.sock`, `dusky_waves.lock`, `dusky_waves-client.lock` |
@@ -98,8 +98,8 @@ journalctl --user -u dusky_waves.service -f
 
 ## Troubleshooting
 
-- **Non-destructive live verification:** Run `bash ~/user_scripts/dusky/dusky_waves/tests/live_smoke.sh` (checks binary, CLI flags, `cava`, systemd state, control socket `status`, and Hyprland layer visibility without mutating config or toggling state).
+- **Non-destructive live verification:** Run `bash ~/user_scripts/dusky/dusky_waves/tests/live_smoke.sh` (checks binary, CLI flags, `cava`, systemd state, control socket `status` including `gpu_adapter`, Hyprland layer visibility, and read-only dGPU `power/runtime_status` without mutating config or waking suspended GPUs).
 - **No audio reaction:** Confirm `cava` is installed (`which cava`), PipeWire is running (`systemctl --user status pipewire wireplumber`), and `cava_running` is `true` in `dusky_waves status`.
 - **Malformed `config.json`:** The daemon retains in-memory settings and `--setup` refuses to overwrite broken JSON. Fix the syntax error manually or run `dusky_waves --reset`.
-- **GPU issues:** Set `"gpu_acceleration": false` in `config.json` to force `software-tiny-skia`, or override the GPU backend with `WGPU_BACKEND=gl` / `WGPU_BACKEND=vulkan`.
-- **Hyprland blur not visible:** Ensure `"glass_blur": true` and reload Hyprland (`hyprctl reload`) so the `dusky_waves_blur` layer rule for namespace `dusky-waves` is active.
+- **GPU issues:** Check `renderer` and `gpu_adapter` in `dusky_waves status`. Set `"gpu_acceleration": false` in `config.json` to force `software-tiny-skia`, or override the GPU backend with `WGPU_BACKEND=gl` / `WGPU_BACKEND=vulkan`.
+- **Hyprland blur:** `glass_blur` defaults to `false` to keep soft bloom halos artifact-free. Set `"glass_blur": true` (best on solid/low-bloom bars) and run `dusky_waves reload` after any `hyprctl reload` to re-apply the `dusky_waves_blur` (`ignore_alpha = 0.5`) layer rule.

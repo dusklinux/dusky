@@ -104,11 +104,13 @@ else
     skip "systemd --user session unavailable"
 fi
 
-# 7. Control socket & read-only status query
+# 7. Control socket & read-only status query (single Python parse)
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 SOCK_PATH="${RUNTIME_DIR}/dusky_waves.sock"
 DAEMON_ENABLED=""
 DAEMON_HAS_OUTPUTS="0"
+DAEMON_RENDERER=""
+DAEMON_GPU_ADAPTER=""
 
 if [[ -S "$SOCK_PATH" ]]; then
     pass "control socket present: $SOCK_PATH"
@@ -118,18 +120,37 @@ if [[ -S "$SOCK_PATH" ]]; then
     status_err="$(<"$status_err_file")"
     rm -f "$status_err_file"
     if [[ $status_rc -eq 0 ]]; then
-        if python3 - "$status_out" <<'PY'
+        parsed_status="$(python3 - "$status_out" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
-required = {"enabled", "overlay", "style", "position", "bars", "fps", "renderer", "outputs", "cava_running"}
+required = {
+    "enabled",
+    "overlay",
+    "style",
+    "position",
+    "bars",
+    "fps",
+    "renderer",
+    "gpu_adapter",
+    "outputs",
+    "cava_running",
+}
 missing = required - set(data.keys())
 if missing:
     raise SystemExit(f"missing keys: {sorted(missing)}")
+adapter = data["gpu_adapter"] if data["gpu_adapter"] else "none"
+print(
+    f"{'1' if data['enabled'] else '0'}\t"
+    f"{'1' if data['outputs'] else '0'}\t"
+    f"{data['renderer']}\t"
+    f"{adapter}"
+)
 PY
-        then
+)"
+        if [[ $? -eq 0 && -n "$parsed_status" ]]; then
+            IFS=$'\t' read -r DAEMON_ENABLED DAEMON_HAS_OUTPUTS DAEMON_RENDERER DAEMON_GPU_ADAPTER <<< "$parsed_status"
             pass "status IPC valid JSON: $status_out"
-            DAEMON_ENABLED="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["enabled"] else "0")' "$status_out")"
-            DAEMON_HAS_OUTPUTS="$(python3 -c 'import json,sys; print("1" if json.loads(sys.argv[1])["outputs"] else "0")' "$status_out")"
+            pass "active renderer=${DAEMON_RENDERER} gpu_adapter=${DAEMON_GPU_ADAPTER}"
         else
             fail "status IPC returned malformed JSON: $status_out"
         fi
@@ -160,6 +181,31 @@ if [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] && command -v hyprctl >/dev/null 
     fi
 else
     skip "not in an active Hyprland session (or hyprctl missing); skipped layer-shell check"
+fi
+
+# 9. Read-only GPU runtime PM check (never probes DRM connectors or wakes suspended dGPUs)
+dgpu_reported=0
+for card_dir in /sys/class/drm/card[0-9]*; do
+    card_name="${card_dir##*/}"
+    [[ "$card_name" =~ ^card[0-9]+$ ]] || continue
+    dev_dir="${card_dir}/device"
+    [[ -r "${dev_dir}/vendor" && -r "${dev_dir}/power/runtime_status" ]] || continue
+    vendor="$(<"${dev_dir}/vendor")"
+    pm_state="$(<"${dev_dir}/power/runtime_status")"
+    boot_vga="0"
+    [[ -r "${dev_dir}/boot_vga" ]] && boot_vga="$(<"${dev_dir}/boot_vga")"
+    driver="unknown"
+    if [[ -L "${dev_dir}/driver" ]]; then
+        drv_target="$(readlink -f "${dev_dir}/driver" 2>/dev/null || true)"
+        [[ -n "$drv_target" ]] && driver="${drv_target##*/}"
+    fi
+    if [[ "$boot_vga" == "0" ]]; then
+        pass "secondary GPU ${card_name} (vendor=${vendor} driver=${driver}) runtime_status=${pm_state}"
+        dgpu_reported=$((dgpu_reported + 1))
+    fi
+done
+if [[ $dgpu_reported -eq 0 ]]; then
+    skip "no secondary/dGPU DRM runtime PM node detected"
 fi
 
 printf 'Summary: %d passed, %d skipped, %d failed\n' "$PASS" "$SKIP" "$FAIL"

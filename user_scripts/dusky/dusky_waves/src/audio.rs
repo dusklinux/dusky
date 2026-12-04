@@ -7,6 +7,7 @@ use crate::gpu;
 use std::env;
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread;
@@ -19,7 +20,7 @@ pub const CAVA_MAX_SAMPLE: f32 = 65_530.0;
 pub const MAX_AUDIO_BUFFER_BYTES: usize = 1_048_576;
 
 const READ_CHUNK_BYTES: usize = 65_536;
-const STOP_GRACE_PERIOD: Duration = Duration::from_secs(1);
+const STOP_GRACE_PERIOD: Duration = Duration::from_millis(200);
 
 /// Result of feeding raw bytes into [`FrameDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +167,7 @@ pub struct CavaManager {
     child: Option<Child>,
     decoder: FrameDecoder,
     target_data: Vec<f32>,
+    read_buf: Vec<u8>,
     fail_count: u32,
     missing_notified: bool,
 }
@@ -184,6 +186,7 @@ impl CavaManager {
             child: None,
             decoder: FrameDecoder::new(n),
             target_data: vec![0.0; n],
+            read_buf: vec![0u8; READ_CHUNK_BYTES],
             fail_count: 0,
             missing_notified: false,
         }
@@ -197,6 +200,18 @@ impl CavaManager {
     /// Returns `true` when a Cava child process handle is currently tracked.
     pub const fn is_running(&self) -> bool {
         self.child.is_some()
+    }
+
+    /// Returns the PID of the currently tracked Cava subprocess, if running.
+    pub fn pid(&self) -> Option<libc::pid_t> {
+        self.child.as_ref().map(|c| c.id() as libc::pid_t)
+    }
+
+    /// Clears internal child tracking when Cava was already reaped externally by `waitpid`.
+    pub fn clear_reaped_child(&mut self) {
+        self.child = None;
+        self.decoder.clear();
+        self.target_data.fill(0.0);
     }
 
     /// Current consecutive failure count used for exponential restart backoff.
@@ -239,6 +254,7 @@ impl CavaManager {
             AudioStartError::ConfigWrite(err)
         })?;
 
+        let parent_pid = unsafe { libc::getpid() };
         let mut cmd = Command::new(&cava_bin);
         gpu::inherit_session_environment(&mut cmd);
         cmd.arg("-p")
@@ -246,6 +262,18 @@ impl CavaManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
+
+        // Ensure Cava exits automatically if the daemon dies abruptly (e.g. SIGKILL).
+        // SAFETY: Only async-signal-safe libc syscalls (`prctl`, `getppid`, `raise`) run in child.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                if libc::getppid() != parent_pid {
+                    let _ = libc::raise(libc::SIGTERM);
+                }
+                Ok(())
+            });
+        }
 
         let mut child = cmd.spawn().map_err(|err| {
             self.fail_count = self.fail_count.saturating_add(1);
@@ -274,28 +302,31 @@ impl CavaManager {
         Ok(owned_fd)
     }
 
-    /// Reads all currently available bytes from Cava's non-blocking stdout `fd`
-    /// and decodes the newest complete frame into `target_data`.
+    /// Drains all currently available bytes from Cava's non-blocking stdout `fd` until
+    /// `WouldBlock` (capped at [`MAX_AUDIO_BUFFER_BYTES`] per cycle) using the reusable
+    /// heap buffer, decoding the newest complete frame into `target_data`.
     pub fn read_fd(&mut self, fd: RawFd, gain: f32) -> AudioReadEvent {
-        let mut chunk = [0u8; READ_CHUNK_BYTES];
         let mut any_decoded = false;
         let mut latest_active = false;
-        let mut read_any_bytes = false;
+        let mut total_read = 0usize;
 
         loop {
-            let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+            let remaining_cap = MAX_AUDIO_BUFFER_BYTES.saturating_sub(total_read);
+            if remaining_cap == 0 {
+                break;
+            }
+            let to_read = self.read_buf.len().min(remaining_cap);
+            let n = unsafe { libc::read(fd, self.read_buf.as_mut_ptr().cast(), to_read) };
             if n > 0 {
-                read_any_bytes = true;
+                let count = n as usize;
+                total_read += count;
                 let outcome =
                     self.decoder
-                        .push_bytes(&chunk[..n as usize], gain, &mut self.target_data);
+                        .push_bytes(&self.read_buf[..count], gain, &mut self.target_data);
                 if outcome.decoded_frame {
                     any_decoded = true;
                     latest_active = outcome.active;
                     self.fail_count = 0;
-                }
-                if (n as usize) < chunk.len() {
-                    break;
                 }
             } else if n == 0 {
                 return AudioReadEvent::Disconnected;
@@ -311,7 +342,7 @@ impl CavaManager {
             }
         }
 
-        if read_any_bytes {
+        if total_read > 0 {
             AudioReadEvent::Data(DecodeOutcome {
                 decoded_frame: any_decoded,
                 active: latest_active,
@@ -352,7 +383,7 @@ impl CavaManager {
         }
     }
 
-    /// Gracefully terminates (`SIGTERM`), waits up to 1 s, escalates to `SIGKILL` if needed,
+    /// Gracefully terminates (`SIGTERM`), waits up to 200 ms, escalates to `SIGKILL` if needed,
     /// reaps the child, and clears buffered audio state.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
@@ -371,7 +402,7 @@ impl CavaManager {
                         exited = true;
                         break;
                     }
-                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Ok(None) => thread::sleep(Duration::from_millis(5)),
                     Err(_) => {
                         exited = true;
                         break;
@@ -394,6 +425,29 @@ impl Drop for CavaManager {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Non-blockingly reaps any exited child processes (e.g. one-shot `notify-send` helpers)
+/// via `waitpid(-1, WNOHANG)` so zombies never accumulate on `SIGCHLD`.
+///
+/// Returns `true` if the reaped batch included `cava_pid`.
+pub fn reap_exited_children(cava_pid: Option<libc::pid_t>) -> bool {
+    let mut reaped_cava = false;
+    loop {
+        let mut status: libc::c_int = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid > 0 {
+            if cava_pid == Some(pid) {
+                reaped_cava = true;
+            }
+            continue;
+        }
+        if pid < 0 && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+    reaped_cava
 }
 
 /// Computes bounded exponential restart backoff (`0.25 s * 2^min(7, fail_count)`, capped at `30 s`).

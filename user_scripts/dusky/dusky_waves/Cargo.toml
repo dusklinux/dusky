@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 wayland-client = { version = "0.31.15", features = ["system"] }
-wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 smithay-client-toolkit = { version = "0.20.0", default-features = false, features = ["calloop"] }
 calloop = "0.14.5"
@@ -29,6 +29,7 @@ libc = "0.2"
 [profile.release]
 opt-level = 3
 lto = "thin"
+codegen-units = 1
 panic = "abort"
 strip = true
 
