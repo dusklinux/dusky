@@ -1,0 +1,37 @@
+[package]
+name = "dusky_waves"
+version = "1.0.0"
+edition = "2024"
+authors = ["Dusk Linux"]
+description = "Dusky Waves: Native Rust Wayland wlr-layer-shell audio visualizer for Arch Linux / Hyprland (wgpu Vulkan/EGL + tiny-skia fallback + Cava 16-bit PipeWire)."
+
+[[bin]]
+name = "dusky_waves"
+path = "src/main.rs"
+
+[dependencies]
+wayland-client = { version = "0.31.15", features = ["system"] }
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+smithay-client-toolkit = { version = "0.20.0", default-features = false, features = ["calloop"] }
+calloop = "0.14.5"
+calloop-wayland-source = "0.4.1"
+# Enable Vulkan and Wayland EGL explicitly for adapter selection.
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "wgsl", "vulkan", "gles", "parking_lot"] }
+raw-window-handle = "0.6.2"
+tiny-skia = "0.12.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
+strip = true
+
+[profile.dev]
+opt-level = 0
+debug = true

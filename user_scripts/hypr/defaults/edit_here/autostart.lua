@@ -37,8 +37,8 @@ hl.on("hyprland.start", function()
     -- hl.exec_cmd("python3 $HOME/user_scripts/audio/dusky_audio_studio/dusky_audio_studio.py --autostart") -- Dusky Audio Studio & Voice DSP
     -- hl.exec_cmd("dusky_click start") -- Dusky Click
 
-    -- ---Background wallpaper audio Visvualizer
-    -- hl.exec_cmd("$HOME/user_scripts/way_layers/visualizer/visualizer_toggle.sh") -- Audio Visualizer
+    -- --- Background wallpaper audio visualizer (Dusky Waves)
+    -- hl.exec_cmd("$HOME/.local/bin/dusky_waves enable") -- Dusky Waves Audio Visualizer
 
     -- --- OPTIONAL / USER INTERFACE ---
     hl.exec_cmd("$HOME/user_scripts/waybar/waybar_toggle.sh")

@@ -60,8 +60,8 @@ USER_SERVICES: list[ServiceConfig] = [
     ServiceConfig("$HOME/user_scripts/mako_osd/osd_router/osd_lock.service", "enable"),
     # Dusky RAM Monitor (Default: Disable)
     ServiceConfig("$HOME/user_scripts/performance/swap_and_ram_monitor_service/dusky_ram_monitor.service", "disable"),
-    # Dusky Audio Visualizer (Default: Disable)
-    ServiceConfig("$HOME/user_scripts/way_layers/visualizer/dusky_visualizer.service", "disable"),
+    # Dusky Waves Audio Visualizer (Default: Disable)
+    ServiceConfig("$HOME/user_scripts/dusky/dusky_waves/dusky_waves.service", "disable"),
     # Dusky Screentime Tracker (Default: Disable)
     ServiceConfig("$HOME/user_scripts/screentime/dusky_screentime.service", "disable"),
 

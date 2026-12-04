@@ -1,0 +1,26 @@
+[Unit]
+Description=Dusky Waves Audio Visualizer Daemon
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+[Service]
+Type=exec
+ExecStart=%h/.local/bin/dusky_waves
+
+Restart=on-failure
+RestartSec=2
+
+TimeoutStopSec=5s
+TimeoutStopFailureMode=kill
+
+KillMode=control-group
+
+# Account for memory without fixed caps on display/driver-dependent allocations.
+MemoryAccounting=yes
+OOMPolicy=kill
+OOMScoreAdjust=400
+
+[Install]
+WantedBy=graphical-session.target

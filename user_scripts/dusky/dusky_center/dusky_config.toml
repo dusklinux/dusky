@@ -2664,10 +2664,10 @@ title = "Background Services"
 [[pages.layout.items]]
 type = "service"
 [pages.layout.items.properties]
-title = "Audio Visualizer"
-description = "dusky_visualizer background daemon"
+title = "Dusky Waves"
+description = "Native Wayland/Hyprland audio visualizer daemon"
 icon = "audio-x-generic-symbolic"
-service = "dusky_visualizer.service"
+service = "dusky_waves.service"
 scope = "user"
 
 [[pages.layout]]
@@ -2939,22 +2939,22 @@ command = "$HOME/user_scripts/rofi/shader_menu.sh"
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Wayland Audio Visualizer"
-description = "Configure Cava visualizer layer parameters, colors, and heights"
+title = "Dusky Waves"
+description = "Configure native Wayland/Hyprland visualizer styles, effects, and audio"
 icon = "audio-volume-high-symbolic"
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "document-edit-symbolic"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/.config/dusky/settings/way_layers/visualizer/visualizer.json\""
+command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/.config/dusky/waves/config.json\""
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "audio-volume-high-symbolic"
 style = "suggested"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "kitty --class dusky_tui --title \"Audio Visualizer Options\" --hold python3 $HOME/user_scripts/way_layers/visualizer/tui_visualizer.py"
+command = "kitty --class dusky_tui --title \"Dusky Waves Options\" --hold python3 $HOME/user_scripts/dusky/dusky_waves/tui_waves.py"
 
 
 

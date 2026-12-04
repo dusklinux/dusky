@@ -44,8 +44,8 @@ readonly SERVICES_CONFIG=(
     # Lock-key and firmware-controlled keyboard-backlight OSD
     "$HOME/user_scripts/mako_osd/osd_router/osd_lock.service | enable"
     
-    # dusky audio visualizer
-    "$HOME/user_scripts/way_layers/visualizer/dusky_visualizer.service | disable"
+    # Dusky Waves audio visualizer
+    "$HOME/user_scripts/dusky/dusky_waves/dusky_waves.service | disable"
 
 
 )

@@ -34,7 +34,6 @@ dirs = [
     "~/user_scripts/firefox",
     "~/user_scripts/nvim",
     "~/user_scripts/mako_osd/dusky_keys",
-    "~/user_scripts/way_layers/visualizer",
     "~/user_scripts/keylogger",
 ]
 
@@ -90,6 +89,7 @@ scripts = [
     "U | 156_dusky_bluetooth_setup.py",
     "U | 155_blur_shadow_opacity.sh",
     "U | 160_theme_ctl.py",
+    "U | 161_dusky_waves_setup.py",
     "U | 165_qtct_config.sh",
     "S | 180_udev_usb_notify.sh",
     "U | 185_terminal_default.py -t foot",
@@ -156,7 +156,6 @@ scripts = [
     "U | 434_wayclick_soundpacks_download.sh --auto",
     "U | 159_dusky_click_setup.py",
     "U | dusky_keys.sh --setup",
-    "U | visualizer_daemon.py --setup",
     "U | 440_config_bat_notify.sh --default",
     "U | 455_hyprctl_reload.sh",
     # "U | 460_switch_clipboard.sh --terminal --force",

@@ -55,8 +55,8 @@ AUTOSTART_DEFAULTS: dict[str, dict[str, Any]] = {
         "default": False
     },
     "autostart/audio_visualizer": {
-        "pattern": r'visualizer_toggle\.sh',
-        "canonical": 'hl.exec_cmd("$HOME/user_scripts/way_layers/visualizer/visualizer_toggle.sh")',
+        "pattern": r'dusky_waves(?:\s+(?:enable|toggle))?',
+        "canonical": 'hl.exec_cmd("$HOME/.local/bin/dusky_waves enable")',
         "default": False
     },
     "autostart/dusky_click": {

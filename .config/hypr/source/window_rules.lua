@@ -1868,10 +1868,10 @@ hl.layer_rule({
     ignore_alpha = 0.54
 })
 
--- Dusky Visualizer Layer Rule
+-- Dusky Waves Layer Rule
 hl.layer_rule({
-    name = "dusky_visualizer_blur",
-    match = { namespace = "dusky-visualizer" },
+    name = "dusky_waves_blur",
+    match = { namespace = "dusky-waves" },
     blur = true,
     ignore_alpha = 0.0
 })

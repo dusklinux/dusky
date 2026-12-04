@@ -130,9 +130,9 @@ CORE_USER_DEFS = {
         "Dusky RAM Monitor",
         "Background monitor that alerts you if RAM usage reaches 95%, or both RAM usage and active ZRAM swap occupancy reach 90%. Clicking the alert opens an interactive Rofi menu to select and terminate memory-heavy processes before a system crash.",
     ),
-    "dusky_visualizer.service": (
-        "Audio Visualizer Daemon",
-        "Background daemon for the audio visualizer. Renders visualizer shapes dynamically in the background.",
+    "dusky_waves.service": (
+        "Dusky Waves",
+        "Native Wayland/Hyprland audio visualizer daemon (zwlr_layer_shell_v1 + wgpu Vulkan/EGL with tiny-skia fallback and PipeWire Cava 16-bit audio).",
     ),
     "dusky_screentime.service": (
         "Screentime Tracker",
@@ -395,7 +395,7 @@ CORE_USER_SECTIONS = (
     )),
     ("Panels & Integration", (
         "dusky_network.service",
-        "dusky_notif_time.service", "dusky_visualizer.service", "dusky_screentime.service",
+        "dusky_notif_time.service", "dusky_waves.service", "dusky_screentime.service",
         "dusky-band.service",
     )),
     ("Gaming", (
