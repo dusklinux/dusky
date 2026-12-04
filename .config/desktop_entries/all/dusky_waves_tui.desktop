@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Dusky Waves TUI
+GenericName=Dusky Waves Configurator
+Comment=Configure native Wayland/Hyprland audio visualizer styles, layers, and effects
+Exec=sh -c "exec kitty --class dusky_tui --title 'Dusky Waves Options' --hold python3 \\"\\$HOME/user_scripts/dusky/dusky_waves/tui_waves.py\\""
+Terminal=false
+Categories=Settings;DesktopSettings;
+Keywords=dusky_waves;waves;visualizer;audio;wayland;hyprland;tui;config;settings;
+Icon=preferences-desktop-multimedia
+StartupNotify=true
+StartupWMClass=dusky_tui
