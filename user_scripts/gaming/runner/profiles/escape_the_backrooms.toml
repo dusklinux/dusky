@@ -1,0 +1,122 @@
+# ==============================================================================
+# Escape the Backrooms Profile
+# ==============================================================================
+# Engine: Unreal Engine 4.27 (Windows x64) via Wine + DXVK (D3D11 -> Vulkan)
+# Target: EscapeTheBackrooms/Binaries/Win64/Backrooms-Win64-Shipping.exe
+#
+# Notes:
+#   - Loose 27 GiB install (single WindowsNoEditor.pak); no DwarFS/overlay layer.
+#   - Launch the Shipping binary directly. Backrooms.exe is only the UE4
+#     BootstrapPackagedGame launcher and exits after spawning the real process.
+#   - The bundled BetGame.exe + BET/Binaries/Win64/OnlineFix64.dll is a crack for
+#     "Backrooms: Escape Together" (AppID 2141730), not this game (AppID
+#     1943950), so it is intentionally not used here. The game launches offline
+#     from the Shipping binary; use a matching Steam/OnlineFix setup for co-op.
+#   - wine_binary points at GE-Proton 11-6 because no system Wine is installed.
+#     Swap it back to "wine" if Wine-Staging is installed later.
+# ==============================================================================
+
+extends = "base_wine_dxvk"
+
+[meta]
+id          = "escape_the_backrooms"
+name        = "Escape the Backrooms"
+version     = "1.0"
+icon        = "applications-games"
+developer   = "Fancy Games / Blackbird Interactive"
+genre       = "Horror / Co-op / Exploration"
+description = "1-4 player co-op horror exploration through 30+ liminal Backrooms levels. Evade entities, manage sanity and find the exit with your team."
+
+[paths]
+game_dir    = "/mnt/media/games/good_quality/Escape the Backrooms"
+executable  = "EscapeTheBackrooms/Binaries/Win64/Backrooms-Win64-Shipping.exe"
+working_dir = ""                              # Empty = executable parent directory
+arguments   = ["-dx11"]                       # Force the DXVK-backed D3D11 renderer
+
+[runtime]
+type = "wine"
+
+[runtime.wine]
+wine_binary         = "~/.local/share/Steam/compatibilitytools.d/GE-Proton11-6-x86_64/files/bin/wine"
+prefix_dir          = "$XDG_DATA_HOME/wineprefixes/escape_the_backrooms"
+arch                = "win64"
+sync_mode           = "auto"                  # ntsync -> fsync -> esync
+debug               = "fixme-all"
+large_address_aware = true
+dxvk                = true
+vkd3d               = true
+dxvk_nvapi          = false
+disable_menubuilder = true
+hide_wine           = false
+reprovision         = false
+redistributables    = []                      # Wine supplies the VC runtime builtins
+winetricks          = []
+
+[runtime.wine.dll_overrides]
+"winemenubuilder.exe" = "d"
+mshtml                = "d"
+dxgi                  = "n,b"
+d3d11                 = "n,b"
+d3d12                 = "n,b"
+d3d9                  = "n,b"
+
+[graphics]
+gpu                  = "discrete"
+vulkan_icd           = "auto"
+radv_perftest        = ""
+raytracing           = false
+gl_threaded          = true
+vsync                = "default"
+hdr                  = false
+shader_cache         = true
+shader_cache_size_gb = 12
+
+[graphics.gamescope]
+enabled = false
+
+[performance]
+gamemode          = true
+mangohud          = false
+fps_limit         = 60
+cpu_affinity      = ""
+scope_cpu_weight  = 0
+scope_io_weight   = 0
+scope_memory_high = ""
+
+[audio]
+driver        = "pipewire"
+quantum       = 1024
+rate          = 48000
+openal_driver = ""
+
+[input]
+sdl_gamecontrollerconfig = ""
+raw_input                = true
+
+[runner]
+auto_mount           = false                  # Loose files, no DwarFS image
+auto_unmount_on_exit = false
+mount_timeout_s      = 20.0
+use_systemd_scope    = true
+scope_slice          = "app-games.slice"
+inhibit_idle         = true
+inhibit_sleep        = true
+notifications        = true
+kill_grace_s         = 8.0
+enable_io_shim       = false
+shim_readonly_assets = false
+
+[sandbox]
+enabled = false
+
+[hooks]
+pre_mount    = []
+post_mount   = []
+pre_launch   = []
+post_launch  = []
+post_unmount = []
+
+[env]
+WINE_LARGE_ADDRESS_AWARE = "1"
+DXVK_LOG_LEVEL = "none"
+VKD3D_DEBUG = "none"
