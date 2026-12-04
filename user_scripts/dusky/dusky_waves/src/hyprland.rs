@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const HYPR_IPC_TIMEOUT: Duration = Duration::from_millis(250);
+const HYPR_CURSOR_TIMEOUT: Duration = Duration::from_millis(15);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_CURSOR_RESPONSE_BYTES: usize = 128;
 
 /// Discovers the active Hyprland command socket from runtime environment variables.
 pub fn find_socket() -> Option<PathBuf> {
@@ -24,18 +26,27 @@ pub fn find_socket() -> Option<PathBuf> {
     meta.file_type().is_socket().then_some(path)
 }
 
-/// Sends a single Hyprland IPC command to `sock_path` and returns its bounded UTF-8 response.
-pub fn send_command_to(sock_path: &Path, command: &str) -> Option<String> {
+fn send_command_bounded(
+    sock_path: &Path,
+    command: &str,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
     let mut stream = UnixStream::connect(sock_path).ok()?;
-    let _ = stream.set_write_timeout(Some(HYPR_IPC_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(HYPR_IPC_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
     stream.write_all(command.as_bytes()).ok()?;
     let _ = stream.flush();
 
     let mut buf = Vec::new();
-    let mut limited = stream.take(MAX_RESPONSE_BYTES as u64);
+    let mut limited = stream.take(max_bytes as u64);
     limited.read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Sends a single Hyprland IPC command to `sock_path` and returns its bounded UTF-8 response.
+pub fn send_command_to(sock_path: &Path, command: &str) -> Option<String> {
+    send_command_bounded(sock_path, command, HYPR_IPC_TIMEOUT, MAX_RESPONSE_BYTES)
 }
 
 /// Builds the Hyprland Lua `hl.layer_rule` command for the visualizer namespace.
@@ -91,6 +102,35 @@ pub fn parse_focused_monitor_name(raw: &str) -> Option<String> {
     })
 }
 
+/// Queries Hyprland `cursorpos` over a previously discovered command socket using a tight 15 ms timeout.
+pub fn cursor_position_with(sock_path: &Path) -> Option<(f32, f32)> {
+    let raw = send_command_bounded(
+        sock_path,
+        "cursorpos",
+        HYPR_CURSOR_TIMEOUT,
+        MAX_CURSOR_RESPONSE_BYTES,
+    )?;
+    parse_cursor_position(&raw)
+}
+
+/// Discovers the active Hyprland socket and queries global logical cursor coordinates.
+pub fn cursor_position() -> Option<(f32, f32)> {
+    let sock = find_socket()?;
+    cursor_position_with(&sock)
+}
+
+/// Parses Hyprland `cursorpos` output (`"X, Y"`) into finite logical coordinates,
+/// tolerating whitespace padding and negative multi-monitor offsets.
+pub fn parse_cursor_position(raw: &str) -> Option<(f32, f32)> {
+    let (x_raw, y_raw) = raw.split_once(',')?;
+    if y_raw.contains(',') {
+        return None;
+    }
+    let x = x_raw.trim().parse::<f32>().ok()?;
+    let y = y_raw.trim().parse::<f32>().ok()?;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +183,47 @@ mod tests {
 
         let resp = send_command_to(&sock_path, "j/monitors").unwrap();
         assert_eq!(parse_focused_monitor_name(&resp), Some("eDP-1".into()));
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn parses_cursor_position_with_whitespace_and_negative_offsets() {
+        assert_eq!(parse_cursor_position("960, 540\n"), Some((960.0, 540.0)));
+        assert_eq!(
+            parse_cursor_position("  -1920 , -480  "),
+            Some((-1920.0, -480.0))
+        );
+        assert_eq!(
+            parse_cursor_position("123.5, -45.25"),
+            Some((123.5, -45.25))
+        );
+        assert_eq!(parse_cursor_position("NaN, 10"), None);
+        assert_eq!(parse_cursor_position("inf, 10"), None);
+        assert_eq!(parse_cursor_position("10, 20, 30"), None);
+        assert_eq!(parse_cursor_position("not-a-pos"), None);
+        assert_eq!(parse_cursor_position(""), None);
+    }
+
+    #[test]
+    fn cursor_position_with_round_trips_unix_socket() {
+        let id = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let sock_path = env::temp_dir().join(format!(
+            "dusky-waves-hypr-cursor-{}-{id}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 64];
+            let n = stream.read(&mut req).unwrap();
+            assert_eq!(&req[..n], b"cursorpos");
+            stream.write_all(b"-640, 420\n").unwrap();
+        });
+
+        assert_eq!(cursor_position_with(&sock_path), Some((-640.0, 420.0)));
         server.join().unwrap();
         let _ = fs::remove_file(&sock_path);
     }

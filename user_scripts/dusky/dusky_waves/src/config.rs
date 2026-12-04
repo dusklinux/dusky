@@ -25,6 +25,7 @@ const KNOWN_KEYS: &[&str] = &[
     "version",
     "enabled",
     "monitors",
+    "layer",
     "position",
     "style",
     "bars",
@@ -93,6 +94,57 @@ impl Position {
     }
 }
 
+/// Wayland `zwlr_layer_shell_v1` stacking plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LayerMode {
+    Background,
+    #[default]
+    Bottom,
+    Top,
+    Overlay,
+}
+
+impl LayerMode {
+    /// All supported Wayland layer-shell planes in bottom-to-top stacking order.
+    pub const ALL: [Self; 4] = [Self::Background, Self::Bottom, Self::Top, Self::Overlay];
+
+    /// Parses a case-insensitive layer plane name.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "background" => Some(Self::Background),
+            "bottom" => Some(Self::Bottom),
+            "top" => Some(Self::Top),
+            "overlay" => Some(Self::Overlay),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase JSON string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+            Self::Overlay => "overlay",
+        }
+    }
+
+    /// Fixed numeric identifier matching bottom-to-top layer order.
+    pub const fn shader_id(self) -> u32 {
+        match self {
+            Self::Background => 0,
+            Self::Bottom => 1,
+            Self::Top => 2,
+            Self::Overlay => 3,
+        }
+    }
+
+    /// Returns `true` when this plane stacks above normal application windows.
+    pub const fn is_above_windows(self) -> bool {
+        matches!(self, Self::Top | Self::Overlay)
+    }
+}
+
 /// Visualizer rendering geometry and effect style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Style {
@@ -112,11 +164,14 @@ pub enum Style {
     Perimeter,
     Monitor,
     Horizon,
+    Ripples,
+    Helix,
+    Prism,
 }
 
 impl Style {
-    /// All 16 supported visualizer styles.
-    pub const ALL: [Self; 16] = [
+    /// All 19 supported visualizer styles.
+    pub const ALL: [Self; 19] = [
         Self::Bars,
         Self::Segments,
         Self::Dots,
@@ -133,6 +188,9 @@ impl Style {
         Self::Perimeter,
         Self::Monitor,
         Self::Horizon,
+        Self::Ripples,
+        Self::Helix,
+        Self::Prism,
     ];
 
     /// Parses a case-insensitive style name.
@@ -154,6 +212,9 @@ impl Style {
             "perimeter" => Some(Self::Perimeter),
             "monitor" => Some(Self::Monitor),
             "horizon" => Some(Self::Horizon),
+            "ripples" => Some(Self::Ripples),
+            "helix" => Some(Self::Helix),
+            "prism" => Some(Self::Prism),
             _ => None,
         }
     }
@@ -177,6 +238,9 @@ impl Style {
             Self::Perimeter => "perimeter",
             Self::Monitor => "monitor",
             Self::Horizon => "horizon",
+            Self::Ripples => "ripples",
+            Self::Helix => "helix",
+            Self::Prism => "prism",
         }
     }
 
@@ -199,6 +263,9 @@ impl Style {
             Self::Perimeter => 13,
             Self::Monitor => 14,
             Self::Horizon => 15,
+            Self::Ripples => 16,
+            Self::Helix => 17,
+            Self::Prism => 18,
         }
     }
 
@@ -212,6 +279,8 @@ impl Style {
                 | Self::Kaleidoscope
                 | Self::Nebula
                 | Self::Perimeter
+                | Self::Ripples
+                | Self::Prism
         )
     }
 
@@ -219,7 +288,13 @@ impl Style {
     pub const fn is_circular(self) -> bool {
         matches!(
             self,
-            Self::Radial | Self::Circle | Self::Psychedelic | Self::Kaleidoscope | Self::Nebula
+            Self::Radial
+                | Self::Circle
+                | Self::Psychedelic
+                | Self::Kaleidoscope
+                | Self::Nebula
+                | Self::Perimeter
+                | Self::Prism
         )
     }
 }
@@ -305,6 +380,7 @@ pub struct Config {
     pub version: u32,
     pub enabled: bool,
     pub monitors: MonitorMode,
+    pub layer: LayerMode,
     pub position: Position,
     pub style: Style,
     pub bars: u32,
@@ -338,6 +414,7 @@ impl Default for Config {
             version: 1,
             enabled: true,
             monitors: MonitorMode::Primary,
+            layer: LayerMode::Bottom,
             position: Position::Top,
             style: Style::Bars,
             bars: 72,
@@ -382,6 +459,13 @@ impl Config {
                 "monitors" => {
                     if let Some(s) = coerce_str_opt(raw_value) {
                         cfg.monitors = MonitorMode::parse(&s);
+                    }
+                }
+                "layer" => {
+                    if let Some(s) = coerce_str_opt(raw_value)
+                        && let Some(layer) = LayerMode::parse(&s)
+                    {
+                        cfg.layer = layer;
                     }
                 }
                 "position" => {
@@ -496,6 +580,7 @@ impl Config {
         map.insert("version".into(), Value::from(self.version));
         map.insert("enabled".into(), Value::from(self.enabled));
         map.insert("monitors".into(), Value::from(self.monitors.as_str()));
+        map.insert("layer".into(), Value::from(self.layer.as_str()));
         map.insert("position".into(), Value::from(self.position.as_str()));
         map.insert("style".into(), Value::from(self.style.as_str()));
         map.insert("bars".into(), Value::from(self.bars));
@@ -543,9 +628,10 @@ impl Config {
             || self.cava_source != other.cava_source
     }
 
-    /// Returns `true` if layer surface geometry, anchoring, margins, or output selection changed.
+    /// Returns `true` if layer surface geometry, stacking plane, anchoring, margins, or output selection changed.
     pub fn surface_layout_differs(&self, other: &Self) -> bool {
         if self.monitors != other.monitors
+            || self.layer != other.layer
             || self.position != other.position
             || self.style.is_fullscreen() != other.style.is_fullscreen()
             || (self.height_pct - other.height_pct).abs() > 1e-6
@@ -558,12 +644,12 @@ impl Config {
         self.style != other.style
             || (self.bloom - other.bloom).abs() > 1e-6
             || (self.style == Style::Dots && self.bars != other.bars)
-            || (matches!(self.style, Style::Line | Style::Spectrum)
+            || (matches!(self.style, Style::Line | Style::Spectrum | Style::Helix)
                 && (self.thickness - other.thickness).abs() > 1e-6)
     }
 
     /// Computes the extra vertical margin (in logical pixels) needed on one outer edge
-    /// so bloom halos, dot radii, plasma ribbons, and lightning arcs never clip.
+    /// so bloom halos, dot radii, plasma ribbons, helix strands, and lightning arcs never clip.
     fn single_edge_margin_px(&self, monitor_w: u32) -> u32 {
         let bloom = self.bloom.clamp(0.0, 1.0);
         let thickness = self.thickness.clamp(0.05, 1.0);
@@ -581,6 +667,7 @@ impl Config {
             Style::Lightning => 132.0,
             Style::Monitor => (10.0 + 18.0 * bloom) * 3.0 + 6.0,
             Style::Horizon => 24.0 * bloom + 8.0,
+            Style::Helix => (thickness * 4.5 + 2.0) + 24.0 * bloom + 8.0,
             _ => 0.0,
         };
         raw.ceil() as u32
@@ -1068,7 +1155,7 @@ mod tests {
 
     #[test]
     fn every_style_has_unique_shader_id_and_round_trips() {
-        let mut seen = [false; 16];
+        let mut seen = [false; 19];
         for style in Style::ALL {
             let id = style.shader_id() as usize;
             assert!(id < seen.len());
@@ -1076,6 +1163,55 @@ mod tests {
             seen[id] = true;
             assert_eq!(Style::parse(style.as_str()), Some(style));
         }
+        assert!(Style::Perimeter.is_fullscreen());
+        assert!(Style::Perimeter.is_circular());
+        assert!(Style::Ripples.is_fullscreen());
+        assert!(!Style::Ripples.is_circular());
+        assert!(!Style::Helix.is_fullscreen());
+        assert!(!Style::Helix.is_circular());
+        assert!(Style::Prism.is_fullscreen());
+        assert!(Style::Prism.is_circular());
+    }
+
+    #[test]
+    fn layer_mode_round_trips_and_triggers_surface_layout_diff() {
+        let mut seen = [false; 4];
+        for layer in LayerMode::ALL {
+            let id = layer.shader_id() as usize;
+            assert!(id < seen.len());
+            assert!(!seen[id], "duplicate layer shader_id {id}");
+            seen[id] = true;
+            assert_eq!(LayerMode::parse(layer.as_str()), Some(layer));
+        }
+        assert!(!LayerMode::Background.is_above_windows());
+        assert!(!LayerMode::Bottom.is_above_windows());
+        assert!(LayerMode::Top.is_above_windows());
+        assert!(LayerMode::Overlay.is_above_windows());
+
+        let raw: Value = serde_json::json!({ " layer ": " OVERLAY " });
+        let parsed = Config::from_map(raw.as_object().unwrap());
+        assert_eq!(parsed.layer, LayerMode::Overlay);
+        assert_eq!(parsed, Config::from_map(&parsed.to_map()));
+
+        // Layer change must trigger reconciliation even on fullscreen styles.
+        let mut a = Config::default();
+        a.style = Style::Perimeter;
+        a.layer = LayerMode::Bottom;
+        let mut b = a.clone();
+        b.layer = LayerMode::Overlay;
+        assert!(a.surface_layout_differs(&b));
+
+        // Helix thickness change triggers layout reconciliation and allocates positive margin.
+        let mut h1 = Config::default();
+        h1.style = Style::Helix;
+        h1.thickness = 0.4;
+        let mut h2 = h1.clone();
+        h2.thickness = 0.9;
+        assert!(h1.surface_layout_differs(&h2));
+        let (hh1, content_h, _) = h1.surface_vertical_geometry(1920, 1080);
+        let (hh2, _, _) = h2.surface_vertical_geometry(1920, 1080);
+        assert!(hh1 > content_h as u32);
+        assert!(hh2 >= hh1);
     }
 
     #[test]

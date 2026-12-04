@@ -9,11 +9,14 @@ use crate::dsp::DspFrame;
 use crate::theme::{Colors, RAMP_LEN};
 use bytemuck::{Pod, Zeroable};
 
-/// Embedded WGSL shader implementing all 16 visualizer styles and effects.
+/// Embedded WGSL shader implementing all 19 visualizer styles and effects.
 pub const WGSL_SHADER_SOURCE: &str = include_str!("shader.wgsl");
 
+/// Maximum concurrent water-drop ripples packed into [`VisualizerUniforms`].
+pub const MAX_RIPPLES: usize = 16;
+
 /// Exact byte length of [`VisualizerUniforms`] matching WGSL uniform alignment rules.
-pub const UNIFORMS_SIZE_BYTES: usize = 2208;
+pub const UNIFORMS_SIZE_BYTES: usize = 2464;
 
 /// Number of `vec4<f32>` slots holding [`MAX_BARS`] (256) packed scalar floats.
 pub const PACKED_SPECTRUM_VECS: usize = MAX_BARS / 4;
@@ -134,7 +137,7 @@ pub const fn pack_modes(
     pos_bits | fade_bits | rounded_bit | peak_bit | premul_bit | srgb_bit | ramp_bits
 }
 
-/// GPU uniform buffer uploaded once per output per frame (`2,208` bytes, 16-byte aligned).
+/// GPU uniform buffer uploaded once per output per frame (`2,464` bytes, 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct VisualizerUniforms {
@@ -161,10 +164,12 @@ pub struct VisualizerUniforms {
     pub ramp: [[f32; 4]; RAMP_LEN],
     pub data: [[f32; 4]; PACKED_SPECTRUM_VECS],
     pub peaks: [[f32; 4]; PACKED_SPECTRUM_VECS],
+    pub ripples: [[f32; 4]; MAX_RIPPLES],
 }
 
 impl VisualizerUniforms {
-    /// Populates a uniform block from the active [`Config`], [`Colors`], [`DspFrame`], and surface geometry.
+    /// Populates a uniform block from the active [`Config`], [`Colors`], [`DspFrame`],
+    /// surface geometry, and per-output ripple slots.
     pub fn from_frame(
         config: &Config,
         colors: &Colors,
@@ -172,6 +177,7 @@ impl VisualizerUniforms {
         dims: SurfaceDimensions,
         premultiply_alpha: bool,
         linearize_srgb: bool,
+        ripples: &[[f32; 4]; MAX_RIPPLES],
     ) -> Self {
         let mut data = [[0.0_f32; 4]; PACKED_SPECTRUM_VECS];
         let mut peaks = [[0.0_f32; 4]; PACKED_SPECTRUM_VECS];
@@ -214,6 +220,7 @@ impl VisualizerUniforms {
             ramp: *colors.ramp(),
             data,
             peaks,
+            ripples: *ripples,
         }
     }
 }
@@ -263,7 +270,7 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
-    fn uniforms_layout_matches_wgsl_2208_byte_spec() {
+    fn uniforms_layout_matches_wgsl_2464_byte_spec() {
         assert_eq!(size_of::<VisualizerUniforms>(), UNIFORMS_SIZE_BYTES);
         assert_eq!(size_of::<VisualizerUniforms>() % 16, 0);
         assert!(align_of::<VisualizerUniforms>() >= 4);
@@ -275,6 +282,7 @@ mod tests {
         assert_eq!(offset_of!(VisualizerUniforms, ramp), 64);
         assert_eq!(offset_of!(VisualizerUniforms, data), 160);
         assert_eq!(offset_of!(VisualizerUniforms, peaks), 1184);
+        assert_eq!(offset_of!(VisualizerUniforms, ripples), 2208);
     }
 
     #[test]
@@ -295,8 +303,10 @@ mod tests {
             idle_time: 12.5,
             beat_energy: 0.42,
         };
+        let mut ripples = [[0.0_f32; 4]; MAX_RIPPLES];
+        ripples[0] = [0.25, 0.75, 0.4, 0.9];
         let dims = SurfaceDimensions::from_fractional_scale_120(1920, 540, 180, 480.0);
-        let u = VisualizerUniforms::from_frame(&cfg, &colors, &frame, dims, true, true);
+        let u = VisualizerUniforms::from_frame(&cfg, &colors, &frame, dims, true, true, &ripples);
 
         assert_eq!(u.packed_modes & 0xF, Position::Bottom.shader_id());
         assert_eq!(
@@ -315,6 +325,8 @@ mod tests {
         }
         assert_eq!(u.data[5][0], 0.0);
         assert_eq!(u.peaks[5][0], 0.0);
+        assert_eq!(u.ripples[0], [0.25, 0.75, 0.4, 0.9]);
+        assert_eq!(u.ripples[1], [0.0; 4]);
         assert_eq!(dims.physical_w, 2880);
         assert_eq!(dims.physical_h, 810);
 

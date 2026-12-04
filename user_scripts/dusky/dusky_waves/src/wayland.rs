@@ -7,12 +7,12 @@
 //! before the Wayland [`Connection`] closes (both in [`WaylandManager::shutdown`]
 //! and in Rust field drop order).
 
-use crate::config::{Config, MonitorMode, Position};
+use crate::config::{Config, LayerMode, MonitorMode, Position};
 use crate::dsp::DspFrame;
 use crate::hyprland;
 use crate::render::gpu_renderer::{GpuContext, GpuSurface, WaylandRawHandles};
 use crate::render::sw_renderer::SwRenderer;
-use crate::render::{RenderOutcome, RendererKind, SurfaceDimensions};
+use crate::render::{MAX_RIPPLES, RenderOutcome, RendererKind, SurfaceDimensions};
 use crate::theme::Colors;
 use calloop::{LoopHandle, RegistrationToken};
 use calloop_wayland_source::WaylandSource;
@@ -358,6 +358,8 @@ struct ManagedSurface {
     layer_surface: LayerSurface,
     surface_id: ObjectId,
     connector_name: String,
+    logical_x: i32,
+    logical_y: i32,
     monitor_logical_w: u32,
     monitor_logical_h: u32,
     logical_w: u32,
@@ -463,6 +465,8 @@ impl Drop for ManagedSurface {
 struct TrackedOutput {
     id: u32,
     name: String,
+    logical_x: i32,
+    logical_y: i32,
     logical_w: u32,
     logical_h: u32,
     physical_w: u32,
@@ -608,8 +612,8 @@ impl WaylandManager {
     }
 
     /// Reconciles active layer surfaces, in-place anchors/margins/sizes, GPU/software mode,
-    /// and the Hyprland glass-blur rule against `config` and `overlay`.
-    pub fn reconcile(&mut self, config: &Config, overlay: bool) {
+    /// and the Hyprland glass-blur rule against `config` and effective `layer`.
+    pub fn reconcile(&mut self, config: &Config, layer: LayerMode) {
         self.apply_blur_if_changed(config.glass_blur);
 
         // Drop any surfaces explicitly closed by the compositor before reconciling.
@@ -661,10 +665,12 @@ impl WaylandManager {
             if !target_set.contains(&out.id) {
                 continue;
             }
-            let layout = compute_layer_layout(config, overlay, out.logical_w, out.logical_h);
+            let layout = compute_layer_layout(config, layer, out.logical_w, out.logical_h);
 
             if let Some(ms) = self.surfaces.get_mut(&out.id) {
                 ms.connector_name = out.name;
+                ms.logical_x = out.logical_x;
+                ms.logical_y = out.logical_y;
                 let mut needs_commit = false;
 
                 if ms.integer_scale != out.scale_factor {
@@ -753,9 +759,33 @@ impl WaylandManager {
         probe
     }
 
+    /// Maps global logical compositor coordinates `(gx, gy)` to the matching active surface's
+    /// `(output_id, norm_x, norm_y)` in `[0.0, 1.0]`.
+    pub fn output_at_global_pos(&self, gx: f32, gy: f32) -> Option<(u32, f32, f32)> {
+        if !gx.is_finite() || !gy.is_finite() {
+            return None;
+        }
+        for (&id, ms) in &self.surfaces {
+            if ms.closed || !ms.configured {
+                continue;
+            }
+            let ox = ms.logical_x as f32;
+            let oy = ms.logical_y as f32;
+            let ow = ms.monitor_logical_w.max(1) as f32;
+            let oh = ms.monitor_logical_h.max(1) as f32;
+            if gx >= ox && gx < ox + ow && gy >= oy && gy < oy + oh {
+                let norm_x = ((gx - ox) / ow).clamp(0.0, 1.0);
+                let norm_y = ((gy - oy) / oh).clamp(0.0, 1.0);
+                return Some((id, norm_x, norm_y));
+            }
+        }
+        None
+    }
+
     /// Renders `frame` (or a transparent idle clear when `None`) onto every ready output surface
     /// whose per-surface frame interval (within `phase_tolerance`) has elapsed.
-    pub fn render_due(
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_due<F>(
         &mut self,
         config: &Config,
         colors: &Colors,
@@ -763,7 +793,11 @@ impl WaylandManager {
         now: Instant,
         interval: Duration,
         phase_tolerance: Duration,
-    ) -> RenderBatchReport {
+        mut ripples_for: F,
+    ) -> RenderBatchReport
+    where
+        F: FnMut(u32) -> [[f32; 4]; MAX_RIPPLES],
+    {
         let mut report = RenderBatchReport::default();
 
         if self.gpu_ctx.as_ref().is_some_and(GpuContext::is_faulted) {
@@ -816,6 +850,8 @@ impl WaylandManager {
                 continue;
             }
 
+            let ripples = ripples_for(id);
+
             let mut used_gpu = false;
             if config.gpu_acceleration && !self.gpu_failed {
                 if self.ensure_gpu_surface_for(id, dims) {
@@ -826,7 +862,8 @@ impl WaylandManager {
             }
 
             if used_gpu {
-                let (outcome, committed) = self.render_surface_gpu(id, config, colors, frame, dims);
+                let (outcome, committed) =
+                    self.render_surface_gpu(id, config, colors, frame, dims, &ripples);
                 match outcome {
                     RenderOutcome::Presented => {
                         if let Some(ms) = self.surfaces.get_mut(&id) {
@@ -852,7 +889,7 @@ impl WaylandManager {
                 }
             }
 
-            if self.render_surface_shm(id, config, colors, frame, dims) {
+            if self.render_surface_shm(id, config, colors, frame, dims, &ripples) {
                 report.rendered += 1;
                 if let Some(ms) = self.surfaces.get_mut(&id) {
                     ms.rendered_idle_clear = frame.is_none();
@@ -1026,6 +1063,8 @@ impl WaylandManager {
             layer_surface,
             surface_id,
             connector_name: out.name.clone(),
+            logical_x: out.logical_x,
+            logical_y: out.logical_y,
             monitor_logical_w: out.logical_w,
             monitor_logical_h: out.logical_h,
             logical_w: out.logical_w,
@@ -1114,6 +1153,7 @@ impl WaylandManager {
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
         dims: SurfaceDimensions,
+        ripples: &[[f32; 4]; MAX_RIPPLES],
     ) -> (RenderOutcome, bool) {
         let Some(ms) = self.surfaces.get_mut(&output_id) else {
             return (RenderOutcome::Presented, false);
@@ -1138,7 +1178,7 @@ impl WaylandManager {
 
         let qh = &self.qh;
         let mut committed = false;
-        let outcome = ctx.render_surface(gpu_surface, config, colors, frame, dims, || {
+        let outcome = ctx.render_surface(gpu_surface, config, colors, frame, dims, ripples, || {
             let wl_surface = layer_surface.wl_surface();
             sync_viewport_and_scale_fields(
                 wl_surface,
@@ -1163,6 +1203,7 @@ impl WaylandManager {
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
         dims: SurfaceDimensions,
+        ripples: &[[f32; 4]; MAX_RIPPLES],
     ) -> bool {
         let needs_pool = self.surfaces.get(&output_id).is_some_and(|ms| {
             ms.shm_swapchain
@@ -1209,7 +1250,7 @@ impl WaylandManager {
 
             if let Err(err) = self
                 .sw_renderer
-                .render_to_bgra(config, colors, frame, dims, bgra_slice)
+                .render_to_bgra(config, colors, frame, dims, ripples, bgra_slice)
             {
                 eprintln!("Software render failed on output {output_id}: {err}");
                 return false;
@@ -1256,9 +1297,12 @@ impl WaylandManager {
                 .clone()
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("wl-output-{}", info.id));
+            let (logical_x, logical_y) = info.logical_position.unwrap_or(info.location);
             outputs.push(TrackedOutput {
                 id: info.id,
                 name,
+                logical_x,
+                logical_y,
                 logical_w,
                 logical_h,
                 physical_w,
@@ -1290,17 +1334,26 @@ fn apply_layout_to_layer(layer_surface: &LayerSurface, layout: LayerLayout) {
     layer_surface.set_size(layout.requested_size.0, layout.requested_size.1);
 }
 
+fn layer_mode_to_wlr(mode: LayerMode) -> Layer {
+    match mode {
+        LayerMode::Background => Layer::Background,
+        LayerMode::Bottom => Layer::Bottom,
+        LayerMode::Top => Layer::Top,
+        LayerMode::Overlay => Layer::Overlay,
+    }
+}
+
 /// Computes `zwlr_layer_surface_v1` layer, anchor flags, margins, and requested size.
 ///
 /// Follows the `wlr-layer-shell` protocol invariant: dual-anchored axes pass `0` in `set_size`
 /// so the compositor derives exact dimensions from the output geometry minus margins.
 fn compute_layer_layout(
     config: &Config,
-    overlay: bool,
+    layer_mode: LayerMode,
     monitor_w: u32,
     monitor_h: u32,
 ) -> LayerLayout {
-    let layer = if overlay { Layer::Top } else { Layer::Bottom };
+    let layer = layer_mode_to_wlr(layer_mode);
     let mon_w = monitor_w.max(1);
     let mon_h = monitor_h.max(1);
     let (win_h, content_height, top_margin) = config.surface_vertical_geometry(mon_w, mon_h);
@@ -1734,23 +1787,29 @@ mod tests {
 
         // Top linear strip: LEFT|RIGHT|TOP, height > 0, width = 0.
         cfg.position = Position::Top;
-        let top = compute_layer_layout(&cfg, false, 1920, 1080);
+        let top = compute_layer_layout(&cfg, LayerMode::Bottom, 1920, 1080);
         assert_eq!(top.layer, Layer::Bottom);
         assert_eq!(top.anchor, Anchor::LEFT | Anchor::RIGHT | Anchor::TOP);
         assert_eq!(top.margins, (0, 0, 0, 0));
         assert_eq!(top.requested_size, (0, 572));
 
-        // Bottom linear strip with overlay active: Layer::Top.
+        // Bottom linear strip with Top layer active: Layer::Top.
         cfg.position = Position::Bottom;
-        let bot = compute_layer_layout(&cfg, true, 1920, 1080);
+        let bot = compute_layer_layout(&cfg, LayerMode::Top, 1920, 1080);
         assert_eq!(bot.layer, Layer::Top);
         assert_eq!(bot.anchor, Anchor::LEFT | Anchor::RIGHT | Anchor::BOTTOM);
         assert_eq!(bot.margins, (0, 0, 0, 0));
         assert_eq!(bot.requested_size, (0, 572));
 
+        // Background and Overlay layers map directly to their zwlr_layer_shell_v1 planes.
+        let bg = compute_layer_layout(&cfg, LayerMode::Background, 1920, 1080);
+        assert_eq!(bg.layer, Layer::Background);
+        let ov = compute_layer_layout(&cfg, LayerMode::Overlay, 1920, 1080);
+        assert_eq!(ov.layer, Layer::Overlay);
+
         // Center linear strip: anchors all 4 edges with symmetric margins and set_size(0, 0).
         cfg.position = Position::Center;
-        let ctr = compute_layer_layout(&cfg, false, 1920, 1081);
+        let ctr = compute_layer_layout(&cfg, LayerMode::Bottom, 1920, 1081);
         assert_eq!(
             ctr.anchor,
             Anchor::LEFT | Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM
@@ -1766,7 +1825,8 @@ mod tests {
         // Fullscreen style spans full output regardless of position.
         cfg.style = Style::Circle;
         cfg.position = Position::Bottom;
-        let full = compute_layer_layout(&cfg, false, 2560, 1440);
+        let full = compute_layer_layout(&cfg, LayerMode::Overlay, 2560, 1440);
+        assert_eq!(full.layer, Layer::Overlay);
         assert_eq!(
             full.anchor,
             Anchor::LEFT | Anchor::RIGHT | Anchor::TOP | Anchor::BOTTOM

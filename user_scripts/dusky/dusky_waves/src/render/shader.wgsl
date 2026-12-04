@@ -1,13 +1,14 @@
-// Dusky Waves — Fullscreen-Triangle WGSL Visualizer Shader (16 Styles)
+// Dusky Waves — Fullscreen-Triangle WGSL Visualizer Shader (19 Styles)
 //
-// Uniform buffer layout (exact 2,208 bytes, 16-byte aligned throughout):
+// Uniform buffer layout (exact 2,464 bytes, 16-byte aligned throughout):
 //   offset    0..16   : u32 style_id, u32 bars, u32 segments_count, u32 packed_modes
 //   offset   16..32   : f32 thickness, f32 fade_amount, f32 bloom, f32 inner_glow
 //   offset   32..48   : f32 specular_shine, f32 stardust, f32 idle_time, f32 scale_factor
 //   offset   48..64   : f32 resolution_x, f32 resolution_y, f32 content_height, f32 beat_energy
-//   offset   64..160  : array<vec4<f32>, 6>  ramp   (6 RGBA stops)
-//   offset  160..1184 : array<vec4<f32>, 64> data   (256 smoothed spectrum floats)
-//   offset 1184..2208 : array<vec4<f32>, 64> peaks  (256 gravity peak-hold floats)
+//   offset   64..160  : array<vec4<f32>, 6>  ramp    (6 RGBA stops)
+//   offset  160..1184 : array<vec4<f32>, 64> data    (256 smoothed spectrum floats)
+//   offset 1184..2208 : array<vec4<f32>, 64> peaks   (256 gravity peak-hold floats)
+//   offset 2208..2464 : array<vec4<f32>, 16> ripples (16 active water-drop impulses: nx, ny, age, strength)
 //
 // packed_modes bit layout:
 //   bits  0..3  : position_id (0 = top, 1 = center, 2 = bottom)
@@ -45,6 +46,7 @@ struct VisualizerUniforms {
     ramp: array<vec4<f32>, 6>,
     data: array<vec4<f32>, 64>,
     peaks: array<vec4<f32>, 64>,
+    ripples: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0)
@@ -126,7 +128,13 @@ fn read_peak(idx: u32) -> f32 {
 }
 
 fn style_wraps_spectrum(style: u32) -> bool {
-    return style == 5u || style == 6u || style == 9u || style == 10u || style == 11u || style == 13u;
+    return style == 5u
+        || style == 6u
+        || style == 9u
+        || style == 10u
+        || style == 11u
+        || style == 13u
+        || style == 18u;
 }
 
 fn get_val(i: i32) -> f32 {
@@ -1268,42 +1276,91 @@ fn render_lightning(uv: vec2<f32>, pos: vec2<f32>) -> vec4<f32> {
 }
 
 // -----------------------------------------------------------------------------
-// Style 13: 4-Side Screen Perimeter Frame (Fullscreen, AA + windowed bloom)
+// Style 13: 4-Side Screen Perimeter Frame (Fullscreen, Seamless Stadium + Rounded Cutout SDF)
 // -----------------------------------------------------------------------------
 
-fn render_perimeter(pos: vec2<f32>, px: f32) -> vec4<f32> {
-    let d_top = pos.y;
-    let d_bottom = u.resolution_y - pos.y;
-    let d_left = pos.x;
-    let d_right = u.resolution_x - pos.x;
-    let min_edge = min(min(d_top, d_bottom), min(d_left, d_right));
+fn perimeter_stadium_coord(pos: vec2<f32>) -> vec2<f32> {
+    let w = max(1.0, u.resolution_x);
+    let h = max(1.0, u.resolution_y);
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let p = pos - vec2<f32>(hx, hy);
 
-    var perim_t: f32;
-    var edge_len: f32;
-    if (min_edge == d_top) {
-        perim_t = (pos.x / max(1.0, u.resolution_x)) * 0.25;
-        edge_len = u.resolution_x;
-    } else if (min_edge == d_right) {
-        perim_t = 0.25 + (pos.y / max(1.0, u.resolution_y)) * 0.25;
-        edge_len = u.resolution_y;
-    } else if (min_edge == d_bottom) {
-        perim_t = 0.50 + ((u.resolution_x - pos.x) / max(1.0, u.resolution_x)) * 0.25;
-        edge_len = u.resolution_x;
-    } else {
-        perim_t = 0.75 + ((u.resolution_y - pos.y) / max(1.0, u.resolution_y)) * 0.25;
-        edge_len = u.resolution_y;
+    if (hx >= hy) {
+        let a = hx - hy;
+        let r = hy;
+        let total_len = 4.0 * a + TAU * r;
+        var s: f32;
+        if (p.x < -a) {
+            let ang = atan2(p.y, p.x + a);
+            if (ang < 0.0) {
+                s = r * (ang + PI);
+            } else {
+                s = 1.5 * PI * r + 4.0 * a + r * (ang - 0.5 * PI);
+            }
+        } else if (p.x > a) {
+            let ang = atan2(p.y, p.x - a);
+            s = 0.5 * PI * r + 2.0 * a + r * (ang + 0.5 * PI);
+        } else if (p.y <= 0.0) {
+            s = 0.5 * PI * r + (p.x + a);
+        } else {
+            s = 1.5 * PI * r + 2.0 * a + (a - p.x);
+        }
+        return vec2<f32>(fmod_pos(s / max(1.0, total_len), 1.0), total_len);
     }
+
+    let a = hy - hx;
+    let r = hx;
+    let total_len = 4.0 * a + TAU * r;
+    var s: f32;
+    if (p.y < -a) {
+        let ang = atan2(p.y + a, p.x);
+        s = a + r * (ang + PI);
+    } else if (p.y > a) {
+        let ang = atan2(p.y - a, p.x);
+        s = 3.0 * a + PI * r + r * ang;
+    } else if (p.x > 0.0) {
+        s = a + PI * r + (p.y + a);
+    } else if (p.y <= 0.0) {
+        s = -p.y;
+    } else {
+        s = 3.0 * a + TAU * r + (a - p.y);
+    }
+    return vec2<f32>(fmod_pos(s / max(1.0, total_len), 1.0), total_len);
+}
+
+fn render_perimeter(pos: vec2<f32>, px: f32) -> vec4<f32> {
+    let w = max(1.0, u.resolution_x);
+    let h = max(1.0, u.resolution_y);
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let min_dim = min(w, h);
+    let p = pos - vec2<f32>(hx, hy);
+
+    let st = perimeter_stadium_coord(pos);
+    let perim_t = st.x;
+    let total_len = st.y;
 
     let sampled = sample_smooth_val_and_deriv(perim_t);
     let val = sampled.x;
-    let color = sample_ramp(perim_t);
-    let max_depth = u.content_height * 0.45 * val + 4.0;
-    let slope = (u.content_height * 0.45) * sampled.y * (0.25 / max(1.0, edge_len));
+    let color = sample_ramp(0.5 - 0.5 * cos(TAU * perim_t));
 
-    let d_out = min_edge - max_depth;
+    // Bound depth strictly inside the medial spine so waves and bloom never cross the centerline.
+    let max_depth_cap = min_dim * 0.42;
+    let depth_scale = min(u.content_height * 0.45, max(0.0, max_depth_cap - 4.0));
+    let depth = clamp(depth_scale * val + 4.0, 1.0, max_depth_cap);
+
+    let inner_b = max(vec2<f32>(1.0), vec2<f32>(hx - depth, hy - depth));
+    let corner_r = clamp(depth * 0.55, 0.0, min(inner_b.x, inner_b.y) - 0.25);
+
+    // Positive inside the perimeter wave body, 0 on the smooth curved crest, negative in open center.
+    let d_cutout = sd_rounded_box(p, inner_b, corner_r);
+    let d_out = -d_cutout;
+
+    let slope = depth_scale * sampled.y / max(1.0, total_len);
     let d_edge = d_out * perp_factor_edge(slope);
     let d_bloom = d_out * perp_factor_bloom(slope);
-    let glow_margin = 28.0 * u.bloom;
+    let glow_margin = min(28.0 * u.bloom, max(0.0, min_dim * 0.48 - depth));
 
     if (d_bloom > glow_margin && d_edge > 0.5 * px) {
         return vec4<f32>(0.0);
@@ -1312,13 +1369,14 @@ fn render_perimeter(pos: vec2<f32>, px: f32) -> vec4<f32> {
     let body_cov = aa_signed(d_edge, px);
     var body = vec4<f32>(0.0);
     if (body_cov > 0.0001) {
-        let norm_y = clamp(min_edge / max(1.0, max_depth), 0.0, 1.0);
+        let d_border = min(min(pos.x, w - pos.x), min(pos.y, h - pos.y));
+        let norm_y = clamp(d_border / max(1e-4, d_border + max(0.0, d_cutout)), 0.0, 1.0);
         body = apply_grad(color, norm_y);
         body = apply_inner_effects(body, max(0.0, -d_edge), perim_t, norm_y, pos, 10.0);
     }
 
     var halo = vec4<f32>(0.0);
-    if (u.bloom > 0.001 && d_bloom < glow_margin) {
+    if (u.bloom > 0.001 && glow_margin > 0.001 && d_bloom < glow_margin) {
         let edge_alpha = apply_grad(color, 1.0).a;
         let ha = bloom_falloff(d_bloom, glow_margin, 7.0 * u.bloom + 0.25) * edge_alpha;
         halo = vec4<f32>(color.rgb * (1.0 + 0.35 * u.bloom), ha);
@@ -1494,6 +1552,378 @@ fn render_horizon(uv: vec2<f32>, pos: vec2<f32>, px: f32) -> vec4<f32> {
 }
 
 // -----------------------------------------------------------------------------
+// Style 16: Ripples — Interactive Water-Drop Wave Interference (Fullscreen)
+// -----------------------------------------------------------------------------
+
+fn render_ripples(pos: vec2<f32>, px: f32) -> vec4<f32> {
+    let w = max(1.0, u.resolution_x);
+    let h = max(1.0, u.resolution_y);
+    let min_dim = min(w, h);
+    let speed = min_dim * (0.28 + 0.14 * clamp(u.content_height / h, 0.1, 1.0));
+    let wavelength = max(14.0, min_dim * (0.042 + 0.028 * u.thickness));
+    let wave_k = TAU / wavelength;
+    let aa_soft = max(1.0, px);
+
+    var h_sum = 0.0;
+    var e_sum = 0.0;
+    var grad_sum = vec2<f32>(0.0);
+    var col_rgb_acc = vec3<f32>(0.0);
+    var col_a_acc = 0.0;
+    var col_w_acc = 0.0;
+
+    for (var i = 0u; i < 16u; i = i + 1u) {
+        let rip = u.ripples[i];
+        let age = rip.z;
+        let strength = rip.w;
+        if (strength <= 0.001 || age < 0.0 || age >= 2.4) {
+            continue;
+        }
+
+        let center = vec2<f32>(rip.x * w, rip.y * h);
+        let delta = pos - center;
+        let dist = length(delta);
+        let r_front = age * speed;
+        let sigma = max(wavelength * (0.95 + 0.35 * age), aa_soft * 4.0);
+        let cutoff = sigma * 3.0;
+        let dr = dist - r_front;
+        if (abs(dr) >= cutoff) {
+            continue;
+        }
+
+        let fade_in = smoothstep(0.0, 0.06, age);
+        let fade_out = 1.0 - smoothstep(1.55, 2.4, age);
+        let time_decay = exp(-age * 1.15);
+        let w_cut = 1.0 - abs(dr) / cutoff;
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        let env = exp(-(dr * dr) * inv_2s2) * (w_cut * w_cut);
+        let spread = 1.0 / sqrt(1.0 + dist / (wavelength * 2.5));
+
+        let amp = strength * fade_in * fade_out * time_decay * spread * env;
+        if (amp <= 0.0002) {
+            continue;
+        }
+
+        let phase = wave_k * dr;
+        let wave = cos(phase);
+        let d_wave_dr = -wave_k * sin(phase) - (dr / (sigma * sigma)) * wave;
+
+        h_sum = h_sum + amp * wave;
+        e_sum = e_sum + amp;
+
+        let dir = select(vec2<f32>(0.0), delta / max(dist, 0.001), dist > 0.001);
+        grad_sum = grad_sum + dir * (amp * d_wave_dr);
+
+        let col_t = fract(rip.x * 0.65 + rip.y * 0.35 + age * 0.14);
+        let r_col = sample_ramp(0.5 - 0.5 * cos(TAU * col_t));
+        let w_col = amp * (0.4 + 0.6 * abs(wave));
+        col_rgb_acc = col_rgb_acc + r_col.rgb * w_col;
+        col_a_acc = col_a_acc + r_col.a * w_col;
+        col_w_acc = col_w_acc + w_col;
+    }
+
+    if (e_sum <= 0.0005 || col_w_acc <= 0.0001) {
+        return vec4<f32>(0.0);
+    }
+
+    let base_rgb = col_rgb_acc / col_w_acc;
+    let base_a = col_a_acc / col_w_acc;
+
+    let crest = clamp(abs(h_sum) * 1.35, 0.0, 1.0);
+    let slope_mag = length(grad_sum) * wavelength * 0.18;
+    let caustic = pow(clamp(slope_mag, 0.0, 1.0), 1.55);
+
+    let normal = normalize(vec3<f32>(-grad_sum.x * 16.0, -grad_sum.y * 16.0, 1.0));
+    let light_dir = normalize(vec3<f32>(0.45 * cos(u.idle_time * 0.4), -0.65, 0.72));
+    let spec = pow(max(0.0, dot(normal, light_dir)), 14.0)
+        * (0.30 + 0.85 * u.specular_shine)
+        * clamp(e_sum * 1.8, 0.0, 1.0);
+
+    let rim = smoothstep(0.22, 0.85, crest) * u.inner_glow * 0.62;
+    let halo = clamp(e_sum * 0.52 * u.bloom, 0.0, 0.65);
+    let spark = calc_stardust(pos) * clamp(e_sum * 1.6, 0.0, 1.0);
+
+    var rgb = base_rgb * (0.82 + 0.55 * crest + 0.35 * u.bloom);
+    rgb = mix(rgb, min(vec3<f32>(1.0), base_rgb * 1.55 + vec3<f32>(0.25)), rim);
+    rgb = rgb + vec3<f32>(0.85, 0.96, 1.0) * (caustic * 0.55 + spec + spark);
+
+    let body_a = clamp(crest * 0.82 + caustic * 0.42 + spec * 0.45, 0.0, 1.0);
+    let alpha = clamp((body_a + halo * (1.0 - body_a)) * base_a, 0.0, 1.0);
+    return vec4<f32>(rgb, alpha);
+}
+
+// -----------------------------------------------------------------------------
+// Style 17: Helix — Pseudo-3D DNA Double-Helix Wave (Linear: Top / Center / Bottom)
+// -----------------------------------------------------------------------------
+
+fn helix_strand_layer(
+    uv_x: f32,
+    pos: vec2<f32>,
+    px: f32,
+    y_strand: f32,
+    axis_y: f32,
+    env: f32,
+    slope: f32,
+    depth_01: f32,
+    base_col: vec4<f32>,
+    glow_margin: f32,
+) -> vec4<f32> {
+    let base_hw = u.thickness * 4.0 + 1.4;
+    let hw = base_hw * (0.70 + 0.44 * depth_01);
+    let raw_d = abs(pos.y - y_strand);
+    let d_edge = raw_d * perp_factor_edge(slope) - hw;
+    let d_bloom = raw_d * perp_factor_bloom(slope) - hw;
+
+    if (d_bloom > glow_margin && d_edge > 0.5 * px) {
+        return vec4<f32>(0.0);
+    }
+
+    let norm_y = clamp(abs(pos.y - axis_y) / max(1.0, env), 0.0, 1.0);
+    let shade = 0.58 + 0.52 * depth_01;
+    let alpha_depth = 0.62 + 0.38 * depth_01;
+    let body_cov = aa_signed(d_edge, px);
+
+    var body = vec4<f32>(0.0);
+    if (body_cov > 0.0001) {
+        let grad = apply_grad(base_col, norm_y);
+        body = vec4<f32>(grad.rgb * shade, grad.a * alpha_depth);
+        body = apply_inner_effects(body, max(0.0, -d_edge), uv_x, norm_y, pos, 5.5);
+    }
+
+    var halo = vec4<f32>(0.0);
+    if (u.bloom > 0.001 && d_bloom < glow_margin) {
+        let edge_alpha = apply_grad(base_col, norm_y).a * alpha_depth;
+        let ha = bloom_falloff(d_bloom, glow_margin, 5.5 * u.bloom + 0.25) * edge_alpha;
+        halo = vec4<f32>(base_col.rgb * (shade + 0.35 * u.bloom), ha);
+    }
+
+    return compose_body_and_halo(body, body_cov, halo);
+}
+
+fn render_helix(uv: vec2<f32>, pos: vec2<f32>, px: f32) -> vec4<f32> {
+    let sampled = sample_smooth_val_and_deriv(uv.x);
+    let val = sampled.x;
+    let dv_dx = sampled.y;
+    let pos_mode = position_id();
+
+    var axis_y: f32;
+    var max_amp: f32;
+    if (pos_mode == 0u) {
+        axis_y = u.content_height * 0.5;
+        max_amp = u.content_height * 0.44;
+    } else if (pos_mode == 2u) {
+        axis_y = u.resolution_y - u.content_height * 0.5;
+        max_amp = u.content_height * 0.44;
+    } else {
+        axis_y = u.resolution_y * 0.5;
+        max_amp = u.content_height * 0.46;
+    }
+
+    let env = max_amp * (0.14 + 0.86 * val);
+    let denv_du = max_amp * 0.86 * dv_dx;
+
+    let turns = 3.0;
+    let freq = TAU * turns;
+    let phase = uv.x * freq - u.idle_time * 2.2;
+    let s = sin(phase);
+    let c = cos(phase);
+
+    let y_a = axis_y + env * s;
+    let y_b = axis_y - env * s;
+    let inv_w = 1.0 / max(1.0, u.resolution_x);
+    let slope_a = (denv_du * s + env * freq * c) * inv_w;
+    let slope_b = -slope_a;
+
+    let depth_a = 0.5 + 0.5 * c;
+    let depth_b = 0.5 - 0.5 * c;
+    let glow_margin = 22.0 * u.bloom;
+
+    let col_a = sample_ramp(uv.x);
+    let col_b = sample_ramp(clamp(1.0 - uv.x, 0.0, 1.0));
+
+    let strand_a = helix_strand_layer(
+        uv.x, pos, px, y_a, axis_y, env, slope_a, depth_a, col_a, glow_margin,
+    );
+    let strand_b = helix_strand_layer(
+        uv.x, pos, px, y_b, axis_y, env, slope_b, depth_b, col_b, glow_margin,
+    );
+
+    // Base-pair rungs pinned to helix phase (8 rungs per full twist).
+    var rung = vec4<f32>(0.0);
+    let rung_step = PI * 0.25;
+    let rung_phase = round(phase / rung_step) * rung_step;
+    let rung_u = (rung_phase + u.idle_time * 2.2) / freq;
+    if (rung_u >= 0.0 && rung_u <= 1.0) {
+        let rung_s = sin(rung_phase);
+        let rung_vis = smoothstep(0.08, 0.26, abs(rung_s));
+        if (rung_vis > 0.001) {
+            let rung_val = get_smooth_val(rung_u);
+            let rung_env = max_amp * (0.14 + 0.86 * rung_val);
+            let rung_half_y = abs(rung_env * rung_s);
+            let rung_hw = max(0.9, (u.thickness * 4.0 + 1.4) * 0.34);
+            let rung_x = rung_u * u.resolution_x;
+            let rung_sd = sd_rounded_box(
+                vec2<f32>(pos.x - rung_x, pos.y - axis_y),
+                vec2<f32>(rung_hw, max(0.5, rung_half_y)),
+                rung_hw * 0.6,
+            );
+            let rung_margin = 10.0 * u.bloom;
+            if (rung_sd < rung_margin || rung_sd <= 0.5 * px) {
+                let mix_t = clamp((pos.y - (axis_y - rung_half_y)) / max(1.0, 2.0 * rung_half_y), 0.0, 1.0);
+                let rc_a = sample_ramp(rung_u);
+                let rc_b = sample_ramp(clamp(1.0 - rung_u, 0.0, 1.0));
+                let r_rgb = mix(rc_a.rgb, rc_b.rgb, mix_t);
+                let r_a = mix(rc_a.a, rc_b.a, mix_t) * 0.78 * rung_vis;
+                let r_cov = aa_signed(rung_sd, px);
+                let r_body = vec4<f32>(r_rgb * (0.9 + 0.25 * u.inner_glow), r_a);
+                let r_ha = bloom_falloff(rung_sd, rung_margin, 3.2 * u.bloom + 0.25) * r_a;
+                rung = compose_body_and_halo(r_body, r_cov, vec4<f32>(r_rgb, r_ha));
+            }
+        }
+    }
+
+    if (c >= 0.0) {
+        return blend_over(blend_over(strand_b, rung), strand_a);
+    }
+    return blend_over(blend_over(strand_a, rung), strand_b);
+}
+
+// -----------------------------------------------------------------------------
+// Style 18: Prism — Holographic Concentric Harmonic Resonance Rings (Fullscreen)
+// -----------------------------------------------------------------------------
+
+fn render_prism(pos: vec2<f32>, px: f32) -> vec4<f32> {
+    let w = max(1.0, u.resolution_x);
+    let h = max(1.0, u.resolution_y);
+    let min_dim = min(w, h);
+    let center = vec2<f32>(w * 0.5, h * 0.5);
+    let d_vec = pos - center;
+    let dist = length(d_vec);
+    let max_r = min(min_dim * 0.46, u.content_height * 0.52 + min_dim * 0.14);
+
+    if (dist > max_r + 32.0 * u.bloom + 12.0) {
+        return vec4<f32>(0.0);
+    }
+
+    var ang = 0.0;
+    if (dist > 0.001) {
+        ang = atan2(d_vec.y, d_vec.x);
+    }
+    let norm_ang = fmod_pos((ang + PI * 0.5 + TAU) / TAU, 1.0);
+    let glow_margin = 20.0 * u.bloom;
+    let base_hw = u.thickness * 3.0 + 1.3;
+
+    // 1. Inner bass-pulsed crystalline core ring.
+    let core_phase = ang * 6.0 - u.idle_time * 0.9;
+    let core_amp = max_r * (0.014 + 0.024 * u.beat_energy);
+    let r_core = max_r * (0.23 + 0.08 * u.beat_energy) + core_amp * cos(core_phase);
+    let d_core_ds = (-core_amp * 6.0 * sin(core_phase)) / max(1.0, dist);
+    let core_raw = abs(dist - r_core);
+    let core_hw = base_hw * 0.9;
+    let core_edge = core_raw * perp_factor_edge(d_core_ds) - core_hw;
+    let core_bloom = core_raw * perp_factor_bloom(d_core_ds) - core_hw;
+    let core_col = sample_ramp(0.5 - 0.5 * cos(TAU * norm_ang + u.idle_time * 0.4));
+
+    var out_col = vec4<f32>(0.0);
+    if (core_bloom < glow_margin || core_edge <= 0.5 * px) {
+        let c_cov = aa_signed(core_edge, px);
+        var c_body = vec4<f32>(0.0);
+        if (c_cov > 0.0001) {
+            c_body = vec4<f32>(mix(core_col.rgb, vec3<f32>(1.0), 0.25 + 0.25 * u.beat_energy), core_col.a);
+            c_body = apply_inner_effects(c_body, max(0.0, -core_edge), norm_ang, 1.0, pos, 5.0);
+        }
+        let c_ha = bloom_falloff(core_bloom, glow_margin, 5.5 * u.bloom + 0.25) * core_col.a;
+        out_col = compose_body_and_halo(c_body, c_cov, vec4<f32>(core_col.rgb * (1.0 + 0.35 * u.bloom), c_ha));
+    }
+
+    // 2. Midrange monotone-Hermite crystalline lobe ring + subtle glass infill.
+    let s_mid = sample_smooth_val_and_deriv(norm_ang);
+    let mid_base = max_r * 0.46;
+    let mid_span = max_r * 0.25;
+    let r_mid = mid_base + mid_span * s_mid.x;
+    let d_mid_ds = (mid_span * s_mid.y / TAU) / max(1.0, dist);
+    let mid_col = sample_ramp(0.5 - 0.5 * cos(TAU * norm_ang));
+
+    // Translucent refractive glass band between core and mid lobe ring.
+    if (dist > r_core && dist < r_mid) {
+        let band_t = clamp((dist - r_core) / max(1.0, r_mid - r_core), 0.0, 1.0);
+        let glass_a = apply_grad(mid_col, band_t).a * (0.14 + 0.22 * s_mid.x) * sin(band_t * PI);
+        let glass_rgb = mix(core_col.rgb, mid_col.rgb, band_t);
+        out_col = blend_over(vec4<f32>(glass_rgb, glass_a), out_col);
+    }
+
+    // Subtle 6-fold radial prismatic refraction spokes between core and outer orbit.
+    let spoke_ang = abs(sin((ang - u.idle_time * 0.14) * 3.0));
+    let spoke_d = spoke_ang * dist / 3.0;
+    if (dist > r_core * 0.92 && dist < max_r * 0.96 && spoke_d < 8.0) {
+        let spoke_w = max(0.0, 1.0 - spoke_d / 8.0);
+        let spoke_a = exp(-spoke_d / 1.8) * (spoke_w * spoke_w)
+            * (0.14 + 0.28 * s_mid.x + 0.18 * u.specular_shine)
+            * smoothstep(r_core * 0.92, r_core * 1.15, dist)
+            * (1.0 - smoothstep(max_r * 0.72, max_r * 0.96, dist))
+            * mid_col.a;
+        let spoke_rgb = mix(mid_col.rgb, vec3<f32>(0.92, 0.97, 1.0), 0.45);
+        out_col = blend_over(out_col, vec4<f32>(spoke_rgb, spoke_a));
+    }
+
+    let mid_raw = abs(dist - r_mid);
+    let mid_edge = mid_raw * perp_factor_edge(d_mid_ds) - base_hw;
+    let mid_bloom = mid_raw * perp_factor_bloom(d_mid_ds) - base_hw;
+    if (mid_bloom < glow_margin || mid_edge <= 0.5 * px) {
+        let m_cov = aa_signed(mid_edge, px);
+        var m_body = vec4<f32>(0.0);
+        if (m_cov > 0.0001) {
+            m_body = apply_grad(mid_col, clamp(s_mid.x, 0.0, 1.0));
+            m_body = apply_inner_effects(m_body, max(0.0, -mid_edge), norm_ang, 1.0, pos, 6.0);
+        }
+        let m_ha = bloom_falloff(mid_bloom, glow_margin, 6.0 * u.bloom + 0.25) * mid_col.a;
+        let mid_layer = compose_body_and_halo(m_body, m_cov, vec4<f32>(mid_col.rgb * (1.0 + 0.35 * u.bloom), m_ha));
+        out_col = blend_over(out_col, mid_layer);
+    }
+
+    // 3. Outer chromatic-dispersion resonance ring.
+    let out_norm = fmod_pos(norm_ang + 0.25 + u.idle_time * 0.03, 1.0);
+    let s_out = sample_smooth_val_and_deriv(out_norm);
+    let out_base = max_r * 0.76;
+    let out_span = max_r * 0.16;
+    let r_out = out_base + out_span * s_out.x;
+    let d_out_ds = (out_span * s_out.y / TAU) / max(1.0, dist);
+    let pf_out = perp_factor_edge(d_out_ds);
+    let pf_out_b = perp_factor_bloom(d_out_ds);
+    let out_hw = base_hw * 0.72;
+    let disp = 1.6 + 3.6 * s_out.x + 2.2 * u.beat_energy;
+
+    let d_r = abs(dist - (r_out + disp)) * pf_out - out_hw * 0.75;
+    let d_g = abs(dist - r_out) * pf_out - out_hw;
+    let d_b = abs(dist - (r_out - disp)) * pf_out - out_hw * 0.75;
+    let d_out_b = abs(dist - r_out) * pf_out_b - (out_hw + disp * 0.5);
+
+    if (d_out_b < glow_margin || min(d_g, min(d_r, d_b)) <= 0.5 * px) {
+        let cov_r = aa_signed(d_r, px);
+        let cov_g = aa_signed(d_g, px);
+        let cov_b = aa_signed(d_b, px);
+        let max_cov = max(cov_g, max(cov_r, cov_b));
+        let out_base_col = sample_ramp(0.5 - 0.5 * cos(TAU * out_norm));
+
+        var o_body = vec4<f32>(0.0);
+        if (max_cov > 0.0001) {
+            let disp_tint = vec3<f32>(
+                clamp(out_base_col.r * 0.55 + 0.55 * cov_r, 0.0, 1.0),
+                clamp(out_base_col.g * 0.55 + 0.55 * cov_g, 0.0, 1.0),
+                clamp(out_base_col.b * 0.55 + 0.55 * cov_b, 0.0, 1.0),
+            );
+            let rgb = mix(out_base_col.rgb, disp_tint, 0.65);
+            o_body = vec4<f32>(rgb, out_base_col.a);
+            o_body = apply_inner_effects(o_body, max(0.0, -d_g), out_norm, 1.0, pos, 5.0);
+        }
+        let o_ha = bloom_falloff(d_out_b, glow_margin, 5.5 * u.bloom + 0.25) * out_base_col.a;
+        let out_layer = compose_body_and_halo(o_body, max_cov, vec4<f32>(out_base_col.rgb * (1.0 + 0.35 * u.bloom), o_ha));
+        out_col = blend_over(out_col, out_layer);
+    }
+
+    return out_col;
+}
+
+// -----------------------------------------------------------------------------
 // Fragment Entrypoint
 // -----------------------------------------------------------------------------
 
@@ -1518,6 +1948,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         case 13u: { out = render_perimeter(pos, px); }
         case 14u: { out = render_monitor(in.uv, pos); }
         case 15u: { out = render_horizon(in.uv, pos, px); }
+        case 16u: { out = render_ripples(pos, px); }
+        case 17u: { out = render_helix(in.uv, pos, px); }
+        case 18u: { out = render_prism(pos, px); }
         default: { out = render_bars(in.uv, pos, px); }
     }
 

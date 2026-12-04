@@ -188,7 +188,7 @@ Usage:\n\
 \n\
 Commands:\n\
   toggle                  Toggle rendering (starts dusky_waves.service and enables if stopped)\n\
-  overlay                 Toggle TOP/BOTTOM layer mode (starts service if stopped)\n\
+  overlay                 Toggle above-windows/below-windows layer relative to configured layer (starts service if stopped)\n\
   enable                  Enable rendering (starts service if stopped)\n\
   disable                 Disable rendering on the running daemon\n\
   reload                  Reload configuration and Matugen colors immediately\n\

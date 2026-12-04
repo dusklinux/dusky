@@ -16,14 +16,16 @@
 
 use crate::audio::{AudioReadEvent, AudioStartError, CavaManager, reap_exited_children};
 use crate::config::{
-    Config, DEFAULT_LAYER_NAMESPACE, LoadJsonError, config_file, load_json_object,
-    load_or_bootstrap_config,
+    Config, DEFAULT_LAYER_NAMESPACE, LayerMode, LoadJsonError, MAX_BARS, Style, config_file,
+    load_json_object, load_or_bootstrap_config,
 };
-use crate::dsp::DspState;
+use crate::dsp::{DspFrame, DspState};
 use crate::gpu;
+use crate::hyprland;
 use crate::ipc::{
     InstanceLock, IpcCommand, IpcResponse, IpcServer, StatusSnapshot, resolve_enabled_command,
 };
+use crate::render::MAX_RIPPLES;
 use crate::theme::ThemeLoader;
 use crate::watcher::{DirWatcher, MISSING_DIR_RETRY, ReloadDebouncer};
 use crate::wayland::{WaylandEvents, WaylandManager};
@@ -39,6 +41,27 @@ use std::time::{Duration, Instant};
 /// Upper bound on VSync phase tolerance so early compositor `frame_done` callbacks
 /// present immediately instead of missing the repaint deadline via a short `timerfd` defer.
 const MAX_VSYNC_PHASE_TOLERANCE: Duration = Duration::from_micros(1_500);
+
+/// Lifetime of a single water-drop ripple before full decay and eviction.
+const RIPPLE_LIFETIME: Duration = Duration::from_millis(2_400);
+
+/// Rate limit for Hyprland `cursorpos` IPC queries when `Style::Ripples` is active (~30 Hz).
+const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(33);
+
+/// Minimum interval between consecutive cursor-triggered ripple spawns.
+const CURSOR_SPAWN_COOLDOWN: Duration = Duration::from_millis(45);
+
+/// Minimum logical pointer travel (pixels) required to spawn a new cursor ripple.
+const CURSOR_MIN_MOVE_PX: f32 = 24.0;
+
+/// Minimum interval between audio-transient ripple spawns.
+const AUDIO_RIPPLE_COOLDOWN: Duration = Duration::from_millis(180);
+
+/// Interval between subtle ambient ripples when `idle_wave` is enabled and audio is quiet.
+const AMBIENT_RIPPLE_INTERVAL: Duration = Duration::from_millis(1_150);
+
+/// Static zero spectrum buffer reused for fallback frames during post-silence ripple decay.
+static ZERO_SPECTRUM: [f32; MAX_BARS] = [0.0; MAX_BARS];
 
 /// Runtime configuration options passed from CLI parsing into [`Daemon`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +261,236 @@ impl Drop for SignalFd {
     }
 }
 
+/// Single timestamped water-drop impulse stored in [`RippleRing`].
+#[derive(Debug, Clone, Copy)]
+struct RippleSlot {
+    /// `None` broadcasts across all active outputs; `Some(id)` pins to the cursor's output.
+    output_id: Option<u32>,
+    norm_x: f32,
+    norm_y: f32,
+    born: Instant,
+    strength: f32,
+}
+
+/// Zero-allocation 16-slot water-drop ripple ring buffer active strictly for `Style::Ripples`.
+struct RippleRing {
+    slots: [Option<RippleSlot>; MAX_RIPPLES],
+    hypr_socket: Option<PathBuf>,
+    last_cursor_poll: Option<Instant>,
+    last_cursor_pos: Option<(f32, f32)>,
+    last_cursor_spawn: Option<Instant>,
+    last_audio_spawn: Option<Instant>,
+    last_ambient_spawn: Option<Instant>,
+    prev_audio_energy: f32,
+    rng_state: u32,
+}
+
+impl RippleRing {
+    fn new() -> Self {
+        Self {
+            slots: [None; MAX_RIPPLES],
+            hypr_socket: None,
+            last_cursor_poll: None,
+            last_cursor_pos: None,
+            last_cursor_spawn: None,
+            last_audio_spawn: None,
+            last_ambient_spawn: None,
+            prev_audio_energy: 0.0,
+            rng_state: 0x51a7_9b3d,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.slots = [None; MAX_RIPPLES];
+        self.last_cursor_poll = None;
+        self.last_cursor_pos = None;
+        self.last_cursor_spawn = None;
+        self.last_audio_spawn = None;
+        self.last_ambient_spawn = None;
+        self.prev_audio_energy = 0.0;
+    }
+
+    fn next_unit_f32(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.rng_state = x;
+        ((x >> 8) as f32) * (1.0 / 16_777_216.0)
+    }
+
+    fn push(
+        &mut self,
+        output_id: Option<u32>,
+        norm_x: f32,
+        norm_y: f32,
+        born: Instant,
+        strength: f32,
+    ) {
+        let slot = RippleSlot {
+            output_id,
+            norm_x: norm_x.clamp(0.0, 1.0),
+            norm_y: norm_y.clamp(0.0, 1.0),
+            born,
+            strength: strength.clamp(0.05, 1.0),
+        };
+        if let Some(empty) = self.slots.iter_mut().find(|entry| entry.is_none()) {
+            *empty = Some(slot);
+            return;
+        }
+        let oldest_idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.map_or(born, |s| s.born))
+            .map_or(0, |(idx, _)| idx);
+        self.slots[oldest_idx] = Some(slot);
+    }
+
+    fn spawn_entry_drop(&mut self, now: Instant) {
+        self.push(None, 0.5, 0.5, now, 0.85);
+        self.last_ambient_spawn = Some(now);
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        for entry in &mut self.slots {
+            if let Some(slot) = *entry
+                && now.saturating_duration_since(slot.born) >= RIPPLE_LIFETIME
+            {
+                *entry = None;
+            }
+        }
+    }
+
+    fn has_active(&self, now: Instant) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| now.saturating_duration_since(slot.born) < RIPPLE_LIFETIME)
+    }
+
+    fn poll_cursor(&mut self, now: Instant, wayland: &WaylandManager) {
+        if self
+            .last_cursor_poll
+            .is_some_and(|t| now.saturating_duration_since(t) < CURSOR_POLL_INTERVAL)
+        {
+            return;
+        }
+        self.last_cursor_poll = Some(now);
+
+        if self.hypr_socket.is_none() {
+            self.hypr_socket = hyprland::find_socket();
+        }
+        let Some(ref sock) = self.hypr_socket else {
+            return;
+        };
+
+        let Some((gx, gy)) = hyprland::cursor_position_with(sock) else {
+            // Re-discover lazily on the next tick in case Hyprland recreated its socket.
+            self.hypr_socket = None;
+            return;
+        };
+
+        let Some((px, py)) = self.last_cursor_pos else {
+            self.last_cursor_pos = Some((gx, gy));
+            return;
+        };
+
+        let dist = (gx - px).hypot(gy - py);
+        if dist < CURSOR_MIN_MOVE_PX {
+            return;
+        }
+        if self
+            .last_cursor_spawn
+            .is_some_and(|t| now.saturating_duration_since(t) < CURSOR_SPAWN_COOLDOWN)
+        {
+            return;
+        }
+
+        self.last_cursor_pos = Some((gx, gy));
+        if let Some((output_id, norm_x, norm_y)) = wayland.output_at_global_pos(gx, gy) {
+            let strength = ((dist - CURSOR_MIN_MOVE_PX) / 140.0 + 0.45).clamp(0.45, 1.0);
+            self.push(Some(output_id), norm_x, norm_y, now, strength);
+            self.last_cursor_spawn = Some(now);
+        }
+    }
+
+    fn update_audio_and_ambient(
+        &mut self,
+        now: Instant,
+        frame: Option<&DspFrame<'_>>,
+        idle_wave: bool,
+    ) {
+        if let Some(f) = frame {
+            let len = f.data.len();
+            let mut sum = 0.0_f32;
+            let mut weighted_pos = 0.0_f32;
+            for (i, &v) in f.data.iter().enumerate() {
+                let c = v.clamp(0.0, 1.0);
+                sum += c;
+                if len > 1 {
+                    weighted_pos += c * (i as f32 / (len - 1) as f32);
+                }
+            }
+            let avg = if len > 0 { sum / len as f32 } else { 0.0 };
+            let energy = f.beat_energy.max(avg);
+            let rise = energy - self.prev_audio_energy;
+            self.prev_audio_energy = self.prev_audio_energy * 0.72 + energy * 0.28;
+
+            let triggered = (rise > 0.085 && energy > 0.14) || energy > 0.52;
+            if triggered
+                && self
+                    .last_audio_spawn
+                    .is_none_or(|t| now.saturating_duration_since(t) >= AUDIO_RIPPLE_COOLDOWN)
+            {
+                let centroid = if sum > 0.001 {
+                    (weighted_pos / sum).clamp(0.12, 0.88)
+                } else {
+                    0.15 + 0.70 * self.next_unit_f32()
+                };
+                let jitter_x = (self.next_unit_f32() - 0.5) * 0.16;
+                let nx = (centroid + jitter_x).clamp(0.10, 0.90);
+                let ny = 0.16 + 0.68 * self.next_unit_f32();
+                let strength = (0.45 + energy * 0.65).clamp(0.45, 1.0);
+                self.push(None, nx, ny, now, strength);
+                self.last_audio_spawn = Some(now);
+                self.last_ambient_spawn = Some(now);
+            }
+        }
+
+        if idle_wave
+            && self
+                .last_ambient_spawn
+                .is_none_or(|t| now.saturating_duration_since(t) >= AMBIENT_RIPPLE_INTERVAL)
+        {
+            let nx = 0.15 + 0.70 * self.next_unit_f32();
+            let ny = 0.20 + 0.60 * self.next_unit_f32();
+            self.push(None, nx, ny, now, 0.55);
+            self.last_ambient_spawn = Some(now);
+        }
+    }
+
+    fn pack_for_output(&self, output_id: u32, now: Instant) -> [[f32; 4]; MAX_RIPPLES] {
+        let mut packed = [[0.0_f32; 4]; MAX_RIPPLES];
+        let max_age = RIPPLE_LIFETIME.as_secs_f32();
+        let mut out_idx = 0usize;
+        for slot in self.slots.iter().flatten() {
+            if out_idx >= MAX_RIPPLES {
+                break;
+            }
+            if slot.output_id.is_some_and(|id| id != output_id) {
+                continue;
+            }
+            let age = now.saturating_duration_since(slot.born).as_secs_f32();
+            if age < max_age {
+                packed[out_idx] = [slot.norm_x, slot.norm_y, age, slot.strength];
+                out_idx += 1;
+            }
+        }
+        packed
+    }
+}
+
 /// Active daemon state mutated strictly from the single-threaded `calloop` loop.
 struct DaemonState {
     config_path: PathBuf,
@@ -269,7 +522,9 @@ struct DaemonState {
     watch_retry_token: Option<RegistrationToken>,
     cava_pipe_token: Option<RegistrationToken>,
 
-    overlay: bool,
+    overlay_override: bool,
+    ripples: RippleRing,
+    start_time: Instant,
     last_dsp_time: Option<Instant>,
     dsp_force_step: bool,
     frame_timer_armed: bool,
@@ -470,8 +725,18 @@ impl DaemonState {
         }
     }
 
+    fn effective_layer(&self) -> LayerMode {
+        resolve_effective_layer(self.config.layer, self.overlay_override)
+    }
+
     fn apply_config_transition(&mut self, old: &Config) {
         let new = self.config.clone();
+
+        // Explicit persisted layer change always clears any runtime overlay override,
+        // even when rendering is currently disabled.
+        if old.layer != new.layer {
+            self.overlay_override = false;
+        }
 
         // Explicit GPU toggle always grants a fresh hardware attempt, even while disabled.
         if old.gpu_acceleration != new.gpu_acceleration {
@@ -481,25 +746,40 @@ impl DaemonState {
         self.dsp.ensure_bars(new.bars as usize);
         self.cava.ensure_bars(new.bars as usize);
 
+        let effective_layer = self.effective_layer();
+
         if old.enabled != new.enabled {
             if new.enabled {
+                self.ripples.clear();
+                if new.style == Style::Ripples {
+                    self.ripples.spawn_entry_drop(Instant::now());
+                }
                 self.dsp.mark_dirty();
                 self.dsp_force_step = true;
                 self.last_dsp_time = None;
-                self.wayland.reconcile(&new, self.overlay);
+                self.wayland.reconcile(&new, effective_layer);
                 self.start_cava();
                 self.maybe_render_or_arm();
             } else {
+                self.ripples.clear();
                 self.stop_cava();
                 self.disarm_frame_timer();
                 self.last_dsp_time = None;
-                self.wayland.reconcile(&new, self.overlay);
+                self.wayland.reconcile(&new, effective_layer);
             }
             return;
         }
 
         if !new.enabled {
+            self.ripples.clear();
             return;
+        }
+
+        if old.style != new.style {
+            self.ripples.clear();
+            if new.style == Style::Ripples {
+                self.ripples.spawn_entry_drop(Instant::now());
+            }
         }
 
         if old.cava_settings_differ(&new) {
@@ -510,7 +790,7 @@ impl DaemonState {
             || old.glass_blur != new.glass_blur
             || old.gpu_acceleration != new.gpu_acceleration
         {
-            self.wayland.reconcile(&new, self.overlay);
+            self.wayland.reconcile(&new, effective_layer);
         }
 
         self.dsp.mark_dirty();
@@ -521,7 +801,8 @@ impl DaemonState {
 
     fn on_wayland_events(&mut self, events: WaylandEvents) {
         if events.outputs_changed || events.surface_closed {
-            self.wayland.reconcile(&self.config, self.overlay);
+            let layer = self.effective_layer();
+            self.wayland.reconcile(&self.config, layer);
             self.dsp.mark_dirty();
             self.dsp_force_step = true;
             self.wayland.on_visual_change();
@@ -582,12 +863,13 @@ impl DaemonState {
             IpcCommand::Enable => self.apply_enabled_command(Some(true)),
             IpcCommand::Disable => self.apply_enabled_command(Some(false)),
             IpcCommand::Overlay => {
-                self.overlay = !self.overlay;
+                self.overlay_override = !self.overlay_override;
                 self.dsp.mark_dirty();
                 self.dsp_force_step = true;
                 self.wayland.on_visual_change();
                 if self.config.enabled {
-                    self.wayland.reconcile(&self.config, self.overlay);
+                    let layer = self.effective_layer();
+                    self.wayland.reconcile(&self.config, layer);
                     self.maybe_render_or_arm();
                 }
                 IpcResponse::ok()
@@ -601,9 +883,10 @@ impl DaemonState {
                 IpcResponse::ok()
             }
             IpcCommand::Status => {
+                let effective_layer = self.effective_layer();
                 let snapshot = build_status_snapshot(
                     &self.config,
-                    self.overlay,
+                    effective_layer,
                     self.wayland.renderer_kind(&self.config).as_str(),
                     self.wayland.gpu_adapter_name().map(ToString::to_string),
                     self.wayland.active_output_names(),
@@ -762,20 +1045,26 @@ impl DaemonState {
             return;
         }
 
+        let now = Instant::now();
+        let is_ripples = self.config.style == Style::Ripples;
+        if is_ripples {
+            self.ripples.prune_expired(now);
+        }
+
         let needs_dsp = self.dsp.should_tick(self.cava.target_data(), &self.config);
-        if !needs_dsp && self.wayland.all_idle_cleared() {
+        let active_visual = needs_dsp || (is_ripples && self.ripples.has_active(now));
+        if !active_visual && self.wayland.all_idle_cleared() {
             self.disarm_frame_timer();
             self.last_dsp_time = None;
             return;
         }
 
-        let now = Instant::now();
         let interval = frame_interval_for_fps(self.config.fps);
         let phase_tolerance = (interval / 4).min(MAX_VSYNC_PHASE_TOLERANCE);
 
         let probe = self
             .wayland
-            .probe_pacing(now, interval, phase_tolerance, needs_dsp);
+            .probe_pacing(now, interval, phase_tolerance, active_visual);
         if probe.due_count == 0 {
             if let Some(delay) = probe.next_ready_delay {
                 self.arm_frame_timer(delay);
@@ -803,17 +1092,47 @@ impl DaemonState {
             let _ = self.dsp.step(self.cava.target_data(), &self.config, dt);
         }
 
-        let frame = self.dsp.current_frame();
+        let dsp_frame = self.dsp.current_frame();
+        if is_ripples && active_visual {
+            self.ripples.poll_cursor(now, &self.wayland);
+            self.ripples
+                .update_audio_and_ambient(now, dsp_frame.as_ref(), self.config.idle_wave);
+            self.ripples.prune_expired(now);
+        }
+
+        let ripple_fallback = if dsp_frame.is_none() && is_ripples && self.ripples.has_active(now)
+        {
+            let bars = (self.config.bars as usize).min(MAX_BARS);
+            Some(DspFrame {
+                data: &ZERO_SPECTRUM[..bars],
+                peaks: &ZERO_SPECTRUM[..bars],
+                idle_time: now.saturating_duration_since(self.start_time).as_secs_f32(),
+                beat_energy: 0.0,
+            })
+        } else {
+            None
+        };
+        let effective_frame = dsp_frame.as_ref().or(ripple_fallback.as_ref());
+
+        let ripples = &self.ripples;
         let report = self.wayland.render_due(
             &self.config,
             self.theme.colors(),
-            frame.as_ref(),
+            effective_frame,
             now,
             interval,
             phase_tolerance,
+            |output_id| {
+                if is_ripples {
+                    ripples.pack_for_output(output_id, now)
+                } else {
+                    [[0.0_f32; 4]; MAX_RIPPLES]
+                }
+            },
         );
 
-        let still_ticking = self.dsp.should_tick(self.cava.target_data(), &self.config);
+        let still_ticking = self.dsp.should_tick(self.cava.target_data(), &self.config)
+            || (is_ripples && self.ripples.has_active(now));
         if report.all_idle_cleared && !still_ticking {
             self.disarm_frame_timer();
             self.last_dsp_time = None;
@@ -958,7 +1277,9 @@ impl Daemon {
             debounce_timer_token: None,
             watch_retry_token: None,
             cava_pipe_token: None,
-            overlay: false,
+            overlay_override: false,
+            ripples: RippleRing::new(),
+            start_time: Instant::now(),
             last_dsp_time: None,
             dsp_force_step: true,
             frame_timer_armed: false,
@@ -967,8 +1288,12 @@ impl Daemon {
 
         state.register_static_sources(wayland_reg)?;
         state.init_watches();
-        state.wayland.reconcile(&state.config, state.overlay);
+        let initial_layer = state.effective_layer();
+        state.wayland.reconcile(&state.config, initial_layer);
         if state.config.enabled {
+            if state.config.style == Style::Ripples {
+                state.ripples.spawn_entry_drop(Instant::now());
+            }
             state.start_cava();
             state.maybe_render_or_arm();
         }
@@ -1007,10 +1332,23 @@ pub fn frame_interval_for_fps(fps: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / clamped)
 }
 
+/// Resolves the active Wayland layer plane from the persisted `configured` layer
+/// and the runtime `overlay_override` toggle.
+pub const fn resolve_effective_layer(configured: LayerMode, overlay_override: bool) -> LayerMode {
+    if !overlay_override {
+        return configured;
+    }
+    if configured.is_above_windows() {
+        LayerMode::Bottom
+    } else {
+        LayerMode::Top
+    }
+}
+
 /// Builds the serializable [`StatusSnapshot`] returned for `dusky_waves status`.
 pub fn build_status_snapshot(
     config: &Config,
-    overlay: bool,
+    effective_layer: LayerMode,
     renderer: &str,
     gpu_adapter: Option<String>,
     outputs: Vec<String>,
@@ -1018,7 +1356,8 @@ pub fn build_status_snapshot(
 ) -> StatusSnapshot {
     StatusSnapshot {
         enabled: config.enabled,
-        overlay,
+        overlay: effective_layer.is_above_windows(),
+        layer: effective_layer.as_str().to_string(),
         style: config.style.as_str().to_string(),
         position: config.position.as_str().to_string(),
         bars: config.bars,
@@ -1083,7 +1422,7 @@ mod tests {
         let cfg = Config::default();
         let snap = build_status_snapshot(
             &cfg,
-            true,
+            LayerMode::Overlay,
             "wgpu-vulkan",
             Some("Intel(R) Iris(R) Xe Graphics".into()),
             vec!["DP-1".into(), "HDMI-A-1".into()],
@@ -1093,11 +1432,70 @@ mod tests {
         let parsed: StatusSnapshot = serde_json::from_str(&raw).unwrap();
         assert_eq!(parsed, snap);
         assert!(parsed.overlay);
+        assert_eq!(parsed.layer, "overlay");
         assert_eq!(parsed.renderer, "wgpu-vulkan");
         assert_eq!(
             parsed.gpu_adapter.as_deref(),
             Some("Intel(R) Iris(R) Xe Graphics")
         );
         assert_eq!(parsed.outputs.len(), 2);
+    }
+
+    #[test]
+    fn effective_layer_resolution_handles_all_planes_and_override() {
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Background, false),
+            LayerMode::Background
+        );
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Background, true),
+            LayerMode::Top
+        );
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Bottom, false),
+            LayerMode::Bottom
+        );
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Bottom, true),
+            LayerMode::Top
+        );
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Top, false),
+            LayerMode::Top
+        );
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Top, true),
+            LayerMode::Bottom
+        );
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Overlay, false),
+            LayerMode::Overlay
+        );
+        assert_eq!(
+            resolve_effective_layer(LayerMode::Overlay, true),
+            LayerMode::Bottom
+        );
+    }
+
+    #[test]
+    fn ripple_ring_isolates_outputs_wraps_and_expires_cleanly() {
+        let mut ring = RippleRing::new();
+        let t0 = Instant::now();
+        assert!(!ring.has_active(t0));
+
+        ring.push(Some(10), 0.25, 0.5, t0, 0.8);
+        ring.push(None, 0.75, 0.5, t0, 0.6);
+        assert!(ring.has_active(t0));
+
+        let p10 = ring.pack_for_output(10, t0 + Duration::from_millis(200));
+        assert!(p10[0][3] > 0.0 && p10[1][3] > 0.0 && p10[2][3] == 0.0);
+
+        let p20 = ring.pack_for_output(20, t0 + Duration::from_millis(200));
+        assert!((p20[0][0] - 0.75).abs() < 1e-6 && p20[1][3] == 0.0);
+
+        let expired = t0 + RIPPLE_LIFETIME + Duration::from_millis(1);
+        ring.prune_expired(expired);
+        assert!(!ring.has_active(expired));
+        assert_eq!(ring.pack_for_output(10, expired)[0], [0.0; 4]);
     }
 }

@@ -131,6 +131,7 @@ impl IpcResponse {
 pub struct StatusSnapshot {
     pub enabled: bool,
     pub overlay: bool,
+    pub layer: String,
     pub style: String,
     pub position: String,
     pub bars: u32,
@@ -648,6 +649,7 @@ mod tests {
             };
             let snap: StatusSnapshot = serde_json::from_str(&json).unwrap();
             assert_eq!(snap.style, "bars");
+            assert_eq!(snap.layer, "bottom");
 
             // Oversized line must be rejected with bounded error.
             let mut raw = UnixStream::connect(&sock_cli).unwrap();
@@ -670,6 +672,7 @@ mod tests {
                 let snap = StatusSnapshot {
                     enabled: true,
                     overlay: false,
+                    layer: "bottom".into(),
                     style: "bars".into(),
                     position: "top".into(),
                     bars: 72,

@@ -7,7 +7,7 @@
 
 use crate::config::{Config, FadeDirection, MAX_BARS, Position, Style};
 use crate::dsp::DspFrame;
-use crate::render::{SurfaceDimensions, apply_fade_alpha};
+use crate::render::{MAX_RIPPLES, SurfaceDimensions, apply_fade_alpha};
 use crate::theme::{Colors, RAMP_LEN, interpolate_ramp};
 use std::f32::consts::{PI, TAU};
 use tiny_skia::{
@@ -61,6 +61,8 @@ struct SwScratch {
     bar_heights: Vec<f32>,
     col_heights: Vec<f32>,
     col_colors: Vec<[f32; 4]>,
+    perim_depths: [f32; 256],
+    perim_colors: [[f32; 4]; 256],
 }
 
 impl SwScratch {
@@ -74,6 +76,8 @@ impl SwScratch {
             bar_heights: Vec::with_capacity(MAX_BARS),
             col_heights: Vec::new(),
             col_colors: Vec::new(),
+            perim_depths: [0.0; 256],
+            perim_colors: [[0.0; 4]; 256],
         }
     }
 
@@ -130,6 +134,7 @@ impl SwRenderer {
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
         dims: SurfaceDimensions,
+        ripples: &[[f32; 4]; MAX_RIPPLES],
         dst_bgra: &mut [u8],
     ) -> Result<(), String> {
         let byte_len = (dims.physical_w as usize)
@@ -148,7 +153,7 @@ impl SwRenderer {
             return Ok(());
         };
 
-        let rgba = self.render_frame(config, colors, dsp_frame, dims)?;
+        let rgba = self.render_frame(config, colors, dsp_frame, dims, ripples)?;
         copy_rgba_to_bgra(&rgba[..byte_len], &mut dst_bgra[..byte_len]);
         Ok(())
     }
@@ -160,6 +165,7 @@ impl SwRenderer {
         colors: &Colors,
         frame: &DspFrame<'_>,
         dims: SurfaceDimensions,
+        ripples: &[[f32; 4]; MAX_RIPPLES],
     ) -> Result<&[u8], String> {
         self.ensure_size(dims)?;
 
@@ -189,6 +195,7 @@ impl SwRenderer {
             ramp,
             frame,
             dims,
+            ripples,
             bars: n,
             scale_tf: Transform::from_scale(dims.scale_factor, dims.scale_factor),
         };
@@ -207,9 +214,12 @@ impl SwRenderer {
             Style::Kaleidoscope => render_kaleidoscope(pixmap, scratch, &ctx),
             Style::Nebula => render_nebula(pixmap, scratch, &ctx),
             Style::Lightning => render_lightning(pixmap, scratch, &ctx),
-            Style::Perimeter => render_perimeter(pixmap, mask_pixmap, scratch, &ctx),
+            Style::Perimeter => render_perimeter(pixmap, scratch, &ctx),
             Style::Monitor => render_monitor(pixmap, scratch, &ctx),
             Style::Horizon => render_horizon(pixmap, mask_pixmap, scratch, &ctx),
+            Style::Ripples => render_ripples(pixmap, scratch, &ctx),
+            Style::Helix => render_helix(pixmap, scratch, &ctx),
+            Style::Prism => render_prism(pixmap, scratch, &ctx),
         }
 
         Ok(pixmap.data())
@@ -242,6 +252,7 @@ struct DrawCtx<'a> {
     ramp: &'a [[f32; 4]; RAMP_LEN],
     frame: &'a DspFrame<'a>,
     dims: SurfaceDimensions,
+    ripples: &'a [[f32; 4]; MAX_RIPPLES],
     bars: usize,
     scale_tf: Transform,
 }
@@ -275,6 +286,12 @@ impl<'a> DrawCtx<'a> {
     #[inline]
     fn val_clamped(&self, i: isize) -> f32 {
         let idx = i.clamp(0, (self.bars.saturating_sub(1)) as isize) as usize;
+        self.val(idx)
+    }
+
+    #[inline]
+    fn val_wrapped(&self, i: isize) -> f32 {
+        let idx = i.rem_euclid(self.bars.max(1) as isize) as usize;
         self.val(idx)
     }
 
@@ -343,6 +360,48 @@ fn sample_hermite_linear(ctx: &DrawCtx<'_>, x_norm: f32) -> f32 {
     let h11 = t3 - t2;
 
     (h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2).clamp(0.0, 1.0)
+}
+
+/// Samples a circularly wrapped monotone cubic Hermite spline across `[0, bars)` matching `shader.wgsl`.
+#[inline]
+fn sample_hermite_wrapped(ctx: &DrawCtx<'_>, x_norm: f32) -> f32 {
+    let n = ctx.bars;
+    if n <= 1 {
+        return ctx.val(0);
+    }
+    let f_idx = x_norm.rem_euclid(1.0) * n as f32;
+    let i = f_idx.floor() as isize;
+    let t = f_idx - i as f32;
+
+    let y0 = ctx.val_wrapped(i - 1);
+    let y1 = ctx.val_wrapped(i);
+    let y2 = ctx.val_wrapped(i + 1);
+    let y3 = ctx.val_wrapped(i + 2);
+
+    let m1 = hermite_tangent(y1 - y0, y2 - y1);
+    let m2 = hermite_tangent(y2 - y1, y3 - y2);
+
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    (h00 * y1 + h10 * m1 + h01 * y2 + h11 * m2).clamp(0.0, 1.0)
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
+    let qx = px.abs() - bx + r;
+    let qy = py.abs() - by + r;
+    qx.max(qy).min(0.0) + qx.max(0.0).hypot(qy.max(0.0)) - r
 }
 
 /// Populates per-node Fritsch-Carlson Y tangents for a uniformly spaced polyline in `points`.
@@ -1879,127 +1938,183 @@ fn render_lightning(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<
 }
 
 // -----------------------------------------------------------------------------
-// Style 13: Perimeter (4 inward-facing screen edge strips, seamless mask or direct Solid)
+// Style 13: Perimeter (Seamless Medial-Axis Stadium + Rounded Cutout SDF, Zero-Alloc LUT)
 // -----------------------------------------------------------------------------
 
-fn render_perimeter(
-    pixmap: &mut Pixmap,
-    mask_pixmap: &mut Pixmap,
-    scratch: &mut SwScratch,
-    ctx: &DrawCtx<'_>,
-) {
-    let w = ctx.logical_w();
-    let h = ctx.logical_h();
-    let ch = ctx.content_h();
-    let n = ctx.bars;
+#[inline]
+fn perimeter_stadium_t(lx: f32, ly: f32, w: f32, h: f32) -> f32 {
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let px = lx - hx;
+    let py = ly - hy;
+
+    if hx >= hy {
+        let a = hx - hy;
+        let r = hy;
+        let total_len = (4.0 * a + TAU * r).max(1.0);
+        let s = if px < -a {
+            let ang = py.atan2(px + a);
+            if ang < 0.0 {
+                r * (ang + PI)
+            } else {
+                1.5 * PI * r + 4.0 * a + r * (ang - 0.5 * PI)
+            }
+        } else if px > a {
+            let ang = py.atan2(px - a);
+            0.5 * PI * r + 2.0 * a + r * (ang + 0.5 * PI)
+        } else if py <= 0.0 {
+            0.5 * PI * r + (px + a)
+        } else {
+            1.5 * PI * r + 2.0 * a + (a - px)
+        };
+        (s / total_len).rem_euclid(1.0)
+    } else {
+        let a = hy - hx;
+        let r = hx;
+        let total_len = (4.0 * a + TAU * r).max(1.0);
+        let s = if py < -a {
+            let ang = (py + a).atan2(px);
+            a + r * (ang + PI)
+        } else if py > a {
+            let ang = (py - a).atan2(px);
+            3.0 * a + PI * r + r * ang
+        } else if px > 0.0 {
+            a + PI * r + (py + a)
+        } else if py <= 0.0 {
+            -py
+        } else {
+            3.0 * a + TAU * r + (a - py)
+        };
+        (s / total_len).rem_euclid(1.0)
+    }
+}
+
+fn render_perimeter(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
+    let w = ctx.logical_w().max(1.0);
+    let h = ctx.logical_h().max(1.0);
+    let hx = w * 0.5;
+    let hy = h * 0.5;
+    let min_dim = w.min(h);
+    let max_depth_cap = min_dim * 0.42;
+    let depth_scale = (ctx.content_h() * 0.45).min((max_depth_cap - 4.0).max(0.0));
 
     let mut max_depth = 4.0_f32;
-    for i in 0..n {
-        max_depth = max_depth.max(ch * 0.45 * ctx.val(i) + 4.0);
+    for k in 0..256usize {
+        let t = k as f32 / 256.0;
+        let val = sample_hermite_wrapped(ctx, t);
+        let depth = (depth_scale * val + 4.0).clamp(1.0, max_depth_cap);
+        max_depth = max_depth.max(depth);
+        scratch.perim_depths[k] = depth;
+        let ramp_t = 0.5 - 0.5 * (TAU * t).cos();
+        scratch.perim_colors[k] = interpolate_ramp(ctx.ramp, ramp_t);
     }
 
-    // Direct fill fast path for Solid fade (zero mask scan, single rect per band).
-    if !ctx.has_fade() {
-        for edge in 0..4usize {
-            let (tf, length) = perimeter_edge_transform(edge, w, h, ctx.scale_tf);
-            let start = edge * n / 4;
-            let end = (edge + 1) * n / 4;
-            let count = end.saturating_sub(start).max(1);
-            let pitch = length / count as f32;
-
-            for i in 0..count {
-                let idx = (start + i).min(n - 1);
-                let depth = ch * 0.45 * ctx.val(idx) + 4.0;
-                let paint = make_paint(rgba_to_color(scratch.bar_colors[idx], 1.0));
-                if let Some(rect) = Rect::from_xywh(i as f32 * pitch, 0.0, pitch + 0.5, depth) {
-                    pixmap.fill_rect(rect, &paint, tf, None);
-                }
-            }
-        }
-        return;
-    }
-
-    // Fading path: rasterize all 4 edges into edge-bounded bands of mask_pixmap and shade
-    // cleanly along the nearest edge (45-degree miter corners, zero slice overlap seams).
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
-    let band = ((max_depth * ctx.dims.scale_factor).ceil() as usize + 2)
+    let scale = ctx.dims.scale_factor.max(1e-4);
+    let inv_scale = 1.0 / scale;
+    let px_logical = inv_scale.min(1.0);
+    let half_px = 0.5 * px_logical;
+
+    let bloom = ctx.config.bloom.clamp(0.0, 1.0);
+    let inner_glow = ctx.config.inner_glow.clamp(0.0, 1.0);
+    let fade_dir = ctx.config.fade_direction;
+    let fade_amt = ctx.config.fade_amount;
+
+    let max_glow_margin = (28.0 * bloom).min((min_dim * 0.48 - 1.0).max(0.0));
+    let band = (((max_depth * 1.2 + max_glow_margin) * scale).ceil() as usize + 2)
         .min(pw)
         .min(ph);
     let full_scan = band * 2 >= ph || band * 2 >= pw;
 
-    if full_scan {
-        mask_pixmap.data_mut().fill(0);
-    } else {
-        clear_mask_rows(mask_pixmap, 0, band);
-        clear_mask_rows(mask_pixmap, ph - band, ph);
-        let data = mask_pixmap.data_mut();
-        for py in band..(ph - band) {
-            let row_off = py * pw * 4;
-            data[row_off..row_off + band * 4].fill(0);
-            data[row_off + (pw - band) * 4..row_off + pw * 4].fill(0);
-        }
-    }
-
-    let mask_paint = make_paint(Color::WHITE);
-    for edge in 0..4usize {
-        let (tf, length) = perimeter_edge_transform(edge, w, h, ctx.scale_tf);
-        let start = edge * n / 4;
-        let end = (edge + 1) * n / 4;
-        let count = end.saturating_sub(start).max(1);
-        let pitch = length / count as f32;
-        for i in 0..count {
-            let idx = (start + i).min(n - 1);
-            let depth = ch * 0.45 * ctx.val(idx) + 4.0;
-            if let Some(rect) = Rect::from_xywh(i as f32 * pitch, 0.0, pitch + 0.5, depth) {
-                mask_pixmap.fill_rect(rect, &mask_paint, tf, None);
-            }
-        }
-    }
-
-    let inv_scale = 1.0 / ctx.dims.scale_factor;
-    let fade_dir = ctx.config.fade_direction;
-    let fade_amt = ctx.config.fade_amount;
-    let mask_data = mask_pixmap.data();
+    let perim_depths = &scratch.perim_depths;
+    let perim_colors = &scratch.perim_colors;
     let dst_data = pixmap.data_mut();
 
     let mut shade_pixel = |px: usize, py: usize| {
-        let off = (py * pw + px) * 4;
-        let cov = mask_data[off + 3];
-        if cov == 0 {
-            return;
-        }
         let lx = (px as f32 + 0.5) * inv_scale;
         let ly = (py as f32 + 0.5) * inv_scale;
-        let d_top = ly;
-        let d_bottom = (h - ly).max(0.0);
-        let d_left = lx;
-        let d_right = (w - lx).max(0.0);
-        let min_edge = d_top.min(d_bottom).min(d_left).min(d_right);
+        let perim_t = perimeter_stadium_t(lx, ly, w, h);
 
-        let (edge, along, length) = if min_edge == d_top {
-            (0usize, lx, w)
-        } else if min_edge == d_right {
-            (1usize, ly, h)
-        } else if min_edge == d_bottom {
-            (2usize, (w - lx).max(0.0), w)
-        } else {
-            (3usize, (h - ly).max(0.0), h)
-        };
+        let f = perim_t * 256.0;
+        let f_floor = f.floor();
+        let i0 = (f_floor as usize) & 255;
+        let i1 = (i0 + 1) & 255;
+        let frac = f - f_floor;
 
-        let start = edge * n / 4;
-        let end = (edge + 1) * n / 4;
-        let count = end.saturating_sub(start).max(1);
-        let local_i = ((along / length.max(1.0) * count as f32).floor() as usize).min(count - 1);
-        let idx = (start + local_i).min(n - 1);
-        let depth = (ch * 0.45 * ctx.val(idx) + 4.0).max(1.0);
-        let norm_y = (min_edge / depth).clamp(0.0, 1.0);
-        let base = scratch.bar_colors[idx];
-        let alpha = apply_fade_alpha(base[3], norm_y, fade_dir, fade_amt);
+        let depth = perim_depths[i0] + (perim_depths[i1] - perim_depths[i0]) * frac;
+        let inner_bx = (hx - depth).max(1.0);
+        let inner_by = (hy - depth).max(1.0);
+        let corner_r = (depth * 0.55).clamp(0.0, (inner_bx.min(inner_by) - 0.25).max(0.0));
+
+        let d_cutout = sd_rounded_box(lx - hx, ly - hy, inner_bx, inner_by, corner_r);
+        let d_out = -d_cutout;
+        let glow_margin = (28.0 * bloom).min((min_dim * 0.48 - depth).max(0.0));
+
+        if d_out > glow_margin && d_out > half_px {
+            return;
+        }
+
+        let c0 = perim_colors[i0];
+        let c1 = perim_colors[i1];
+        let base = [
+            c0[0] + (c1[0] - c0[0]) * frac,
+            c0[1] + (c1[1] - c0[1]) * frac,
+            c0[2] + (c1[2] - c0[2]) * frac,
+            c0[3] + (c1[3] - c0[3]) * frac,
+        ];
+
+        let body_cov = 1.0 - smoothstep(-half_px, half_px, d_out);
+        let mut body_rgb = [0.0_f32; 3];
+        let mut body_a = 0.0_f32;
+        if body_cov > 0.0001 {
+            let d_border = lx.min(w - lx).min(ly.min(h - ly)).max(0.0);
+            let norm_y = (d_border / (d_border + d_cutout.max(0.0)).max(1e-4)).clamp(0.0, 1.0);
+            body_a = apply_fade_alpha(base[3], norm_y, fade_dir, fade_amt);
+            body_rgb = [base[0], base[1], base[2]];
+            if inner_glow > 0.001 {
+                let rim =
+                    (-d_cutout.max(0.0) / (10.0 * inner_glow + 0.25)).exp() * inner_glow * 0.85;
+                let br = (body_rgb[0] * 1.65 + 0.25).min(1.0);
+                let bg = (body_rgb[1] * 1.65 + 0.25).min(1.0);
+                let bb = (body_rgb[2] * 1.65 + 0.25).min(1.0);
+                body_rgb[0] += (br - body_rgb[0]) * rim;
+                body_rgb[1] += (bg - body_rgb[1]) * rim;
+                body_rgb[2] += (bb - body_rgb[2]) * rim;
+            }
+        }
+
+        let mut halo_rgb = [0.0_f32; 3];
+        let mut halo_a = 0.0_f32;
+        if bloom > 0.001 && glow_margin > 0.001 && d_out < glow_margin {
+            let d_pos = d_out.max(0.0);
+            let win = 1.0 - d_pos / glow_margin;
+            let edge_a = apply_fade_alpha(base[3], 1.0, fade_dir, fade_amt);
+            halo_a = (-d_pos / (7.0 * bloom + 0.25)).exp() * (win * win) * bloom * 0.42 * edge_a;
+            let boost = 1.0 + 0.35 * bloom;
+            halo_rgb = [
+                (base[0] * boost).min(1.0),
+                (base[1] * boost).min(1.0),
+                (base[2] * boost).min(1.0),
+            ];
+        }
+
+        let ba = body_a.clamp(0.0, 1.0) * body_cov;
+        let ha = halo_a.clamp(0.0, 1.0) * (1.0 - body_cov);
+        let out_a = (ba + ha).clamp(0.0, 1.0);
+        if out_a <= 0.0005 {
+            return;
+        }
+        let rgb = [
+            ((body_rgb[0] * ba + halo_rgb[0] * ha) / out_a).clamp(0.0, 1.0),
+            ((body_rgb[1] * ba + halo_rgb[1] * ha) / out_a).clamp(0.0, 1.0),
+            ((body_rgb[2] * ba + halo_rgb[2] * ha) / out_a).clamp(0.0, 1.0),
+        ];
+        let off = (py * pw + px) * 4;
         composite_premul_pixel(
             &mut dst_data[off..off + 4],
-            [base[0], base[1], base[2], alpha],
-            cov,
+            [rgb[0], rgb[1], rgb[2], out_a],
+            255,
         );
     };
 
@@ -2028,16 +2143,6 @@ fn render_perimeter(
                 shade_pixel(px, py);
             }
         }
-    }
-}
-
-#[inline]
-fn perimeter_edge_transform(edge: usize, w: f32, h: f32, scale_tf: Transform) -> (Transform, f32) {
-    match edge {
-        0 => (scale_tf, w),
-        1 => (scale_tf.pre_translate(w, 0.0).pre_rotate(90.0), h),
-        2 => (scale_tf.pre_translate(w, h).pre_rotate(180.0), w),
-        _ => (scale_tf.pre_translate(0.0, h).pre_rotate(-90.0), h),
     }
 }
 
@@ -2301,6 +2406,381 @@ fn render_horizon(
     );
 }
 
+// -----------------------------------------------------------------------------
+// Style 16: Ripples (damped concentric multi-ring strokes per active ripple slot)
+// -----------------------------------------------------------------------------
+
+fn render_ripples(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
+    let w = ctx.logical_w().max(1.0);
+    let h = ctx.logical_h().max(1.0);
+    let min_dim = w.min(h);
+    let speed = min_dim * (0.28 + 0.14 * (ctx.content_h() / h).clamp(0.1, 1.0));
+    let wavelength = (min_dim * (0.042 + 0.028 * ctx.config.thickness)).max(14.0);
+    let base_w = 1.8 + ctx.config.thickness * 3.0;
+    let bloom = ctx.config.bloom;
+
+    for &[nx, ny, age, strength] in ctx.ripples {
+        if strength <= 0.001 || !(0.0..2.4).contains(&age) {
+            continue;
+        }
+        let fade_in = smoothstep(0.0, 0.06, age);
+        let fade_out = 1.0 - smoothstep(1.55, 2.4, age);
+        let amp = strength * fade_in * fade_out * (-age * 1.15).exp();
+        if amp <= 0.005 {
+            continue;
+        }
+
+        let cx = nx * w;
+        let cy = ny * h;
+        let r_front = age * speed;
+        let col_t = (nx * 0.65 + ny * 0.35 + age * 0.14).fract();
+        let base_col = interpolate_ramp(ctx.ramp, 0.5 - 0.5 * (TAU * col_t).cos());
+
+        if bloom > 0.01 && r_front > 1.5 {
+            let glow_paint = make_paint(rgba_to_color(
+                brighten_rgba(base_col, 0.25),
+                amp * bloom * 0.26,
+            ));
+            let glow_stroke = round_stroke(base_w + bloom * 9.0);
+            scratch.path.with_path(
+                |pb| pb.push_circle(cx, cy, r_front),
+                |path| pixmap.stroke_path(path, &glow_paint, &glow_stroke, ctx.scale_tf, None),
+            );
+        }
+
+        let r_trail = r_front - wavelength * 0.85;
+        if r_trail > 2.0 {
+            let trail_paint = make_paint(rgba_to_color(base_col, amp * 0.45));
+            let trail_stroke = round_stroke((base_w * 0.72).max(1.0));
+            scratch.path.with_path(
+                |pb| pb.push_circle(cx, cy, r_trail),
+                |path| pixmap.stroke_path(path, &trail_paint, &trail_stroke, ctx.scale_tf, None),
+            );
+        }
+
+        let r_lead = r_front + wavelength * 0.65;
+        if r_lead > 2.0 {
+            let lead_paint = make_paint(rgba_to_color(brighten_rgba(base_col, 0.3), amp * 0.28));
+            let lead_stroke = round_stroke((base_w * 0.6).max(0.8));
+            scratch.path.with_path(
+                |pb| pb.push_circle(cx, cy, r_lead),
+                |path| pixmap.stroke_path(path, &lead_paint, &lead_stroke, ctx.scale_tf, None),
+            );
+        }
+
+        if r_front > 1.0 {
+            let crest_col = brighten_rgba(base_col, 0.35 + 0.35 * ctx.config.specular_shine);
+            let crest_paint = make_paint(rgba_to_color(crest_col, (amp * 0.92).clamp(0.0, 1.0)));
+            let crest_stroke = round_stroke(base_w);
+            scratch.path.with_path(
+                |pb| pb.push_circle(cx, cy, r_front),
+                |path| pixmap.stroke_path(path, &crest_paint, &crest_stroke, ctx.scale_tf, None),
+            );
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Style 17: Helix (depth-sorted pseudo-3D DNA double strands + base-pair rungs)
+// -----------------------------------------------------------------------------
+
+fn render_helix(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
+    let w = ctx.logical_w().max(1.0);
+    let h = ctx.logical_h().max(1.0);
+    let ch = ctx.content_h();
+    let (axis_y, max_amp) = match ctx.config.position {
+        Position::Top => (ch * 0.5, ch * 0.44),
+        Position::Bottom => (h - ch * 0.5, ch * 0.44),
+        Position::Center => (h * 0.5, ch * 0.46),
+    };
+
+    let steps = 72usize;
+    let turns = 3.0_f32;
+    let freq = TAU * turns;
+    let t_shift = ctx.frame.idle_time * 2.2;
+
+    scratch.points.clear();
+    scratch.points2.clear();
+    for i in 0..steps {
+        let u = i as f32 / (steps - 1) as f32;
+        let val = sample_hermite_linear(ctx, u);
+        let env = max_amp * (0.14 + 0.86 * val);
+        let s = (u * freq - t_shift).sin();
+        let x = u * w;
+        scratch.points.push((x, axis_y + env * s));
+        scratch.points2.push((x, axis_y - env * s));
+    }
+
+    let base_w = (ctx.config.thickness * 4.0 + 1.4) * 2.0;
+    let bloom = ctx.config.bloom;
+    let path_scratch = &mut scratch.path;
+    let pts_a = &scratch.points;
+    let pts_b = &scratch.points2;
+
+    // Helper closure for stroking one depth-shaded strand segment.
+    let draw_strand_seg = |pixmap: &mut Pixmap,
+                           path_scratch: &mut PathScratch,
+                           i: usize,
+                           is_a: bool,
+                           depth_01: f32| {
+        let p0 = if is_a { pts_a[i] } else { pts_b[i] };
+        let p1 = if is_a { pts_a[i + 1] } else { pts_b[i + 1] };
+        let u = (i as f32 + 0.5) / (steps - 1) as f32;
+        let ramp_t = if is_a { u } else { 1.0 - u };
+        let base = interpolate_ramp(ctx.ramp, ramp_t);
+        let shade = 0.58 + 0.52 * depth_01;
+        let alpha_depth = 0.62 + 0.38 * depth_01;
+        let sw = base_w * (0.70 + 0.44 * depth_01);
+        let shaded = [
+            (base[0] * shade).min(1.0),
+            (base[1] * shade).min(1.0),
+            (base[2] * shade).min(1.0),
+            base[3],
+        ];
+
+        if bloom > 0.01 {
+            let glow_paint = make_paint(rgba_to_color(
+                brighten_rgba(shaded, 0.25),
+                bloom * 0.22 * alpha_depth,
+            ));
+            let glow_stroke = round_stroke(sw + bloom * 8.0);
+            path_scratch.with_path(
+                |pb| {
+                    pb.move_to(p0.0, p0.1);
+                    pb.line_to(p1.0, p1.1);
+                },
+                |path| pixmap.stroke_path(path, &glow_paint, &glow_stroke, ctx.scale_tf, None),
+            );
+        }
+
+        let paint = make_paint(rgba_to_color(shaded, alpha_depth));
+        let stroke = round_stroke(sw);
+        path_scratch.with_path(
+            |pb| {
+                pb.move_to(p0.0, p0.1);
+                pb.line_to(p1.0, p1.1);
+            },
+            |path| pixmap.stroke_path(path, &paint, &stroke, ctx.scale_tf, None),
+        );
+    };
+
+    // 1. Rear strand segments.
+    for i in 0..steps - 1 {
+        let u = (i as f32 + 0.5) / (steps - 1) as f32;
+        let c = (u * freq - t_shift).cos();
+        if c >= 0.0 {
+            draw_strand_seg(pixmap, path_scratch, i, false, 0.5 - 0.5 * c);
+        } else {
+            draw_strand_seg(pixmap, path_scratch, i, true, 0.5 + 0.5 * c);
+        }
+    }
+
+    // 2. Base-pair rungs between strands.
+    let rung_step = PI * 0.25;
+    let k_min = ((-t_shift) / rung_step).ceil() as i32;
+    let k_max = ((freq - t_shift) / rung_step).floor() as i32;
+    let rung_w = (base_w * 0.34).max(1.5);
+    let rung_stroke = round_stroke(rung_w);
+    for k in k_min..=k_max {
+        let phase = k as f32 * rung_step;
+        let u = (phase + t_shift) / freq;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let s = phase.sin();
+        let vis = smoothstep(0.08, 0.26, s.abs());
+        if vis <= 0.001 {
+            continue;
+        }
+        let val = sample_hermite_linear(ctx, u);
+        let env = max_amp * (0.14 + 0.86 * val);
+        let half_y = (env * s).abs();
+        let rx = u * w;
+        let ca = interpolate_ramp(ctx.ramp, u);
+        let cb = interpolate_ramp(ctx.ramp, 1.0 - u);
+        let mid_col = [
+            (ca[0] + cb[0]) * 0.5,
+            (ca[1] + cb[1]) * 0.5,
+            (ca[2] + cb[2]) * 0.5,
+            (ca[3] + cb[3]) * 0.5,
+        ];
+        let paint = make_paint(rgba_to_color(
+            brighten_rgba(mid_col, ctx.config.inner_glow * 0.25),
+            0.78 * vis,
+        ));
+        path_scratch.with_path(
+            |pb| {
+                pb.move_to(rx, axis_y - half_y);
+                pb.line_to(rx, axis_y + half_y);
+            },
+            |path| pixmap.stroke_path(path, &paint, &rung_stroke, ctx.scale_tf, None),
+        );
+    }
+
+    // 3. Front strand segments.
+    for i in 0..steps - 1 {
+        let u = (i as f32 + 0.5) / (steps - 1) as f32;
+        let c = (u * freq - t_shift).cos();
+        if c >= 0.0 {
+            draw_strand_seg(pixmap, path_scratch, i, true, 0.5 + 0.5 * c);
+        } else {
+            draw_strand_seg(pixmap, path_scratch, i, false, 0.5 - 0.5 * c);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Style 18: Prism (concentric Hermite harmonic resonance rings + dispersion accents)
+// -----------------------------------------------------------------------------
+
+fn render_prism(pixmap: &mut Pixmap, scratch: &mut SwScratch, ctx: &DrawCtx<'_>) {
+    let w = ctx.logical_w().max(1.0);
+    let h = ctx.logical_h().max(1.0);
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    let min_dim = w.min(h);
+    let max_r = (min_dim * 0.46).min(ctx.content_h() * 0.52 + min_dim * 0.14);
+    let base_w = (ctx.config.thickness * 3.0 + 1.3) * 1.8;
+    let bloom = ctx.config.bloom;
+    let beat = ctx.frame.beat_energy;
+    let t = ctx.frame.idle_time;
+    let steps = 72usize;
+
+    // 1. Subtle 6-fold radial prismatic refraction spokes.
+    let spoke_paint = make_paint(rgba_to_color(
+        brighten_rgba(ctx.ramp[0], 0.45),
+        0.24 + 0.16 * ctx.config.specular_shine,
+    ));
+    let spoke_stroke = round_stroke(1.4);
+    let r_spoke_in = max_r * (0.24 + 0.08 * beat);
+    let r_spoke_out = max_r * 0.88;
+    for k in 0..6usize {
+        let ang = (k as f32 / 6.0) * TAU + t * 0.14;
+        let ca = ang.cos();
+        let sa = ang.sin();
+        scratch.path.with_path(
+            |pb| {
+                pb.move_to(cx + ca * r_spoke_in, cy + sa * r_spoke_in);
+                pb.line_to(cx + ca * r_spoke_out, cy + sa * r_spoke_out);
+            },
+            |path| pixmap.stroke_path(path, &spoke_paint, &spoke_stroke, ctx.scale_tf, None),
+        );
+    }
+
+    // Helper to build a smooth closed quadratic loop from `pts`.
+    let stroke_closed_loop = |pixmap: &mut Pixmap,
+                              path_scratch: &mut PathScratch,
+                              pts: &[(f32, f32)],
+                              paint: &Paint<'_>,
+                              stroke: &Stroke| {
+        if pts.len() < 3 {
+            return;
+        }
+        path_scratch.with_path(
+            |pb| {
+                let last = pts[pts.len() - 1];
+                let first = pts[0];
+                pb.move_to((last.0 + first.0) * 0.5, (last.1 + first.1) * 0.5);
+                for k in 0..pts.len() {
+                    let next = pts[(k + 1) % pts.len()];
+                    pb.quad_to(
+                        pts[k].0,
+                        pts[k].1,
+                        (pts[k].0 + next.0) * 0.5,
+                        (pts[k].1 + next.1) * 0.5,
+                    );
+                }
+                pb.close();
+            },
+            |path| pixmap.stroke_path(path, paint, stroke, ctx.scale_tf, None),
+        );
+    };
+
+    // 2. Inner bass-pulsed crystalline core ring.
+    scratch.points.clear();
+    let core_amp = max_r * (0.014 + 0.024 * beat);
+    let core_base = max_r * (0.23 + 0.08 * beat);
+    for s in 0..steps {
+        let u = s as f32 / steps as f32;
+        let ang = u * TAU - PI * 0.5;
+        let r = core_base + core_amp * (ang * 6.0 - t * 0.9).cos();
+        scratch
+            .points
+            .push((cx + ang.cos() * r, cy + ang.sin() * r));
+    }
+    let core_col = brighten_rgba(interpolate_ramp(ctx.ramp, 0.15), 0.25 + 0.25 * beat);
+    if bloom > 0.01 {
+        let gp = make_paint(rgba_to_color(core_col, bloom * 0.24));
+        let gs = round_stroke(base_w + bloom * 8.0);
+        stroke_closed_loop(pixmap, &mut scratch.path, &scratch.points, &gp, &gs);
+    }
+    let core_paint = make_paint(rgba_to_color(core_col, 0.95));
+    let core_stroke = round_stroke(base_w * 0.9);
+    stroke_closed_loop(
+        pixmap,
+        &mut scratch.path,
+        &scratch.points,
+        &core_paint,
+        &core_stroke,
+    );
+
+    // 3. Midrange circular Hermite crystalline lobe ring.
+    scratch.points.clear();
+    let mid_base = max_r * 0.46;
+    let mid_span = max_r * 0.25;
+    for s in 0..steps {
+        let u = s as f32 / steps as f32;
+        let ang = u * TAU - PI * 0.5;
+        let r = mid_base + mid_span * sample_hermite_wrapped(ctx, u);
+        scratch
+            .points
+            .push((cx + ang.cos() * r, cy + ang.sin() * r));
+    }
+    let mid_col = interpolate_ramp(ctx.ramp, 0.5);
+    if bloom > 0.01 {
+        let gp = make_paint(rgba_to_color(brighten_rgba(mid_col, 0.2), bloom * 0.26));
+        let gs = round_stroke(base_w + bloom * 9.0);
+        stroke_closed_loop(pixmap, &mut scratch.path, &scratch.points, &gp, &gs);
+    }
+    let mid_paint = make_paint(rgba_to_color(mid_col, 0.95));
+    let mid_stroke = round_stroke(base_w);
+    stroke_closed_loop(
+        pixmap,
+        &mut scratch.path,
+        &scratch.points,
+        &mid_paint,
+        &mid_stroke,
+    );
+
+    // 4. Outer chromatic-dispersion resonance ring (red/blue offset + center ring).
+    let out_base = max_r * 0.76;
+    let out_span = max_r * 0.16;
+    let disp_base = 2.0 + 2.2 * beat;
+    let out_col = interpolate_ramp(ctx.ramp, 0.85);
+    let out_w = (base_w * 0.75).max(1.2);
+
+    for (dr, tint, alpha) in [
+        (disp_base, [1.0, 0.45, 0.55, out_col[3]], 0.58),
+        (-disp_base, [0.45, 0.72, 1.0, out_col[3]], 0.58),
+        (0.0, out_col, 0.92),
+    ] {
+        scratch.points.clear();
+        for s in 0..steps {
+            let u = s as f32 / steps as f32;
+            let ang = u * TAU - PI * 0.5;
+            let out_norm = (u + 0.25 + t * 0.03).rem_euclid(1.0);
+            let v = sample_hermite_wrapped(ctx, out_norm);
+            let r = (out_base + out_span * v + dr * (0.6 + v)).max(2.0);
+            scratch
+                .points
+                .push((cx + ang.cos() * r, cy + ang.sin() * r));
+        }
+        let paint = make_paint(rgba_to_color(tint, alpha));
+        let stroke = round_stroke(out_w);
+        stroke_closed_loop(pixmap, &mut scratch.path, &scratch.points, &paint, &stroke);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
@@ -2337,6 +2817,9 @@ mod tests {
         let colors = Colors::default();
         let dims = SurfaceDimensions::new(320, 180, 1.0, 120.0);
         let mut bgra = vec![0u8; (dims.physical_w * dims.physical_h * 4) as usize];
+        let mut active_ripples = [[0.0_f32; 4]; MAX_RIPPLES];
+        active_ripples[0] = [0.5, 0.5, 0.35, 0.9];
+        active_ripples[1] = [0.3, 0.6, 0.7, 0.75];
 
         for bars in [16u32, 72, 256] {
             let (data, peaks) = sample_frame(bars as usize);
@@ -2353,7 +2836,14 @@ mod tests {
                     cfg.style = style;
                     cfg.position = position;
                     renderer
-                        .render_to_bgra(&cfg, &colors, Some(&frame), dims, &mut bgra)
+                        .render_to_bgra(
+                            &cfg,
+                            &colors,
+                            Some(&frame),
+                            dims,
+                            &active_ripples,
+                            &mut bgra,
+                        )
                         .unwrap();
                     let lit = count_visible_pixels(&bgra);
                     assert!(
@@ -2375,6 +2865,7 @@ mod tests {
         let dims = SurfaceDimensions::new(320, 180, 1.5, 120.0);
         let mut buf_plain = vec![0u8; (dims.physical_w * dims.physical_h * 4) as usize];
         let mut buf_peaks = vec![0u8; (dims.physical_w * dims.physical_h * 4) as usize];
+        let empty_ripples = [[0.0_f32; 4]; MAX_RIPPLES];
 
         let data = vec![0.25_f32; 32];
         let peaks = vec![0.85_f32; 32];
@@ -2394,12 +2885,26 @@ mod tests {
                 cfg.shape_rounded = true;
                 cfg.peak_caps = false;
                 renderer
-                    .render_to_bgra(&cfg, &colors, Some(&frame), dims, &mut buf_plain)
+                    .render_to_bgra(
+                        &cfg,
+                        &colors,
+                        Some(&frame),
+                        dims,
+                        &empty_ripples,
+                        &mut buf_plain,
+                    )
                     .unwrap();
 
                 cfg.peak_caps = true;
                 renderer
-                    .render_to_bgra(&cfg, &colors, Some(&frame), dims, &mut buf_peaks)
+                    .render_to_bgra(
+                        &cfg,
+                        &colors,
+                        Some(&frame),
+                        dims,
+                        &empty_ripples,
+                        &mut buf_peaks,
+                    )
                     .unwrap();
 
                 assert_ne!(
@@ -2420,6 +2925,7 @@ mod tests {
         let colors = Colors::default();
         let dims = SurfaceDimensions::new(320, 180, 1.0, 100.0);
         let mut bgra = vec![0xAAu8; (dims.physical_w * dims.physical_h * 4) as usize];
+        let empty_ripples = [[0.0_f32; 4]; MAX_RIPPLES];
 
         let mut cfg = Config::default();
         cfg.bars = 18;
@@ -2427,7 +2933,7 @@ mod tests {
 
         // Idle clear (frame = None) must zero every byte.
         renderer
-            .render_to_bgra(&cfg, &colors, None, dims, &mut bgra)
+            .render_to_bgra(&cfg, &colors, None, dims, &empty_ripples, &mut bgra)
             .unwrap();
         assert!(bgra.iter().all(|&b| b == 0));
 
@@ -2453,10 +2959,17 @@ mod tests {
         let mut out_low = vec![0u8; bgra.len()];
         let mut out_high = vec![0u8; bgra.len()];
         renderer
-            .render_to_bgra(&cfg, &colors, Some(&f_low), dims, &mut out_low)
+            .render_to_bgra(&cfg, &colors, Some(&f_low), dims, &empty_ripples, &mut out_low)
             .unwrap();
         renderer
-            .render_to_bgra(&cfg, &colors, Some(&f_high), dims, &mut out_high)
+            .render_to_bgra(
+                &cfg,
+                &colors,
+                Some(&f_high),
+                dims,
+                &empty_ripples,
+                &mut out_high,
+            )
             .unwrap();
         assert_ne!(out_low, out_high, "18th spectrum band was ignored");
 
@@ -2468,12 +2981,67 @@ mod tests {
     }
 
     #[test]
+    fn perimeter_corners_are_smooth_and_seam_free_across_diagonals() {
+        let mut renderer = SwRenderer::new();
+        let colors = Colors::default();
+        let dims = SurfaceDimensions::new(320, 180, 1.0, 140.0);
+        let pw = dims.physical_w as usize;
+        let ph = dims.physical_h as usize;
+        let mut bgra = vec![0u8; pw * ph * 4];
+        let empty_ripples = [[0.0_f32; 4]; MAX_RIPPLES];
+
+        // Smooth circular wave so adjacent pixels across all 4 corner diagonals must vary smoothly.
+        let data: Vec<f32> = (0..72)
+            .map(|i| 0.55 + 0.25 * (TAU * i as f32 / 72.0).sin())
+            .collect();
+        let peaks = vec![0.0_f32; 72];
+        let frame = DspFrame {
+            data: &data,
+            peaks: &peaks,
+            idle_time: 1.0,
+            beat_energy: 0.4,
+        };
+
+        for fade_dir in [FadeDirection::FadeToBase, FadeDirection::Solid] {
+            let mut cfg = Config::default();
+            cfg.style = Style::Perimeter;
+            cfg.fade_direction = fade_dir;
+            cfg.bars = 72;
+            renderer
+                .render_to_bgra(&cfg, &colors, Some(&frame), dims, &empty_ripples, &mut bgra)
+                .unwrap();
+            assert_premultiplied_valid(&bgra);
+
+            // Check adjacent pixels straddling each of the four 45-degree corner diagonals.
+            let sample_pairs = [
+                ((14, 15), (15, 14)),                         // Top-left diagonal
+                ((pw - 15, 15), (pw - 16, 14)),               // Top-right diagonal
+                ((14, ph - 16), (15, ph - 15)),               // Bottom-left diagonal
+                ((pw - 15, ph - 16), (pw - 16, ph - 15)),     // Bottom-right diagonal
+            ];
+            for ((x0, y0), (x1, y1)) in sample_pairs {
+                let p0 = &bgra[(y0 * pw + x0) * 4..(y0 * pw + x0) * 4 + 4];
+                let p1 = &bgra[(y1 * pw + x1) * 4..(y1 * pw + x1) * 4 + 4];
+                let max_diff = (0..4)
+                    .map(|c| p0[c].abs_diff(p1[c]))
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    max_diff <= 16,
+                    "sharp corner seam detected for fade={fade_dir:?} between ({x0},{y0})={p0:?} and ({x1},{y1})={p1:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hermite_interpolation_is_monotone_bounded_and_hits_exact_endpoints() {
         let cfg = Config::default();
         let colors = Colors::default();
         let dims = SurfaceDimensions::new(320, 180, 1.0, 120.0);
         let data = [0.0_f32, 0.0, 1.0, 0.0, 0.5];
         let peaks = [0.0_f32; 5];
+        let empty_ripples = [[0.0_f32; 4]; MAX_RIPPLES];
         let frame = DspFrame {
             data: &data,
             peaks: &peaks,
@@ -2485,6 +3053,7 @@ mod tests {
             ramp: colors.ramp(),
             frame: &frame,
             dims,
+            ripples: &empty_ripples,
             bars: data.len(),
             scale_tf: Transform::identity(),
         };
@@ -2492,14 +3061,22 @@ mod tests {
         assert!((sample_hermite_linear(&ctx, 0.0) - 0.0).abs() < 1e-6);
         assert!((sample_hermite_linear(&ctx, 0.5) - 1.0).abs() < 1e-6);
         assert!((sample_hermite_linear(&ctx, 1.0) - 0.5).abs() < 1e-6);
+        assert!(
+            (sample_hermite_wrapped(&ctx, 0.0) - sample_hermite_wrapped(&ctx, 1.0)).abs() < 1e-6
+        );
 
         // No negative undershoot or >1.0 overshoot across a sharp isolated impulse.
         for s in 0..=200 {
             let u = s as f32 / 200.0;
             let v = sample_hermite_linear(&ctx, u);
+            let vw = sample_hermite_wrapped(&ctx, u);
             assert!(
                 (0.0..=1.0).contains(&v),
                 "out-of-bounds Hermite value {v} at u={u}"
+            );
+            assert!(
+                (0.0..=1.0).contains(&vw),
+                "out-of-bounds wrapped Hermite value {vw} at u={u}"
             );
         }
     }

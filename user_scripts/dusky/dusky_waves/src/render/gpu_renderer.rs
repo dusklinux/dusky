@@ -10,8 +10,8 @@ use crate::config::Config;
 use crate::dsp::DspFrame;
 use crate::gpu::{self, PrimaryGpu};
 use crate::render::{
-    RenderOutcome, RendererKind, SurfaceDimensions, UNIFORMS_SIZE_BYTES, VisualizerUniforms,
-    WGSL_SHADER_SOURCE,
+    MAX_RIPPLES, RenderOutcome, RendererKind, SurfaceDimensions, UNIFORMS_SIZE_BYTES,
+    VisualizerUniforms, WGSL_SHADER_SOURCE,
 };
 use crate::theme::Colors;
 use raw_window_handle::{
@@ -398,6 +398,7 @@ impl GpuContext {
     /// submission succeed, immediately before `output.present()` commits the Wayland surface.
     /// This guarantees Wayland `wl_surface.frame()` callbacks are never orphaned on timeout
     /// or fallback.
+    #[allow(clippy::too_many_arguments)]
     pub fn render_surface<F>(
         &mut self,
         surface: &mut GpuSurface,
@@ -405,6 +406,7 @@ impl GpuContext {
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
         dims: SurfaceDimensions,
+        ripples: &[[f32; 4]; MAX_RIPPLES],
         pre_present: F,
     ) -> RenderOutcome
     where
@@ -471,6 +473,7 @@ impl GpuContext {
                 dims,
                 surface.premultiply_alpha,
                 surface.linearize_srgb,
+                ripples,
             );
             self.queue
                 .write_buffer(&surface.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
@@ -921,6 +924,7 @@ mod tests {
         colors: &Colors,
         frame: Option<&DspFrame<'_>>,
         dims: SurfaceDimensions,
+        ripples: &[[f32; 4]; MAX_RIPPLES],
     ) -> Result<Vec<u8>, String> {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         ctx.ensure_pipeline(format);
@@ -961,8 +965,9 @@ mod tests {
         });
 
         if let Some(dsp_frame) = frame {
-            let uniforms =
-                VisualizerUniforms::from_frame(config, colors, dsp_frame, dims, true, false);
+            let uniforms = VisualizerUniforms::from_frame(
+                config, colors, dsp_frame, dims, true, false, ripples,
+            );
             ctx.queue
                 .write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
         }
@@ -1062,7 +1067,7 @@ mod tests {
         Ok(pixels)
     }
 
-    fn verify_all_16_styles_on_backend(backends: wgpu::Backends, label: &str) {
+    fn verify_all_19_styles_on_backend(backends: wgpu::Backends, label: &str) {
         let mut ctx = match GpuContext::new_headless(backends) {
             Ok(ctx) => ctx,
             Err(err) => {
@@ -1083,10 +1088,16 @@ mod tests {
             idle_time: 2.5,
             beat_energy: 0.6,
         };
+        let empty_ripples = [[0.0_f32; 4]; MAX_RIPPLES];
+        let mut active_ripples = [[0.0_f32; 4]; MAX_RIPPLES];
+        active_ripples[0] = [0.5, 0.5, 0.35, 0.9];
+        active_ripples[1] = [0.3, 0.6, 0.7, 0.75];
 
         // Idle clear (frame = None) must be 100% transparent zeroed pixels.
         let cfg_clear = Config::default();
-        let cleared = render_offscreen_rgba(&mut ctx, &cfg_clear, &colors, None, dims).unwrap();
+        let cleared =
+            render_offscreen_rgba(&mut ctx, &cfg_clear, &colors, None, dims, &empty_ripples)
+                .unwrap();
         assert!(
             cleared.iter().all(|&b| b == 0),
             "{label}: idle clear produced non-transparent pixels"
@@ -1098,8 +1109,15 @@ mod tests {
             cfg.bars = 72;
             cfg.shape_rounded = true;
             cfg.peak_caps = true;
-            let pixels =
-                render_offscreen_rgba(&mut ctx, &cfg, &colors, Some(&frame), dims).unwrap();
+            let pixels = render_offscreen_rgba(
+                &mut ctx,
+                &cfg,
+                &colors,
+                Some(&frame),
+                dims,
+                &active_ripples,
+            )
+            .unwrap();
             let mut lit_pixels = 0usize;
             for px in pixels.as_chunks::<4>().0 {
                 assert!(
@@ -1127,13 +1145,13 @@ mod tests {
 
     #[test]
     #[ignore = "requires a working Vulkan GPU adapter"]
-    fn headless_vulkan_renders_all_16_styles_with_visible_pixels() {
-        verify_all_16_styles_on_backend(wgpu::Backends::VULKAN, "vulkan");
+    fn headless_vulkan_renders_all_19_styles_with_visible_pixels() {
+        verify_all_19_styles_on_backend(wgpu::Backends::VULKAN, "vulkan");
     }
 
     #[test]
     #[ignore = "requires a working Wayland EGL / GLES GPU adapter"]
-    fn headless_egl_renders_all_16_styles_with_visible_pixels() {
-        verify_all_16_styles_on_backend(wgpu::Backends::GL, "egl");
+    fn headless_egl_renders_all_19_styles_with_visible_pixels() {
+        verify_all_19_styles_on_backend(wgpu::Backends::GL, "egl");
     }
 }
