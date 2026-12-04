@@ -274,13 +274,13 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             extended_help="**Dusky Palette Generation**\n\nGenerates `dusky.json` for all Dusky applications (Rust UI & Dusky TUI)."
         ),
         ConfigItem(
-            label="Dusky Visualizer",
+            label="Dusky Waves",
             key="dusky_visualizer_colors",
             scope="DEFAULT",
             type_="bool",
             default=True,
             group="Dusky Services",
-            extended_help="**Dusky Visualizer Colors**\n\nGenerates palette variables for desktop audio visualizer."
+            extended_help="**Dusky Waves Colors**\n\nGenerates palette variables for the Dusky Waves audio visualizer."
         ),
     ],
 

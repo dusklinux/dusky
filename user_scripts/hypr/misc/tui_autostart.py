@@ -116,13 +116,13 @@ SCHEMA = {
             extended_help="**Network Tray Applet**\n\nLaunches the NetworkManager tray applet automatically."
         ),
         ConfigItem(
-            label="Wallpaper Audio Visualizer",
+            label="Dusky Waves (Audio Visualizer)",
             key="audio_visualizer",
             scope="autostart",
             type_="bool",
             default=False,
             group="Interface & Desktop",
-            extended_help="**Audio Visualizer Layer**\n\nLaunches background audio visualizer on boot."
+            extended_help="**Dusky Waves**\n\nLaunches the Dusky Waves audio visualizer on boot."
         ),
         ConfigItem(
             label="Dusky Click",
