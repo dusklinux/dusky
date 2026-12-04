@@ -117,7 +117,7 @@ SCHEMA = {
         ),
         ConfigItem(
             label="Dusky Waves (Audio Visualizer)",
-            key="audio_visualizer",
+            key="dusky_waves",
             scope="autostart",
             type_="bool",
             default=False,
@@ -808,7 +808,7 @@ SCHEMA = {
             preset_partial=True,
             preset_payload={
                 "xwayland.enabled": False,
-                "autostart.audio_visualizer": False
+                "autostart.dusky_waves": False
             },
             extended_help="**Lightweight Preset**\n\nOptimizes RAM usage by aggressively disabling XWayland and non-essential background layers."
         ),

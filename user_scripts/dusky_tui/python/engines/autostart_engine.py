@@ -54,7 +54,7 @@ AUTOSTART_DEFAULTS: dict[str, dict[str, Any]] = {
         "canonical": 'hl.exec_cmd("$HOME/user_scripts/hypr/layout_notify.sh")',
         "default": False
     },
-    "autostart/audio_visualizer": {
+    "autostart/dusky_waves": {
         "pattern": r'dusky_waves(?:\s+(?:enable|toggle))?',
         "canonical": 'hl.exec_cmd("$HOME/.local/bin/dusky_waves enable")',
         "default": False

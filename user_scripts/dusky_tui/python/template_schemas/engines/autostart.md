@@ -21,7 +21,7 @@ uncommenting** them (`-- ` prefix).
 
 Interface & background: `awww_daemon`, `waybar`, `nm_applet`,
 `gnome_keyring`, `xhost_root`, `hypridle`, `layout_notify`,
-`audio_visualizer`, `wayclick`, `hyprpm_reload`.
+`dusky_waves`, `wayclick`, `hyprpm_reload`.
 
 Clipboard: `cliphist_text`, `cliphist_image`, `cliphist_db_text`,
 `cliphist_db_image`, `clip_persist`.
