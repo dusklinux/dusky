@@ -2402,7 +2402,7 @@ compact = true
 type = "warning_banner"
 [pages.layout.properties]
 title = ""
-message = "Wayclick needs to be setup first from the setup page"
+message = "Dusky Click needs to be setup first from the setup page"
 icon = ""
 compact = true
 
@@ -2472,18 +2472,18 @@ terminal = false
 [[pages.layout.items]]
 type = "toggle_card"
 [pages.layout.items.properties]
-title = "Wayclick"
+title = "Dusky Click"
 icon = "input-keyboard-symbolic"
-key = "wayclick"
+key = "dusky_click"
 persistence = "action"
 [pages.layout.items.on_toggle.enabled]
 type = "exec"
-command = "$HOME/user_scripts/wayclick/dusky_wayclick.sh"
+command = "dusky_click start"
 mode = "launch"
 terminal = false
 [pages.layout.items.on_toggle.disabled]
 type = "exec"
-command = "$HOME/user_scripts/wayclick/dusky_wayclick.sh"
+command = "dusky_click stop"
 mode = "launch"
 terminal = false
 
@@ -4809,37 +4809,36 @@ terminal = false
 [[pages.layout.items]]
 type = "navigation"
 [pages.layout.items.properties]
-title = "Wayclick Setup"
+title = "Dusky Click Setup"
 description = "Mechanical keyboard sounds"
 icon = "input-keyboard-symbolic"
 
 [[pages.layout.items.layout]]
 type = "section"
 [pages.layout.items.layout.properties]
-title = "Wayclick Configuration"
+title = "Dusky Click Configuration"
 
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
-title = "Step 1: Reset"
-description = "Clean existing configuration"
-icon = "edit-delete-symbolic"
-style = "destructive"
-button_text = "Reset"
+title = "Step 1: Devices"
+description = "Inspect input devices"
+icon = "input-keyboard-symbolic"
+button_text = "Inspect"
 [pages.layout.items.layout.items.on_press]
 type = "exec"
-command = "kitty --class dusky_wayclick.sh --hold sh -c \"$HOME/user_scripts/wayclick/dusky_wayclick.sh --reset\""
+command = "kitty --class dusky_click --hold dusky_click devices"
 terminal = false
 
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
 title = "Step 2: Sound Packs"
-description = "Downlaod Sound Packs"
+description = "Download Sound Packs"
 icon = "audio-speakers-symbolic"
 [pages.layout.items.layout.items.on_press]
 type = "exec"
-command = "kitty --class wayclick_soundpacks_download.sh --hold sh -c \"$HOME/user_scripts/wayclick/sounds/wayclick_soundpacks_download.sh --auto --force\""
+command = "kitty --class wayclick_soundpacks_download.sh --hold sh -c \"$HOME/user_scripts/arch_setup_scripts/scripts/434_wayclick_soundpacks_download.sh --auto --force\""
 terminal = false
 
 [[pages.layout.items.layout.items]]
@@ -4847,33 +4846,33 @@ type = "button"
 [pages.layout.items.layout.items.properties]
 title = "Step 3: Install"
 button_text = "Install"
-description = "Setup Dusky Wayclick"
+description = "Build & Setup Dusky Click"
 icon = "system-software-install-symbolic"
 
 style = "suggested"
 [pages.layout.items.layout.items.on_press]
 type = "exec"
-command = "kitty --class dusky_wayclick.sh --hold sh -c \"$HOME/user_scripts/wayclick/dusky_wayclick.sh --setup\""
+command = "kitty --class dusky_click --hold python3 \"$HOME/user_scripts/arch_setup_scripts/scripts/159_dusky_click_setup.py\" --force-rebuild"
 
 [[pages.layout.items.layout.items]]
 type = "button"
 [pages.layout.items.layout.items.properties]
 title = "Step 4: Configuration"
-description = "Manage Wayclick sounds and logic"
+description = "Manage Dusky Click sounds and settings"
 icon = "preferences-desktop-keyboard-shortcuts-symbolic"
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "document-edit-symbolic"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/user_scripts/wayclick/dusky_wayclick.sh\""
+command = "$HOME/user_scripts/dusky/dusky_center/dusky_text_editor.py \"$HOME/.config/dusky/click/config.toml\""
 
 [[pages.layout.items.layout.items.properties.buttons]]
 icon = "input-keyboard-symbolic"
 style = "suggested"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "kitty --class dusky_tui_wayclick.sh --hold sh -c \"$HOME/user_scripts/wayclick/dusky_tui_wayclick.sh\""
+command = "kitty --class dusky_click_tui --hold python3 \"$HOME/user_scripts/dusky/dusky_click/tui_dusky_click.py\""
 terminal = false
 
 [[pages.layout.items]]

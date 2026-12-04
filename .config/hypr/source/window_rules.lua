@@ -807,18 +807,18 @@ hl.window_rule({
     center = true
 })
 
---- Dusky Wayclick ---
+--- Dusky Click ---
 hl.window_rule({
-    name = "dusky_wayclick.sh",
-    match = { class = "^(dusky_wayclick.sh)$" },
+    name = "dusky_click",
+    match = { class = "^(dusky_click)$" },
     float = true,
     size = {831, 572}
 })
 
---- Dusky Wayclick TUI ---
+--- Dusky Click TUI ---
 hl.window_rule({
-    name = "dusky_tui_wayclick.sh",
-    match = { class = "^(dusky_tui_wayclick.sh)$" },
+    name = "dusky_click_tui",
+    match = { class = "^(dusky_click_tui)$" },
     float = true,
     size = {780, 510}
 })

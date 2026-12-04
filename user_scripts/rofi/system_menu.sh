@@ -88,8 +88,8 @@ declare -agr AUDIO_MENU=(
     '  Shazam Song'
     '  Screen Recorder'
     '  GIF Converter'
-    '  Wayclick Toggle'
-    '  Wayclick Setup'
+    '  Dusky Click Toggle'
+    '  Dusky Click Setup'
 )
 
 declare -agr NETWORK_MENU=(
@@ -495,11 +495,11 @@ show_audio_menu() {
             '  GIF Converter')
                 run_term_hold "hypergif" python3 "$SCRIPTS_DIR/media_converter/dusky_converter.py" gif
                 ;;
-            '  Wayclick Toggle')
-                run_app "$SCRIPTS_DIR/wayclick/dusky_wayclick.sh"
+            '  Dusky Click Toggle')
+                run_app dusky_click
                 ;;
-            '  Wayclick Setup')
-                run_term_hold "dusky_tui_wayclick.sh" "$SCRIPTS_DIR/wayclick/dusky_tui_wayclick.sh"
+            '  Dusky Click Setup')
+                run_term_hold "dusky_click_tui" python3 "$SCRIPTS_DIR/dusky/dusky_click/tui_dusky_click.py"
                 ;;
             *)
                 return 0

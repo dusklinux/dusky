@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Toggle Wayclick
+Name=Toggle Dusky Click
 Comment=Key Press Sounds
-Exec=/home/dusk/user_scripts/wayclick/dusky_wayclick.sh
+Exec=dusky_click
 Terminal=false
 Categories=keyboard;sounds;
 Icon=preferences-desktop-theme

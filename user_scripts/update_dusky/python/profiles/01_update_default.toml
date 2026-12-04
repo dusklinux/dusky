@@ -160,7 +160,7 @@ tasks = [
     # "U | once | 415_mpv_setup.sh",
     # "S | 430_btrfs_zstd_compression_stats.sh",
     "U | once | 434_wayclick_soundpacks_download.sh --auto",
-    # "U | once | 435_key_sound_wayclick_setup.sh --setup",
+    "U | once | 159_dusky_click_setup.py",
     # "U | once | 440_config_bat_notify.sh --default",
     "U | 455_hyprctl_reload.sh",
     # "U | 460_switch_clipboard.sh --terminal --force", no longer required!

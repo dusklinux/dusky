@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Dusky Click TUI
+GenericName=Dusky Click Configurator
+Comment=Dusky Click configurator TUI
+Exec=kitty --class dusky_click_tui -e python3 /home/dusk/user_scripts/dusky/dusky_click/tui_dusky_click.py
+Terminal=false
+Categories=Settings;DesktopSettings;System;Utility;
+Keywords=dusky_click;keyboard;sounds;type;audio;trackpad;tui;config;settings;
+Icon=preferences-desktop-keyboard
+StartupNotify=true
+StartupWMClass=dusky_click_tui
