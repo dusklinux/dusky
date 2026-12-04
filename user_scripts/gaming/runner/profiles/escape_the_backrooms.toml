@@ -14,6 +14,13 @@
 #     from the Shipping binary; use a matching Steam/OnlineFix setup for co-op.
 #   - wine_binary points at GE-Proton 11-6 because no system Wine is installed.
 #     Swap it back to "wine" if Wine-Staging is installed later.
+#   - GE-Proton's Wine ships its d3dcompiler_43/47 and wined3d builtins linked
+#     against libvkd3d-*.dll. A prefix created by wineboot alone does NOT get
+#     those three DLLs, so the exe dies at load with:
+#         Library libvkd3d-1.dll ... not found -> status c0000135
+#     Fix: the pre_launch hook below re-copies the three DLLs into system32 and
+#     syswow64 from the newest installed GE-Proton build whenever they are
+#     missing. It is idempotent and safe if the prefix does not exist yet.
 # ==============================================================================
 
 extends = "base_wine_dxvk"
@@ -61,6 +68,17 @@ d3d12                 = "n,b"
 d3d9                  = "n,b"
 
 [graphics]
+# "discrete" = RTX 3050 Ti Mobile via PRIME render offload.
+# For the Iris Xe iGPU (saves battery) use:
+#   gpu = "integrated"        (resolves to 0000:00:02.0 i915)
+#   vulkan_icd = "auto"       (then resolves to libvulkan_intel.so)
+# No other key needs changing; the runner sets DRI_PRIME / hides the dGPU itself.
+# Measured at the character-select scene, 1280x720, in-game Ultra, no vsync:
+#   dGPU 120 FPS (game's own FrameRateLimit=120) / 0.1% low 23.9
+#   iGPU  77 FPS avg / 1% low ~19
+# Exclusive fullscreen (FullscreenMode=0) renders a solid green screen on this
+# Intel iGPU under Wine's Wayland driver; the config patch below forces
+# borderless windowed, which renders correctly on both GPUs.
 gpu                  = "discrete"
 vulkan_icd           = "auto"
 radv_perftest        = ""
@@ -112,7 +130,19 @@ enabled = false
 [hooks]
 pre_mount    = []
 post_mount   = []
-pre_launch   = []
+# Self-heal GE-Proton standalone-Wine prefixes: its d3dcompiler_43/47 and
+# wined3d builtins import libvkd3d-*.dll, which wineboot never installs.
+# Missing them aborts the exe at load with status c0000135 (rc=53).
+#
+# Second hook forces borderless windowed (FullscreenMode=1). Exclusive
+# fullscreen renders solid green on the Intel iGPU under Wine's Wayland driver.
+# A [[config_patches]] entry cannot do this: the runner's INI patcher splits on
+# the first dot, and this file's section is [/Script/Engine.GameUserSettings].
+# Expects PIPESTATUS not needed; sed is idempotent and preserves CRLF.
+pre_launch   = [
+  'pfx="${WINEPREFIX:-$HOME/.local/share/wineprefixes/escape_the_backrooms}"; src=$(ls -d "$HOME"/.local/share/Steam/compatibilitytools.d/GE-Proton*/files/share/default_pfx/drive_c/windows 2>/dev/null | tail -n1); if [ -n "$src" ] && [ -d "$src" ]; then for a in system32 syswow64; do for d in libvkd3d-1.dll libvkd3d-shader-1.dll libvkd3d-utils-1.dll; do if [ ! -f "$pfx/drive_c/windows/$a/$d" ]; then cp "$src/$a/$d" "$pfx/drive_c/windows/$a/" && echo "master-runner: restored $a/$d"; fi; done; done; fi',
+  'for f in "${WINEPREFIX:-$HOME/.local/share/wineprefixes/escape_the_backrooms}"/drive_c/users/*/AppData/Local/EscapeTheBackrooms/Saved/Config/WindowsNoEditor/GameUserSettings.ini; do if [ -f "$f" ] && grep -qE "^FullscreenMode=0" "$f"; then sed -i "s/^FullscreenMode=0/FullscreenMode=1/" "$f" && echo "master-runner: forced borderless windowed"; fi; done',
+]
 post_launch  = []
 post_unmount = []
 
