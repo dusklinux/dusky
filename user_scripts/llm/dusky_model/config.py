@@ -772,6 +772,7 @@ barge_in_ms = 384
 barge_in_min_confident_speech_ms = 192
 speculative_reopen_ms = 500
 short_segment_merge_ms = 350
+# Hands-free VAD only; Push-to-Talk records until the key is released.
 max_speech_ms = 60000
 
 [stt]

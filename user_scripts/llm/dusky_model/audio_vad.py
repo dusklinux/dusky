@@ -996,7 +996,6 @@ class VADProcessor:
         response_playing: threading.Event,
         on_barge_in: Callable[[int], None] | None = None,
         on_abort_llm: Callable[[int], None] | None = None,
-        on_ptt_auto_stop: Callable[[], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self._cfg = cfg
@@ -1005,7 +1004,6 @@ class VADProcessor:
         self.response_playing = response_playing
         self._on_barge_in = on_barge_in
         self._on_abort_llm = on_abort_llm
-        self._on_ptt_auto_stop = on_ptt_auto_stop
         self._on_event = on_event
 
         self.engine = create_vad_engine(cfg)
@@ -1098,7 +1096,7 @@ class VADProcessor:
             self._handle_ptt_start(ctrl.cancel_generation)
             return None
         if ctrl.kind == "ptt_stop":
-            return self._finalize_ptt(auto_stopped=False)
+            return self._finalize_ptt()
         return None
 
     def update_config(self, cfg: DuskyConfig) -> None:
@@ -1177,7 +1175,7 @@ class VADProcessor:
         logger.info("PTT recording cancelled (turn=%s rev=%d, reason=%s)", turn_id, turn_rev, reason)
         self._emit("ptt_cancelled", turn_id=turn_id, turn_revision=turn_rev, reason=reason)
 
-    def _finalize_ptt(self, *, auto_stopped: bool) -> VADAudio | None:
+    def _finalize_ptt(self) -> VADAudio | None:
         if not self._ptt_recording:
             return None
         turn_id = self._ptt_turn_id
@@ -1187,9 +1185,6 @@ class VADProcessor:
         self._ptt_buffer.clear()
         self._ptt_turn_id = None
         self._ptt_turn_rev = 0
-
-        if auto_stopped and self._on_ptt_auto_stop is not None:
-            self._on_ptt_auto_stop()
 
         if self.cancel_scope.is_stale(self._turn_cancel_gen):
             self.speculative_turns.segment_discarded()
@@ -1216,19 +1211,17 @@ class VADProcessor:
 
         duration_s = samples / SAMPLE_RATE
         logger.info(
-            "PTT recording finalized (dur=%.2fs, turn=%s rev=%d, gen=%d, auto=%s)",
+            "PTT recording finalized (dur=%.2fs, turn=%s rev=%d, gen=%d)",
             duration_s,
             turn_id,
             turn_rev,
             self._turn_cancel_gen,
-            auto_stopped,
         )
         self._emit(
             "ptt_stop",
             turn_id=turn_id,
             turn_revision=turn_rev,
             duration_s=round(duration_s, 2),
-            auto_stopped=auto_stopped,
         )
         return VADAudio(
             pcm=pcm,
@@ -1421,8 +1414,8 @@ class VADProcessor:
                 return None
             self._ptt_buffer.append(pcm_frame)
             self._maybe_emit_mic_level(pcm_frame, triggered=True, ptt_recording=True)
-            if len(self._ptt_buffer) * FRAME_SAMPLES >= self.iterator.max_speech_samples:
-                return self._finalize_ptt(auto_stopped=True)
+            # Push-to-Talk records until the user releases the key: no max_speech_ms cap
+            # (that limit applies only to hands-free VAD utterances).
             return None
 
         now_mono = time.monotonic()

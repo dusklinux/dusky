@@ -315,7 +315,6 @@ class VoicePipeline:
             response_playing=self._response_playing,
             on_barge_in=self._handle_barge_in,
             on_abort_llm=self._handle_abort_llm,
-            on_ptt_auto_stop=self._handle_ptt_auto_stop,
             on_event=on_event,
         )
         self._capture = PipeWireCapture(
@@ -426,11 +425,6 @@ class VoicePipeline:
         self._llm.abort_active()
         self._drain_queue(self._stt_q)
         self._drain_queue(self._tts_q)
-
-    def _handle_ptt_auto_stop(self) -> None:
-        self._ptt_active.clear()
-        self._ptt_indicator.stop()
-        self.touch_activity()
 
     def ptt_start(self) -> bool:
         """Begin Push-to-Talk capture, unconditionally interrupting any playing/in-flight turn."""

@@ -214,9 +214,10 @@ barge_in_ms = 384                       # >= 32; window for detecting an interru
 barge_in_min_confident_speech_ms = 192  # >= 0; high-confidence speech needed
 speculative_reopen_ms = 500             # >= 0; optimistic mic reopen window
 
-# Merge nearby short segments (ms) and hard cap on one utterance length.
+# Merge nearby short segments (ms) and hard cap on one hands-free VAD utterance length.
+# Push-to-Talk is never capped; it records until you release the key.
 short_segment_merge_ms = 350    # >= 0
-max_speech_ms = 60000           # >= 2000; longer utterances are cut off
+max_speech_ms = 60000           # >= 2000; hands-free VAD only; longer utterances are cut off
 
 [stt]
 # Name/path of the helper that triggers dusky_granite transcription.
