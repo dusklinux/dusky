@@ -76,7 +76,7 @@ vram_reserve_mib = 1280
 # -c: context window in tokens. Bigger = longer conversation and bigger prompts,
 # but KV cache VRAM grows roughly linearly. Must be >= batch_size.
 # Do not exceed the model's native context (GGUF metadata: <arch>.context_length).
-ctx_size = 8192
+ctx_size = 32768
 
 # -b: prompt-processing batch. Larger helps prompt eval (time-to-first-audio).
 batch_size = 512
@@ -128,7 +128,7 @@ top_p = 0.9            # 0.0-1.0; nucleus sampling cutoff
 min_p = 0.05           # 0.0-1.0; drops tokens below this relative probability
 repeat_penalty = 1.08  # 0.0-3.0; >1 discourages repeating tokens
 presence_penalty = 0.0 # -2.0..2.0; penalizes tokens already present
-max_tokens = 512       # >=1; TOTAL tokens for the reply, INCLUDING thinking tokens.
+max_tokens = 30000     # >=1; TOTAL tokens for the reply, INCLUDING thinking tokens.
                        # If thinking is on and replies get truncated, raise this.
 
 # Thinking / reasoning control:

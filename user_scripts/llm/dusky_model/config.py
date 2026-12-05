@@ -316,7 +316,7 @@ class LlamaConfig:
     n_gpu_layers: int | str = "auto"
     override_tensors: str = ""
     vram_reserve_mib: int = 1280
-    ctx_size: int = 8192
+    ctx_size: int = 32768
     batch_size: int = 512
     ubatch_size: int = 256
     flash_attn: str = "auto"
@@ -334,7 +334,7 @@ class GenerationConfig:
     min_p: float = 0.05
     repeat_penalty: float = 1.08
     presence_penalty: float = 0.0
-    max_tokens: int = 512
+    max_tokens: int = 30000
     reasoning_effort: str = "none"
     max_history_turns: int = 12
     keep_interrupted_prefix: bool = True
@@ -545,7 +545,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
             n_gpu_layers=ngl_val,
             override_tensors=_as_str(sec_llama.get("override_tensors", ""), "llama.override_tensors").strip(),
             vram_reserve_mib=_as_int(sec_llama.get("vram_reserve_mib", 1280), "llama.vram_reserve_mib", minimum=0),
-            ctx_size=_as_int(sec_llama.get("ctx_size", 8192), "llama.ctx_size", minimum=512),
+            ctx_size=_as_int(sec_llama.get("ctx_size", 32768), "llama.ctx_size", minimum=512),
             batch_size=_as_int(sec_llama.get("batch_size", 512), "llama.batch_size", minimum=32),
             ubatch_size=_as_int(sec_llama.get("ubatch_size", 256), "llama.ubatch_size", minimum=16),
             flash_attn=fa_val,
@@ -565,7 +565,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
             presence_penalty=_as_float(
                 sec_gen.get("presence_penalty", 0.0), "generation.presence_penalty", minimum=-2.0, maximum=2.0
             ),
-            max_tokens=_as_int(sec_gen.get("max_tokens", 512), "generation.max_tokens", minimum=1),
+            max_tokens=_as_int(sec_gen.get("max_tokens", 30000), "generation.max_tokens", minimum=1),
             reasoning_effort=_as_choice(
                 sec_gen.get("reasoning_effort", "none"), "generation.reasoning_effort", _VALID_REASONING
             ),
@@ -716,7 +716,7 @@ n_gpu_layers = "auto"
 override_tensors = ""
 # Soft VRAM headroom reserved for dusky_granite & dusky_phonon (--fit-target)
 vram_reserve_mib = 1280
-ctx_size = 8192
+ctx_size = 32768
 batch_size = 512
 ubatch_size = 256
 # "auto" | "on" | "off"
@@ -736,7 +736,7 @@ top_p = 0.9
 min_p = 0.05
 repeat_penalty = 1.08
 presence_penalty = 0.0
-max_tokens = 512
+max_tokens = 30000
 # "none" passes --reasoning off for minimum time-to-first-audio
 reasoning_effort = "none"
 max_history_turns = 12
