@@ -129,7 +129,13 @@ icons.chevron_right = icons.arrow_forward_ios
 icons.not_started = icons.play_arrow
 icons.play_circle_outline = icons.play_arrow
 icons.hdr_auto = icons.high_quality
-icons.repeat_one = icons['repeat']
+icons.repeat_one = {
+    icons['repeat'][1],
+    icons['repeat'][2],
+    icons['repeat'][3],
+    icons['repeat'][4],
+    polygon({11.6, 8.2, 13.4, 8.2, 13.4, 15.8, 11.6, 15.8, 11.6, 10.2, 9.9, 10.9, 9.9, 9.3}),
+}
 icons.autorenew = icons.refresh
 
 local arc = {}

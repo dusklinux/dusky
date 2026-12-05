@@ -34,7 +34,7 @@ defaults = {
 	timeline_mbtn_right = '',
 
 	controls =
-	'menu,gap,<video,audio>subtitles,<has_many_audio>audio,<has_many_video>video,<has_many_edition>editions,<stream>stream-quality,gap,space,<video,audio>speed,space,shuffle,loop-playlist,loop-file,gap,prev,items,next,gap,fullscreen',
+	'menu,gap,<video,audio>subtitles,<has_many_audio>audio,<has_many_video>video,<has_many_edition>editions,<stream>stream-quality,gap,space,<video,audio>speed,space,shuffle,loop,gap,prev,items,next,gap,fullscreen',
 	controls_size = 32,
 	controls_margin = 8,
 	controls_spacing = 2,
@@ -386,6 +386,8 @@ state = {
 	has_sub = false,
 	has_chapter = false,
 	has_playlist = false,
+	loop_file = mp.get_property_native('loop-file'),
+	loop_playlist = mp.get_property_native('loop-playlist'),
 	shuffle = options.shuffle,
 	---@type nil|{pos: number; paths: string[]}
 	shuffle_history = nil,
@@ -765,12 +767,80 @@ function clear_file_watch_later(path)
 	end
 end
 
+local function is_loop_active(value)
+	if value == nil or value == false or value == 'no' or value == 0 then
+		return false
+	end
+	if type(value) == 'number' then
+		return value > 0
+	end
+	return value == true or value == 'inf' or value == 'force' or value == 'yes'
+end
+
+local function get_loop_mode(loop_file, loop_playlist)
+	if is_loop_active(loop_file) then
+		return 'file'
+	elseif is_loop_active(loop_playlist) then
+		return 'playlist'
+	end
+	return 'off'
+end
+
+local last_loop_button_mode = nil
+local function update_loop_button()
+	local mode = get_loop_mode(state.loop_file, state.loop_playlist)
+	if mode == last_loop_button_mode then return end
+	last_loop_button_mode = mode
+	if mode == 'file' then
+		buttons:set('loop', {
+			icon = 'repeat_one',
+			active = true,
+			command = 'script-binding dusky_player/cycle-loop',
+			tooltip = t('Loop: Current file'),
+		})
+	elseif mode == 'playlist' then
+		buttons:set('loop', {
+			icon = 'repeat',
+			active = true,
+			command = 'script-binding dusky_player/cycle-loop',
+			tooltip = t('Loop: Playlist'),
+		})
+	else
+		buttons:set('loop', {
+			icon = 'repeat',
+			active = false,
+			command = 'script-binding dusky_player/cycle-loop',
+			tooltip = t('Loop: Off'),
+		})
+	end
+end
+
+local function cycle_loop_mode()
+	local lf = mp.get_property_native('loop-file')
+	local lp = mp.get_property_native('loop-playlist')
+	local mode = get_loop_mode(lf, lp)
+	if mode == 'off' then
+		if is_loop_active(lp) then mp.set_property('loop-playlist', 'no') end
+		mp.set_property('loop-file', 'inf')
+		mp.osd_message(t('Loop: Current file'))
+	elseif mode == 'file' then
+		-- Enable playlist loop before clearing file loop to avoid a transient 'off' state
+		mp.set_property('loop-playlist', 'inf')
+		mp.set_property('loop-file', 'no')
+		mp.osd_message(t('Loop: Playlist'))
+	else
+		if is_loop_active(lf) then mp.set_property('loop-file', 'no') end
+		mp.set_property('loop-playlist', 'no')
+		mp.osd_message(t('Loop: Off'))
+	end
+end
+
 function handle_file_end()
 	if options.auto_clear_eof_watch_later and state.path then
 		clear_file_watch_later(state.path)
 	end
 	local resume = false
-	if not state.loop_file then
+	if not is_loop_active(state.loop_file) then
 		if state.has_playlist then
 			resume = state.shuffle and navigate_playlist(1)
 		else
@@ -873,7 +943,8 @@ mp.observe_property('playback-time', 'number', function(_, value)
 	state.time = value
 	-- Pre-EOF timer is only needed to intercept native sequential playlist progression when shuffle is active
 	file_end_timer:kill()
-	if state.duration and state.time and not state.pause and (state.has_playlist and state.shuffle) then
+	if state.duration and state.time and not state.pause and not is_loop_active(state.loop_file)
+		and (state.has_playlist and state.shuffle) then
 		local remaining = (state.duration - state.time) / state.speed
 		if remaining < 5 then
 			local timeout = remaining - 0.02
@@ -948,7 +1019,8 @@ mp.observe_property('chapter-list', 'native', function(_, chapters)
 end)
 mp.observe_property('border', 'bool', create_state_setter('border'))
 mp.observe_property('title-bar', 'bool', create_state_setter('title_bar'))
-mp.observe_property('loop-file', 'native', create_state_setter('loop_file'))
+mp.observe_property('loop-file', 'native', create_state_setter('loop_file', update_loop_button))
+mp.observe_property('loop-playlist', 'native', create_state_setter('loop_playlist', update_loop_button))
 mp.observe_property('ab-loop-a', 'number', create_state_setter('ab_loop_a'))
 mp.observe_property('ab-loop-b', 'number', create_state_setter('ab_loop_b'))
 mp.observe_property('playlist-pos-1', 'number', create_state_setter('playlist_pos'))
@@ -1348,6 +1420,7 @@ bind_command('shuffle', function()
 	set_state('shuffle', not state.shuffle)
 	mp.osd_message(state.shuffle and t('Shuffle ON') or t('Shuffle OFF'))
 end)
+bind_command('cycle-loop', cycle_loop_mode)
 bind_command('items', function()
 	if state.has_playlist then
 		mp.command('script-binding dusky_player/playlist')
@@ -1624,5 +1697,6 @@ end
 
 -- Initial commit
 Manager:disable('user', options.disable_elements)
+update_loop_button()
 
 theme:watch(function() handle_options({}) end)
