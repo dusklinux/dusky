@@ -9,6 +9,7 @@ umask 022
 readonly THEME_NAME="Bibata-Modern-Classic"
 readonly DEFAULT_CURSOR_SIZE=20
 readonly REPO_URL="https://github.com/ful1e5/Bibata_Cursor"
+readonly LOCK_TIMEOUT_S=30
 
 : "${HOME:?HOME must be set}"
 if [[ ${XDG_DATA_HOME-} != /* ]]; then
@@ -17,11 +18,25 @@ fi
 if [[ ${XDG_CONFIG_HOME-} != /* ]]; then
     XDG_CONFIG_HOME="${HOME}/.config"
 fi
+if [[ ${XDG_CACHE_HOME-} != /* ]]; then
+    XDG_CACHE_HOME="${HOME}/.cache"
+fi
+if [[ ${XDG_RUNTIME_DIR-} == /* ]]; then
+    LOCK_DIR="${XDG_RUNTIME_DIR}"
+else
+    LOCK_DIR="${XDG_CACHE_HOME}"
+fi
 readonly XDG_DATA_HOME
 readonly XDG_CONFIG_HOME
+readonly XDG_CACHE_HOME
+readonly LOCK_DIR
 readonly ICON_DIR="${XDG_DATA_HOME}/icons"
 readonly THEME_PATH="${ICON_DIR}/${THEME_NAME}"
 readonly CURSOR_CONF="${XDG_CONFIG_HOME}/dusky/settings/cursor.conf"
+readonly LOCK_FILE="${LOCK_DIR}/dusky-cursor.lock"
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+readonly SCRIPT_DIR
 
 # Network settings (split: tiny version probe vs multi-MB download)
 readonly CURL_CONNECT_TIMEOUT=10
@@ -70,7 +85,7 @@ usage() {
 
 check_dependencies() {
     local cmd
-    for cmd in curl tar xz mktemp mkdir mv rm chmod; do
+    for cmd in curl tar xz flock mktemp mkdir mv rm chmod; do
         command -v "$cmd" &>/dev/null || die "Missing dependency: $cmd"
     done
 }
@@ -93,8 +108,7 @@ read_configured_size() {
 
 dusky_is_configured_or_installed() {
     if [[ -d "${ICON_DIR}/Dusky-A/cursors" ]] \
-        || [[ -d "${ICON_DIR}/Dusky-B/cursors" ]] \
-        || [[ -d "${ICON_DIR}/Dusky/cursors" ]]; then
+        || [[ -d "${ICON_DIR}/Dusky-B/cursors" ]]; then
         return 0
     fi
     if [[ -r "${CURSOR_CONF}" ]]; then
@@ -143,13 +157,47 @@ update_default_index() {
     log_info "Updated default index.theme fallback."
 }
 
-# Temporary paths for atomic replacements (cleaned on exit).
+swap_theme_dir() {
+    local staged_theme="$1"
+    if [[ -e ${THEME_PATH} || -L ${THEME_PATH} ]]; then
+        if ! mv -T --exchange --no-copy -- "$staged_theme" "${THEME_PATH}" 2>/dev/null; then
+            # Fallback for overlayfs/ISO filesystems lacking RENAME_EXCHANGE.
+            BACKUP_DIR="${ICON_DIR}/.${THEME_NAME}.old.$$"
+            rm -rf -- "${BACKUP_DIR}"
+            mv -T --no-copy -- "${THEME_PATH}" "${BACKUP_DIR}" \
+                || die "Could not move existing theme aside (existing theme untouched)."
+            if ! mv -T --no-copy -- "$staged_theme" "${THEME_PATH}"; then
+                mv -T --no-copy -- "${BACKUP_DIR}" "${THEME_PATH}" 2>/dev/null || true
+                BACKUP_DIR=""
+                die "Install swap failed; restored previous theme."
+            fi
+            rm -rf -- "${BACKUP_DIR}" || log_warn "Could not remove backup dir: ${BACKUP_DIR}"
+            BACKUP_DIR=""
+        fi
+    else
+        mv -T --no-copy --update=none-fail -- "$staged_theme" "${THEME_PATH}" \
+            || die "Atomic install failed."
+    fi
+}
+
+# Temporary paths and lock FD (cleaned on exit).
 STAGING_DIR=""
+BACKUP_DIR=""
 INDEX_TEMP=""
+LOCK_FD=""
 cleanup_staging() {
+    if [[ -n ${LOCK_FD:-} ]]; then
+        flock -u "$LOCK_FD" 2>/dev/null || true
+        exec {LOCK_FD}>&- 2>/dev/null || true
+        LOCK_FD=""
+    fi
     if [[ -n ${INDEX_TEMP:-} ]]; then
         rm -f -- "$INDEX_TEMP" || log_warn "Could not remove temporary index.theme: ${INDEX_TEMP}"
     fi
+    if [[ -n "${BACKUP_DIR:-}" && -e "${BACKUP_DIR}" && -d "${THEME_PATH}" ]]; then
+        rm -rf -- "${BACKUP_DIR}" || log_warn "Could not remove backup directory: ${BACKUP_DIR}"
+    fi
+    BACKUP_DIR=""
     if [[ -n "${STAGING_DIR:-}" && -d "${STAGING_DIR}" ]]; then
         rm -rf -- "${STAGING_DIR}" || log_warn "Could not remove staging directory: ${STAGING_DIR}"
     fi
@@ -208,14 +256,16 @@ main() {
     [[ -f "${staged_theme}/index.theme" && -s "${staged_theme}/cursors/left_ptr" ]] \
         || die "Archive has unexpected layout (missing index.theme or usable cursors/left_ptr)."
 
-    # Atomic exchange into place.
-    if [[ -e ${THEME_PATH} || -L ${THEME_PATH} ]]; then
-        mv -T --exchange --no-copy -- "$staged_theme" "${THEME_PATH}" \
-            || die "Atomic exchange failed (existing theme untouched)."
-    else
-        mv -T --no-copy --update=none-fail -- "$staged_theme" "${THEME_PATH}" \
-            || die "Atomic install failed."
-    fi
+    # Guard the directory swap with the shared cursor lock, then release before
+    # invoking dusky_cursor.py (which acquires the same lock).
+    mkdir -p -- "${LOCK_DIR}" || die "Cannot create lock dir ${LOCK_DIR}"
+    exec {LOCK_FD}>>"${LOCK_FILE}"
+    flock -w "${LOCK_TIMEOUT_S}" "$LOCK_FD" \
+        || die "Could not acquire cursor lock ${LOCK_FILE} within ${LOCK_TIMEOUT_S}s."
+    swap_theme_dir "$staged_theme"
+    flock -u "$LOCK_FD" 2>/dev/null || true
+    exec {LOCK_FD}>&-
+    LOCK_FD=""
 
     [[ -d "${THEME_PATH}" ]] || die "Install verification failed."
     log_success "Installed to ${THEME_PATH}"
@@ -223,7 +273,8 @@ main() {
     # --- Configuration ---
     # When Dusky is installed or configured, delegate reconciliation so a rerun
     # rebuilds the active Dusky A/B slot from the refreshed Bibata bitmaps.
-    local dusky_script="${HOME}/user_scripts/cursor/color/dusky_cursor.py"
+    local dusky_script="${SCRIPT_DIR}/../../cursor/color/dusky_cursor.py"
+    [[ -f "${dusky_script}" ]] || dusky_script="${HOME}/user_scripts/cursor/color/dusky_cursor.py"
     if [[ -f "${dusky_script}" ]] && dusky_is_configured_or_installed; then
         command -v python3 &>/dev/null || die "Bibata installed; python3 is required to reconcile Dusky."
         log_info "Dusky cursor setup detected; reconciling via dusky_cursor.py..."

@@ -3,7 +3,7 @@
 ===============================================================================
 DUSKY TUI: CURSOR CONFIGURATION SCHEMA
 ===============================================================================
-Target: ~/.config/dusky/settings/cursor.conf
+Target: $XDG_CONFIG_HOME/dusky/settings/cursor.conf
 Engine: env (KEY=VALUE store consumed by dusky_cursor.py and cursor_size.py)
 
 Controls cursor theme selection, pointer size, and Matugen-adaptive or custom
@@ -12,33 +12,42 @@ Qt 5/6, Firefox/Electron, and systemd session environment).
 ===============================================================================
 """
 
+import shlex
 import sys
 from pathlib import Path
 
-# Inject cursor root (for cursor_core) and Dusky TUI root into sys.path
+# Inject cursor root (for cursor_core) and Dusky TUI root into sys.path dynamically.
 _CURSOR_DIR = Path(__file__).resolve().parent
-if str(_CURSOR_DIR) not in sys.path:
-    sys.path.insert(0, str(_CURSOR_DIR))
+_USER_SCRIPTS_DIR = _CURSOR_DIR.parent
+_DUSKY_TUI_ROOT = _USER_SCRIPTS_DIR / "dusky_tui"
+_DUSKY_CURSOR_SCRIPT = _CURSOR_DIR / "color" / "dusky_cursor.py"
 
-_DUSKY_TUI_ROOT = Path.home() / "user_scripts" / "dusky_tui"
-if str(_DUSKY_TUI_ROOT) not in sys.path:
-    sys.path.insert(0, str(_DUSKY_TUI_ROOT))
+for _p in (str(_CURSOR_DIR), str(_DUSKY_TUI_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import cursor_core as core
 from python.frontend.core_types import ConfigItem
+
+
+def _cursor_cmd(*flags: str) -> str:
+    return " ".join(
+        [shlex.quote(sys.executable), shlex.quote(str(_DUSKY_CURSOR_SCRIPT)), *map(shlex.quote, flags)]
+    )
+
 
 # =============================================================================
 # 1. CORE APPLICATION ROUTING
 # =============================================================================
 ENGINE_TYPE = "env"
-TARGET_FILE = "~/.config/dusky/settings/cursor.conf"
+TARGET_FILE = str(core.CURSOR_CONF)
 APP_TITLE = "Cursor Settings"
 
 # =============================================================================
 # 2. UI & ENVIRONMENT BEHAVIOR
 # =============================================================================
 DEFAULT_MODE = "auto"
-THEME_FILE = "~/.config/matugen/generated/dusky_tui.json"
+THEME_FILE = str(core.MATUGEN_TUI_JSON)
 ENABLE_USER_PRESETS = True
 USER_PRESETS_TAB = "Presets"
 
@@ -46,7 +55,9 @@ try:
     _conf_theme, _conf_size = core.load_conf_theme_size()
     _DETECTED_THEME = _conf_theme or core.LOGICAL_THEME
     _DETECTED_SIZE = _conf_size or core.detect_size(
-        prefer_conf=True, fallback=core.DEFAULT_FALLBACK_SIZE
+        prefer_conf=True,
+        fallback=core.DEFAULT_FALLBACK_SIZE,
+        theme=_DETECTED_THEME,
     )
 except Exception:
     _DETECTED_THEME = core.LOGICAL_THEME
@@ -204,7 +215,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="action_apply",
             scope="DEFAULT",
             type_="action",
-            default="python3 ~/user_scripts/cursor/color/dusky_cursor.py --apply",
+            default=_cursor_cmd("--apply"),
             group="Actions",
             extended_help=(
                 "**Apply Changes**\n\n"
@@ -219,7 +230,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="action_restore_bibata",
             scope="DEFAULT",
             type_="action",
-            default="python3 ~/user_scripts/cursor/color/dusky_cursor.py --restore",
+            default=_cursor_cmd("--restore"),
             group="Actions",
             confirm_message="Restore Bibata-Modern-Classic cursor theme across all layers?",
             extended_help=(
@@ -233,7 +244,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="action_check_status",
             scope="DEFAULT",
             type_="action",
-            default="python3 ~/user_scripts/cursor/color/dusky_cursor.py --status",
+            default=_cursor_cmd("--status"),
             group="Actions",
             extended_help=(
                 "**Check Cursor Status**\n\n"
@@ -311,12 +322,12 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="action_apply_colors",
             scope="DEFAULT",
             type_="action",
-            default="python3 ~/user_scripts/cursor/color/dusky_cursor.py --rebuild",
+            default=_cursor_cmd("--rebuild", "--theme", core.LOGICAL_THEME),
             group="Actions",
             extended_help=(
                 "**Apply & Rebuild Theme**\n\n"
-                "Forces a fresh rebuild of the Dusky theme bitmaps into the alternate A/B slot "
-                "and applies them across all desktop layers immediately."
+                "Forces a fresh rebuild of the Dusky theme bitmaps into the alternate A/B slot, "
+                "activates Dusky, and applies it across all desktop layers immediately."
             ),
         ),
         ConfigItem(
@@ -324,7 +335,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="action_reset_colors",
             scope="DEFAULT",
             type_="action",
-            default="python3 ~/user_scripts/cursor/color/dusky_cursor.py --reset-colors",
+            default=_cursor_cmd("--reset-colors"),
             group="Actions",
             confirm_message="Reset all color overrides to follow Matugen?",
             extended_help="Resets color overrides in cursor.conf to 'matugen', restoring automatic wallpaper theming.",
@@ -481,7 +492,7 @@ if __name__ == "__main__":
     import subprocess
 
     script_path = Path(__file__).resolve()
-    main_router = Path.home() / "user_scripts" / "dusky_tui" / "python" / "main" / "main.py"
+    main_router = _DUSKY_TUI_ROOT / "python" / "main" / "main.py"
 
     if main_router.exists():
         sys.exit(

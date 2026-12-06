@@ -26,20 +26,16 @@ Usage:
 import argparse
 import colorsys
 import contextlib
-import ctypes
+import errno
 import hashlib
 import json
 import logging
-import logging.handlers
 import os
 import shutil
-import signal
 import struct
 import sys
-import tempfile
 import time
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -50,12 +46,6 @@ if str(_CURSOR_ROOT) not in sys.path:
 
 import cursor_core as core
 
-try:
-    from PIL import Image, ImageChops
-except ImportError:
-    Image = None  # type: ignore[assignment]
-    ImageChops = None  # type: ignore[assignment]
-
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -65,8 +55,8 @@ SPINNER_SHAPES = frozenset({"wait", "left_ptr_watch"})
 SAT_THRESHOLD = 0.30
 STRIP_WIDTH = 1024
 PARALLEL_BATCH_CHUNK_LIMIT = 64
+MAX_BUILD_WORKERS = 6
 MAX_SHAPE_BYTES = 64 << 20
-LOG_MAX_BYTES = 256 << 10
 NOTIFY_TAG = "dusky_cursor"
 
 FALLBACK_ACCENT = "#faba72"
@@ -79,79 +69,34 @@ _BOOL_LUT: list[int] = [0] + [255] * 255
 
 _AT_FDCWD = -100
 _RENAME_EXCHANGE = 2
+_EXCHANGE_UNSUPPORTED_ERRNOS = frozenset(
+    {errno.EINVAL, errno.EOPNOTSUPP, errno.ENOSYS, errno.EXDEV}
+)
 
 type RGB = tuple[int, int, int]
 type ChannelLUTs = tuple[list[int], list[int], list[int]]
 
 log = logging.getLogger("dusky_cursor")
 
-# Re-export helpers expected by tui_cursor.py or external callers.
+# Re-export helpers expected by external callers.
 load_theme_size = core.load_conf_theme_size
 detect_size = core.detect_size
 
-# ---------------------------------------------------------------------------
-# Logging & clean termination signal handling
-# ---------------------------------------------------------------------------
+# Lazy-loaded Pillow modules (saves ~92ms on non-build invocations).
+_PIL_MODS = None
 
 
-class _TtyFormatter(logging.Formatter):
-    _CODES = {
-        logging.DEBUG: "34",
-        logging.INFO: "32",
-        logging.WARNING: "33",
-        logging.ERROR: "31",
-    }
-
-    def __init__(self, color: bool) -> None:
-        super().__init__()
-        self._color = color
-
-    def format(self, record: logging.LogRecord) -> str:
-        tag = f"[{record.levelname}]"
-        if self._color:
-            tag = f"\033[0;{self._CODES.get(record.levelno, '0')}m{tag}\033[0m"
-        return f"{tag} {record.getMessage()}"
-
-
-def setup_logging(quiet: bool, verbose: bool, log_file: bool = True) -> None:
-    log.setLevel(logging.DEBUG)
-    if not log.handlers:
-        err = logging.StreamHandler(sys.stderr)
-        err.setLevel(logging.ERROR if quiet else logging.DEBUG if verbose else logging.INFO)
-        err.setFormatter(
-            _TtyFormatter(color=sys.stderr.isatty() and not os.environ.get("NO_COLOR"))
-        )
-        log.addHandler(err)
-        if not log_file:
-            return
+def _require_pillow():
+    global _PIL_MODS
+    if _PIL_MODS is None:
         try:
-            core.WORK_DIR.mkdir(parents=True, exist_ok=True)
-            fh = logging.handlers.RotatingFileHandler(
-                core.HOOK_LOG, maxBytes=LOG_MAX_BYTES, backupCount=1, encoding="utf-8"
-            )
-            fh.setLevel(logging.DEBUG if verbose else logging.INFO)
-            fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
-            log.addHandler(fh)
-        except OSError as e:
-            log.debug("hook.log unavailable: %s", e)
-
-
-def _install_signal_handlers() -> None:
-    """Convert SIGTERM/SIGHUP into SystemExit so finally blocks clean up."""
-
-    def _handle(signum: int, _frame: object) -> None:
-        log.warning("Received signal %d; aborting cleanly", signum)
-        raise SystemExit(128 + signum)
-
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, _handle)
-
-
-def _require_pillow() -> None:
-    if Image is None or ImageChops is None:
-        raise RuntimeError(
-            "Pillow is required for cursor building (Arch Linux: pacman -S python-pillow)"
-        )
+            from PIL import Image, ImageChops
+        except ImportError:
+            raise RuntimeError(
+                "Pillow is required for cursor building (Arch Linux: pacman -S python-pillow)"
+            ) from None
+        _PIL_MODS = (Image, ImageChops)
+    return _PIL_MODS
 
 
 # ---------------------------------------------------------------------------
@@ -189,77 +134,70 @@ def load_palette() -> Palette:
     env: dict[str, str] = {}
     origin = ""
 
-    try:
-        text = core.MATUGEN_ENV.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        text = ""
-    else:
-        env = core.parse_env_text(text)
-        if not text.rstrip("\r\n").endswith("# dusky-cursor-complete") or not all(
-            core.valid_hex(env.get(k))
+    for attempt in range(3):
+        try:
+            text = core.MATUGEN_ENV.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            break
+        parsed = core.parse_env_text(text)
+        if text.rstrip("\r\n").endswith("# dusky-cursor-complete") and all(
+            core.valid_hex(parsed.get(k))
             for k in ("DUSKY_CURSOR_ACCENT", "DUSKY_CURSOR_BACKGROUND")
         ):
-            raise ValueError(
-                f"Incomplete or invalid Matugen palette in {core.MATUGEN_ENV}; "
-                "retaining installed cursors"
-            )
-        origin = f"matugen env ({core.MATUGEN_ENV})"
+            env = parsed
+            origin = f"matugen env ({core.MATUGEN_ENV})"
+            break
+        if attempt < 2:
+            time.sleep(0.04)
+    else:
+        raise ValueError(
+            f"Incomplete or invalid Matugen palette in {core.MATUGEN_ENV}; "
+            "retaining installed cursors"
+        )
 
     conf = core.read_env_file(core.CURSOR_CONF)
-    custom_accent = core.valid_hex(conf.get("ACCENT")) or core.valid_hex(
-        conf.get("DUSKY_CURSOR_ACCENT")
-    )
-    custom_base = (
-        core.valid_hex(conf.get("BASE"))
-        or core.valid_hex(conf.get("DEEP_ACCENT"))
-        or core.valid_hex(conf.get("DUSKY_CURSOR_DEEP_ACCENT"))
-    )
-    custom_border = (
-        core.valid_hex(conf.get("BORDER"))
-        or core.valid_hex(conf.get("OUTLINE"))
-        or core.valid_hex(conf.get("DUSKY_CURSOR_OUTLINE"))
-    )
-    custom_watch_bg = (
-        core.valid_hex(conf.get("WATCH_BG"))
-        or core.valid_hex(conf.get("BACKGROUND"))
-        or core.valid_hex(conf.get("DUSKY_CURSOR_BACKGROUND"))
-    )
+    custom_accent = core.valid_hex(conf.get("ACCENT"))
+    custom_base = core.valid_hex(conf.get("BASE"))
+    custom_border = core.valid_hex(conf.get("BORDER"))
+    custom_watch_bg = core.valid_hex(conf.get("WATCH_BG"))
     has_custom = bool(custom_accent or custom_base or custom_border or custom_watch_bg)
 
     accent = custom_accent or core.valid_hex(env.get("DUSKY_CURSOR_ACCENT"))
     background = custom_watch_bg or core.valid_hex(env.get("DUSKY_CURSOR_BACKGROUND"))
 
-    if accent is None:
+    if not env and (accent is None or background is None):
         try:
             data = json.loads(core.MATUGEN_TUI_JSON.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = None
         if isinstance(data, dict):
-            if hx := core.valid_hex(data.get("accent")):
+            used_tui = False
+            if accent is None and (hx := core.valid_hex(data.get("accent"))):
                 accent = hx
+                used_tui = True
+            if background is None and (
+                hx := core.valid_hex(data.get("background"))
+                or core.valid_hex(data.get("surface"))
+            ):
+                background = hx
+                used_tui = True
+            if used_tui:
                 origin = f"dusky_tui.json ({core.MATUGEN_TUI_JSON})"
-            if background is None:
-                background = core.valid_hex(data.get("background")) or core.valid_hex(
-                    data.get("surface")
-                )
 
     accent = accent or FALLBACK_ACCENT
     background = background or FALLBACK_BACKGROUND
     deep_accent = (
         custom_base
         or core.valid_hex(env.get("DUSKY_CURSOR_DEEP_ACCENT"))
-        or core.valid_hex(env.get("DUSKY_CURSOR_ACCENT_DARK"))
-        or core.valid_hex(os.environ.get("DUSKY_CURSOR_DEEP_ACCENT"))
         or derive_deep_accent(accent)
     )
     outline = (
         custom_border
         or core.valid_hex(env.get("DUSKY_CURSOR_OUTLINE"))
-        or core.valid_hex(os.environ.get("DUSKY_CURSOR_OUTLINE"))
         or accent
     )
 
-    if custom_accent and not env:
+    if has_custom and not origin:
         base_origin = "cursor.conf"
     else:
         base_origin = origin or "fallback defaults"
@@ -385,37 +323,40 @@ def make_channel_luts(rgb: RGB) -> ChannelLUTs:
 
 
 def recolor_strip(
-    pixel_bytes: bytes | bytearray,
+    packed: bytearray,
+    w: int,
+    h: int,
     total_pixels: int,
     fill_luts: ChannelLUTs,
     outline_luts: ChannelLUTs,
-) -> bytes:
-    """Recolor a flat strip of premultiplied BGRA pixels in C-level Pillow ops.
+) -> bytes | memoryview:
+    """Recolor a pre-padded flat strip of premultiplied BGRA pixels in C-level Pillow ops.
 
     All math stays in premultiplied uint8 space so 0 <= C' <= A holds by
     construction; saturated (watch hands) and transparent pixels are preserved
-    byte-exact.
+    byte-exact. Grayscale-only strips skip mask construction and compositing.
     """
     if total_pixels == 0:
         return b""
 
-    w = STRIP_WIDTH if total_pixels >= STRIP_WIDTH else total_pixels
-    h = (total_pixels + w - 1) // w
-    pad_bytes = (w * h - total_pixels) * 4
-    buf = bytes(pixel_bytes) + (b"\x00" * pad_bytes if pad_bytes else b"")
-
-    im = Image.frombytes("RGBA", (w, h), buf, "raw", "BGRA")
+    Image, ImageChops = _require_pillow()
+    im = Image.frombytes("RGBA", (w, h), packed, "raw", "BGRA")
     R, G, B, A = im.split()
 
     mx = ImageChops.lighter(ImageChops.lighter(R, G), B)
     mn = ImageChops.darker(ImageChops.darker(R, G), B)
     spread = ImageChops.subtract(mx, mn)
     thr = mx.point(_THR_LUT)
-    is_gray = ImageChops.subtract(spread, thr).point(_INV_BOOL_LUT)
-    mask = ImageChops.darker(is_gray, A.point(_BOOL_LUT))
+    sat_excess = ImageChops.subtract(spread, thr)
 
-    if mask.getbbox() is None:
-        return bytes(pixel_bytes)
+    has_saturated = sat_excess.getbbox() is not None
+    if has_saturated:
+        is_gray = sat_excess.point(_INV_BOOL_LUT)
+        mask = ImageChops.darker(is_gray, A.point(_BOOL_LUT))
+        if mask.getbbox() is None:
+            return memoryview(packed)[: total_pixels * 4]
+    elif A.getbbox() is None:
+        return memoryview(packed)[: total_pixels * 4]
 
     lum = ImageChops.darker(im.convert("L"), A)
     dw = ImageChops.subtract(A, lum)
@@ -431,9 +372,16 @@ def recolor_strip(
     )
 
     recolored = Image.merge("RGBA", (oR, oG, oB, A))
-    res = Image.composite(recolored, im, mask)
+    res = Image.composite(recolored, im, mask) if has_saturated else recolored
     out = res.tobytes("raw", "BGRA")
-    return out[: total_pixels * 4] if pad_bytes else out
+    total_bytes = total_pixels * 4
+    return out[:total_bytes] if len(out) > total_bytes else out
+
+
+def _read_xcur(src: Path) -> tuple[bytearray, list[tuple[int, int]]]:
+    raw = bytearray(src.read_bytes())
+    chunks = list(iter_image_chunks(raw, src.name))
+    return raw, chunks
 
 
 def _recolor_batch(
@@ -441,26 +389,30 @@ def _recolor_batch(
     chunks: list[tuple[int, int]],
     fill_luts: ChannelLUTs,
     outline_luts: ChannelLUTs,
-) -> tuple[list[tuple[int, int]], bytes]:
+) -> tuple[list[tuple[int, int]], bytes | memoryview]:
     total_pixels = sum(n for _, n in chunks)
-    packed = bytearray(total_pixels * 4)
+    if total_pixels == 0:
+        return chunks, b""
+    w = STRIP_WIDTH if total_pixels >= STRIP_WIDTH else total_pixels
+    h = (total_pixels + w - 1) // w
+    # Pre-size to padded strip dimensions so zero-padding needs no extra copy.
+    packed = bytearray(w * h * 4)
     pos = 0
     for off, n in chunks:
         blen = n * 4
         packed[pos : pos + blen] = raw[off : off + blen]
         pos += blen
-    out = recolor_strip(packed, total_pixels, fill_luts, outline_luts)
+    out = recolor_strip(packed, w, h, total_pixels, fill_luts, outline_luts)
     return chunks, out
 
 
-def _recolor_whole_file(
-    src: Path,
+def _recolor_loaded_file(
+    raw: bytearray,
+    chunks: list[tuple[int, int]],
     dst: Path,
     fill_luts: ChannelLUTs,
     outline_luts: ChannelLUTs,
 ) -> None:
-    raw = bytearray(src.read_bytes())
-    chunks = list(iter_image_chunks(raw, src.name))
     if chunks:
         _, out = _recolor_batch(raw, chunks, fill_luts, outline_luts)
         pos = 0
@@ -471,6 +423,16 @@ def _recolor_whole_file(
     dst.write_bytes(raw)
 
 
+def _recolor_whole_file(
+    src: Path,
+    dst: Path,
+    fill_luts: ChannelLUTs,
+    outline_luts: ChannelLUTs,
+) -> None:
+    raw, chunks = _read_xcur(src)
+    _recolor_loaded_file(raw, chunks, dst, fill_luts, outline_luts)
+
+
 # ---------------------------------------------------------------------------
 # Atomic A/B slot building, fingerprinting, and cleanup
 # ---------------------------------------------------------------------------
@@ -478,6 +440,8 @@ def _recolor_whole_file(
 
 def exchange_paths(a: Path, b: Path) -> None:
     """renameat2(2) RENAME_EXCHANGE: atomically swap two directory entries."""
+    import ctypes
+
     libc = ctypes.CDLL(None, use_errno=True)
     fn = libc.renameat2
     fn.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
@@ -488,12 +452,26 @@ def exchange_paths(a: Path, b: Path) -> None:
 
 
 def install_stage(stage: Path, dest: Path) -> None:
+    """Atomically swap stage into dest, with safe fallback for overlayfs/ISO mounts."""
     if dest.is_symlink() or (dest.exists() and not dest.is_dir()):
         dest.unlink()
     try:
         exchange_paths(stage, dest)
     except FileNotFoundError:
         os.rename(stage, dest)
+        return
+    except OSError as e:
+        if e.errno not in _EXCHANGE_UNSUPPORTED_ERRNOS:
+            raise
+        backup = dest.parent / f".{dest.name}.old-{os.getpid()}-{time.monotonic_ns()}"
+        os.rename(dest, backup)
+        try:
+            os.rename(stage, dest)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.rename(backup, dest)
+            raise
+        shutil.rmtree(backup, ignore_errors=True)
         return
     shutil.rmtree(stage, ignore_errors=True)
 
@@ -539,8 +517,10 @@ def verify_slot(slot: str | None, entries: list[Entry], want: dict[str, object])
         installed = scan_cursors(root / "cursors")
     except (OSError, ValueError) as e:
         return False, f"{slot}: cursors dir unreadable ({e})"
-    if [(e.name, e.link) for e in installed] != [(e.name, e.link) for e in entries]:
-        return False, f"{slot}: entry set differs from source"
+    if [(e.name, e.link, e.size) for e in installed] != [
+        (e.name, e.link, e.size) for e in entries
+    ]:
+        return False, f"{slot}: entry set or sizes differ from source"
     return True, f"{slot}: {len(installed)} entries verified"
 
 
@@ -557,26 +537,18 @@ def theme_meta(slot_name: str, pal: Palette, source_name: str) -> tuple[str, str
 
 
 def cleanup_stale_staging() -> None:
-    """Remove orphaned .Dusky*.build-* staging directories (call under lock)."""
+    """Remove orphaned .Dusky*.build-* / .old-* staging directories (call under lock)."""
     if not core.ICONS_DIR.is_dir():
         return
     with contextlib.suppress(OSError):
         for item in core.ICONS_DIR.iterdir():
-            if item.is_dir() and item.name.startswith(f".{core.LOGICAL_THEME}") and ".build-" in item.name:
+            if (
+                item.is_dir()
+                and item.name.startswith(f".{core.LOGICAL_THEME}")
+                and (".build-" in item.name or ".old-" in item.name)
+            ):
                 log.debug("Removing orphaned staging dir %s", item)
                 shutil.rmtree(item, ignore_errors=True)
-
-
-def cleanup_legacy_artifacts() -> None:
-    """Remove retired single-slot Dusky dir and legacy size cache after A/B switch."""
-    legacy_dir = core.ICONS_DIR / core.LOGICAL_THEME
-    if legacy_dir.is_dir() and not legacy_dir.is_symlink():
-        log.info("Removing legacy single-slot theme dir %s", legacy_dir)
-        shutil.rmtree(legacy_dir, ignore_errors=True)
-    if core.LEGACY_SIZE_STATE.is_file():
-        with contextlib.suppress(OSError):
-            core.LEGACY_SIZE_STATE.unlink()
-            log.debug("Removed retired size cache %s", core.LEGACY_SIZE_STATE)
 
 
 def build_slot(
@@ -588,6 +560,9 @@ def build_slot(
     src_digest: str,
 ) -> tuple[int, int]:
     """Recolor every shape in parallel flat strips and atomically swap into target_slot."""
+    import tempfile
+    from concurrent.futures import ThreadPoolExecutor
+
     _require_pillow()
     core.ICONS_DIR.mkdir(parents=True, exist_ok=True)
     cleanup_stale_staging()
@@ -605,36 +580,46 @@ def build_slot(
         files = [e for e in entries if e.link is None]
         links = [e for e in entries if e.link is not None]
 
-        workers = max(1, min(12, os.process_cpu_count() or 1))
-        large_files: list[tuple[Entry, bytearray, list[tuple[int, int]], ChannelLUTs]] = []
+        workers = max(1, min(MAX_BUILD_WORKERS, os.process_cpu_count() or 1))
+        large_candidates: list[tuple[Entry, ChannelLUTs]] = []
         small_files: list[tuple[Entry, ChannelLUTs]] = []
 
         for e in files:
             fill_luts = watch_luts if e.name in SPINNER_SHAPES else deep_luts
             if e.name in SPINNER_SHAPES or e.size >= (1 << 20):
-                raw = bytearray((src_cursors / e.name).read_bytes())
-                chunks = list(iter_image_chunks(raw, e.name))
-                if len(chunks) > PARALLEL_BATCH_CHUNK_LIMIT:
-                    large_files.append((e, raw, chunks, fill_luts))
-                    continue
-            small_files.append((e, fill_luts))
+                large_candidates.append((e, fill_luts))
+            else:
+                small_files.append((e, fill_luts))
+
+        # Longest-job-first scheduling minimizes tail latency across worker threads.
+        large_candidates.sort(key=lambda pair: pair[0].size, reverse=True)
+        small_files.sort(key=lambda pair: pair[0].size, reverse=True)
 
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="recolor") as ex:
-            small_futures = [
-                ex.submit(
-                    _recolor_whole_file,
-                    src_cursors / e.name,
-                    cursors_dst / e.name,
-                    fill_luts,
-                    outline_luts,
-                )
-                for e, fill_luts in small_files
+            read_futs = [
+                (e, fill_luts, ex.submit(_read_xcur, src_cursors / e.name))
+                for e, fill_luts in large_candidates
             ]
 
-            large_jobs: list[tuple[Entry, bytearray, list[object]]] = []
-            for e, raw, chunks, fill_luts in large_files:
-                n_batches = min(workers, max(2, len(chunks) // 64))
-                # Partition chunks by balanced pixel count across n_batches.
+            large_jobs = []
+            extra_futs = []
+
+            for e, fill_luts, rf in read_futs:
+                raw, chunks = rf.result()
+                if len(chunks) <= PARALLEL_BATCH_CHUNK_LIMIT:
+                    extra_futs.append(
+                        ex.submit(
+                            _recolor_loaded_file,
+                            raw,
+                            chunks,
+                            cursors_dst / e.name,
+                            fill_luts,
+                            outline_luts,
+                        )
+                    )
+                    continue
+
+                n_batches = min(workers, max(2, len(chunks) // PARALLEL_BATCH_CHUNK_LIMIT))
                 total_px = sum(n for _, n in chunks)
                 target_px = max(1, total_px // n_batches)
                 batches: list[list[tuple[int, int]]] = []
@@ -656,18 +641,35 @@ def build_slot(
                 ]
                 large_jobs.append((e, raw, futs))
 
-            for fut in small_futures:
-                fut.result()
+            small_futures = [
+                ex.submit(
+                    _recolor_whole_file,
+                    src_cursors / e.name,
+                    cursors_dst / e.name,
+                    fill_luts,
+                    outline_luts,
+                )
+                for e, fill_luts in small_files
+            ]
 
+            # Reassemble large files once all batches for a file complete and offload disk writes.
+            write_futures = []
             for e, raw, futs in large_jobs:
-                for fut in futs:
-                    batch_chunks, out = fut.result()  # type: ignore[union-attr]
+                completed = [fut.result() for fut in futs]
+                for batch_chunks, out in completed:
                     pos = 0
                     for off, n in batch_chunks:
                         blen = n * 4
                         raw[off : off + blen] = out[pos : pos + blen]
                         pos += blen
-                (cursors_dst / e.name).write_bytes(raw)
+                write_futures.append(ex.submit((cursors_dst / e.name).write_bytes, raw))
+
+            for fut in extra_futs:
+                fut.result()
+            for fut in small_futures:
+                fut.result()
+            for fut in write_futures:
+                fut.result()
 
         for e in links:
             (cursors_dst / e.name).symlink_to(e.link)  # type: ignore[arg-type]
@@ -715,10 +717,23 @@ def _locate_source(source_name: str) -> Path | None:
 
 
 def do_apply(args: argparse.Namespace, source_name: str) -> int:
-    conf_theme, _ = core.load_conf_theme_size()
+    conf_theme, conf_size = core.load_conf_theme_size()
     raw_theme = getattr(args, "theme", None) or conf_theme or core.LOGICAL_THEME
     theme = core.logical_theme_name(raw_theme)
-    size = args.size or core.detect_size(prefer_conf=True)
+
+    # Single gsettings fork shared across size fallback, slot detection, and live diff.
+    cur_theme, cur_size = core.current_gsettings()
+    size = (
+        args.size
+        or conf_size
+        or core.detect_size(prefer_conf=True, gs_size=cur_size, gs_theme=cur_theme, theme=theme)
+    )
+
+    conf_updates: dict[str, str] = {}
+    if getattr(args, "theme", None) is not None:
+        conf_updates["THEME"] = theme
+    if args.size is not None:
+        conf_updates["SIZE"] = str(size)
 
     # Stock (non-Dusky) theme path.
     if theme != core.LOGICAL_THEME:
@@ -730,9 +745,10 @@ def do_apply(args: argparse.Namespace, source_name: str) -> int:
         if args.dry_run:
             print(f"would apply stock theme {theme} @ {size}px (no build)")
             return 0
-        cur_theme, cur_size = core.current_gsettings()
         if cur_theme == theme and cur_size == size and not args.force:
             ok_persist = core.reconcile_persistent_layers(theme, size)
+            if conf_updates:
+                ok_persist = core.set_conf_values(conf_updates) and ok_persist
             if not ok_persist:
                 core.notify(
                     "Dusky Cursor",
@@ -744,13 +760,15 @@ def do_apply(args: argparse.Namespace, source_name: str) -> int:
             log.info("Stock theme already active; persistent layers verified.")
             print(f"Cursor already current ({theme} @ {size}px)")
             return 0
-        if not core.apply_all(theme, size, persist=True):
+        if not core.apply_all(theme, size, persist=True, current_gs=(cur_theme, cur_size)):
             core.notify(
                 "Dusky Cursor",
                 f"{theme} partially applied (see {core.HOOK_LOG})",
                 "critical",
                 NOTIFY_TAG,
             )
+            return 1
+        if conf_updates and not core.set_conf_values(conf_updates):
             return 1
         print(f"Applied {theme} cursor @ {size}px")
         return 0
@@ -781,7 +799,7 @@ def do_apply(args: argparse.Namespace, source_name: str) -> int:
         return 1
 
     want = want_fingerprint(pal, source_name, src_digest)
-    active_slot = core.detect_active_slot()
+    active_slot = core.detect_active_slot(gs_theme=cur_theme)
     ok, reason = verify_slot(active_slot, entries, want)
     stale = args.rebuild or not ok
     target_slot = core.alternate_slot(active_slot) if stale else (active_slot or core.SLOTS[0])
@@ -834,27 +852,29 @@ def do_apply(args: argparse.Namespace, source_name: str) -> int:
     elif target_slot == active_slot:
         log.info("Slot %s up to date; skipping rebuild.", target_slot)
 
-    cur_theme, cur_size = core.current_gsettings()
     live_matches = cur_theme == target_slot and cur_size == size
 
     if not rebuilt and live_matches and not args.force:
         drifted = core.check_persistent_layers(target_slot, size)
+        ok_persist = True
         if drifted:
             log.info("Reconciling drifted layers: %s", ", ".join(drifted))
-            if not core.reconcile_persistent_layers(target_slot, size):
-                core.notify(
-                    "Dusky Cursor",
-                    f"layer reconcile failed (see {core.HOOK_LOG})",
-                    "critical",
-                    NOTIFY_TAG,
-                )
-                return 1
-        cleanup_legacy_artifacts()
+            ok_persist = core.reconcile_persistent_layers(target_slot, size)
+        if conf_updates:
+            ok_persist = core.set_conf_values(conf_updates) and ok_persist
+        if not ok_persist:
+            core.notify(
+                "Dusky Cursor",
+                f"layer reconcile failed (see {core.HOOK_LOG})",
+                "critical",
+                NOTIFY_TAG,
+            )
+            return 1
         log.info("Cursor already applied (%s @ %dpx); nothing to do.", target_slot, size)
         print(f"Cursor already current ({core.LOGICAL_THEME} [{target_slot}] @ {size}px)")
         return 0
 
-    if not core.apply_all(target_slot, size, persist=True):
+    if not core.apply_all(target_slot, size, persist=True, current_gs=(cur_theme, cur_size)):
         core.notify(
             "Dusky Cursor",
             f"{target_slot} partially applied (see {core.HOOK_LOG})",
@@ -862,14 +882,18 @@ def do_apply(args: argparse.Namespace, source_name: str) -> int:
             NOTIFY_TAG,
         )
         return 1
+    if conf_updates and not core.set_conf_values(conf_updates):
+        return 1
 
-    cleanup_legacy_artifacts()
     print(f"Applied {core.LOGICAL_THEME} [{target_slot}] cursor @ {size}px")
     return 0
 
 
 def do_restore(args: argparse.Namespace, source_name: str) -> int:
-    size = args.size or core.detect_size(prefer_conf=True)
+    cur_theme, cur_size = core.current_gsettings()
+    size = args.size or core.detect_size(
+        prefer_conf=True, gs_size=cur_size, gs_theme=cur_theme, theme=source_name
+    )
     if not core.theme_is_valid_installed(source_name):
         log.error("Source theme %r missing", source_name)
         core.notify("Dusky Cursor", f"source theme {source_name} missing", "critical", NOTIFY_TAG)
@@ -879,10 +903,11 @@ def do_restore(args: argparse.Namespace, source_name: str) -> int:
         return 0
 
     log.info("Restoring cursor -> %r @ %dpx", source_name, size)
-    if not core.apply_all(source_name, size, persist=True):
+    if not core.apply_all(source_name, size, persist=True, current_gs=(cur_theme, cur_size)):
         core.notify("Dusky Cursor", f"failed to restore {source_name}", "critical", NOTIFY_TAG)
         return 1
-    core.set_conf_values({"THEME": source_name, "SIZE": str(size)})
+    if not core.set_conf_values({"THEME": source_name, "SIZE": str(size)}):
+        return 1
     core.notify("Dusky Cursor", f"Restored {source_name} ({size}px)", "low", NOTIFY_TAG)
     print(f"Restored {source_name} cursor @ {size}px")
     return 0
@@ -945,30 +970,26 @@ def do_pick(args: argparse.Namespace, source_name: str) -> int:
     base = pick_one("Base fill", pal.deep_accent, pal.accent)
     border = pick_one("Border outline", pal.outline, pal.accent)
     print(f"\nBase: {_swatch(base)}  Border: {_swatch(border)}")
-    if not args.dry_run:
-        core.set_conf_values({"THEME": core.LOGICAL_THEME, "BASE": base, "BORDER": border})
+
     args.base = base
     args.border = border
     args.theme = core.LOGICAL_THEME
-    args.rebuild = True
-    return do_apply(args, source_name)
+    if args.dry_run:
+        return do_apply(args, source_name)
+
+    # Acquire exclusive lock only after interactive terminal prompts finish.
+    with core.exclusive_lock():
+        if not core.set_conf_values(
+            {"THEME": core.LOGICAL_THEME, "BASE": base, "BORDER": border}
+        ):
+            return 1
+        return do_apply(args, source_name)
 
 
 def do_reset_colors(args: argparse.Namespace, source_name: str) -> int:
-    """Reset color overrides in cursor.conf to follow Matugen and rebuild."""
-    drop_aliases = frozenset(
-        {
-            "DEEP_ACCENT",
-            "OUTLINE",
-            "BACKGROUND",
-            "DUSKY_CURSOR_ACCENT",
-            "DUSKY_CURSOR_DEEP_ACCENT",
-            "DUSKY_CURSOR_OUTLINE",
-            "DUSKY_CURSOR_BACKGROUND",
-        }
-    )
+    """Reset color overrides in cursor.conf to follow Matugen and apply."""
     if args.dry_run:
-        print(f"would reset color overrides in {core.CURSOR_CONF} to 'matugen' and rebuild")
+        print(f"would reset color overrides in {core.CURSOR_CONF} to 'matugen' and apply")
         return 0
     if not core.set_conf_values(
         {
@@ -977,28 +998,34 @@ def do_reset_colors(args: argparse.Namespace, source_name: str) -> int:
             "BASE": "matugen",
             "ACCENT": "matugen",
             "WATCH_BG": "matugen",
-        },
-        drop_keys=drop_aliases,
+        }
     ):
         return 1
     log.info("Reset color overrides in %s to matugen", core.CURSOR_CONF)
     args.base = args.border = args.accent = args.watch_bg = None
     args.theme = core.LOGICAL_THEME
-    args.rebuild = True
     core.notify("Dusky Cursor", "Reset colors to Matugen defaults", "low", NOTIFY_TAG)
     return do_apply(args, source_name)
 
 
 def do_check(source_name: str) -> int:
-    conf_theme, _ = core.load_conf_theme_size()
+    conf_theme, conf_size = core.load_conf_theme_size()
     theme = conf_theme or core.LOGICAL_THEME
-    want_size = core.detect_size(prefer_conf=True)
     cur_theme, cur_size = core.current_gsettings()
+    want_size = conf_size or core.detect_size(
+        prefer_conf=True, gs_size=cur_size, gs_theme=cur_theme, theme=theme
+    )
 
     if theme != core.LOGICAL_THEME:
+        installed = core.theme_is_valid_installed(theme)
         drifted = core.check_persistent_layers(theme, want_size)
-        ok = cur_theme == theme and cur_size == want_size and not drifted
-        detail = f"drifted={','.join(drifted)}" if drifted else "all layers synced"
+        ok = installed and cur_theme == theme and cur_size == want_size and not drifted
+        issues: list[str] = []
+        if not installed:
+            issues.append("not installed")
+        if drifted:
+            issues.append(f"drifted={','.join(drifted)}")
+        detail = ", ".join(issues) if issues else "all layers synced"
         print(
             f"CHECK {'OK' if ok else 'FAIL'}: stock theme {theme} @ {want_size}px "
             f"(live: theme={cur_theme} size={cur_size}, {detail})"
@@ -1017,7 +1044,7 @@ def do_check(source_name: str) -> int:
         print(f"CHECK FAIL: {e}")
         return 1
 
-    active_slot = core.detect_active_slot()
+    active_slot = core.detect_active_slot(gs_theme=cur_theme)
     slot_ok, msg = verify_slot(active_slot, entries, want)
     drifted = core.check_persistent_layers(active_slot, want_size) if active_slot else ["no slot"]
     live_ok = active_slot is not None and cur_theme == active_slot and cur_size == want_size
@@ -1025,7 +1052,9 @@ def do_check(source_name: str) -> int:
 
     parts = [msg]
     if not live_ok:
-        parts.append(f"live mismatch (gsettings={cur_theme}@{cur_size}, want={active_slot}@{want_size})")
+        parts.append(
+            f"live mismatch (gsettings={cur_theme}@{cur_size}, want={active_slot}@{want_size})"
+        )
     if drifted:
         parts.append(f"drifted layers: {', '.join(drifted)}")
     print(f"CHECK {'OK' if ok else 'FAIL'}: {'; '.join(parts)}")
@@ -1042,17 +1071,22 @@ def do_status(source_name: str) -> int:
 
     conf_theme, conf_size = core.load_conf_theme_size()
     cur_theme, cur_size = core.current_gsettings()
-    active_slot = core.detect_active_slot()
-    want_size = core.detect_size(prefer_conf=True)
+    active_slot = core.detect_active_slot(gs_theme=cur_theme)
     logical = conf_theme or core.LOGICAL_THEME
+    want_size = conf_size or core.detect_size(
+        prefer_conf=True, gs_size=cur_size, gs_theme=cur_theme, theme=logical
+    )
     runtime_theme = active_slot if logical == core.LOGICAL_THEME else logical
 
     print(f"theme:      {logical} (active slot: {active_slot or 'none'}, source: {source_name})")
-    print(f"override:   theme={conf_theme or 'Dusky (default)'} size={conf_size or 'auto'} ({core.CURSOR_CONF})")
+    print(
+        f"override:   theme={conf_theme or 'Dusky (default)'} size={conf_size or 'auto'} "
+        f"({core.CURSOR_CONF})"
+    )
     if pal is not None:
         print(
-            f"palette:    accent={pal.accent} (outline) deep_accent={pal.deep_accent} (fill) "
-            f"background={pal.background} ({pal.origin})"
+            f"palette:    outline={pal.outline} fill={pal.deep_accent} "
+            f"watch_bg={pal.background} accent={pal.accent} ({pal.origin})"
         )
     else:
         print(f"palette:    ERROR ({pal_err})")
@@ -1079,7 +1113,9 @@ def do_status(source_name: str) -> int:
 
     if runtime_theme:
         drifted = core.check_persistent_layers(runtime_theme, want_size)
-        print(f"layers:     {'OK (all synced)' if not drifted else 'DRIFTED: ' + ', '.join(drifted)}")
+        print(
+            f"layers:     {'OK (all synced)' if not drifted else 'DRIFTED: ' + ', '.join(drifted)}"
+        )
 
     fp = read_fingerprint(active_slot) if active_slot else {}
     print(
@@ -1126,7 +1162,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         ("apply", "rebuild into alternate slot if stale, then apply"),
         ("restore", "revert every layer to the source theme"),
         ("pick", "interactive base/border color picker, then apply"),
-        ("reset-colors", "reset color overrides to follow matugen, then rebuild"),
+        ("reset-colors", "reset color overrides to follow matugen, then apply"),
         ("status", "print current state and layer drift, change nothing"),
         ("check", "verify installed slot and all layers (exit 1 if stale/drifted)"),
     ):
@@ -1140,7 +1176,7 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--theme",
         type=_theme_arg,
         default=None,
-        help="stock theme to apply as-is, no build (default: Dusky)",
+        help="theme to apply (persisted to cursor.conf; default: Dusky)",
     )
     p.add_argument(
         "--base",
@@ -1184,9 +1220,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     read_only = args.dry_run or args.action in ("status", "check")
-    setup_logging(args.quiet, args.verbose, log_file=not read_only)
+    core.setup_logging(args.quiet, args.verbose, log_file=not read_only)
     if not read_only:
-        _install_signal_handlers()
+        core.install_signal_handlers()
 
     source_name = (
         args.source
@@ -1203,14 +1239,12 @@ def main(argv: list[str] | None = None) -> int:
                 return do_status(source_name)
             case "check":
                 return do_check(source_name)
+            case "pick":
+                return do_pick(args, source_name)
             case "restore":
                 ctx = contextlib.nullcontext() if args.dry_run else core.exclusive_lock()
                 with ctx:
                     return do_restore(args, source_name)
-            case "pick":
-                ctx = contextlib.nullcontext() if args.dry_run else core.exclusive_lock()
-                with ctx:
-                    return do_pick(args, source_name)
             case "reset-colors":
                 ctx = contextlib.nullcontext() if args.dry_run else core.exclusive_lock()
                 with ctx:

@@ -47,92 +47,53 @@ log = logging.getLogger("dusky_cursor")
 
 
 # ---------------------------------------------------------------------------
-# Logging
-# ---------------------------------------------------------------------------
-
-
-class _TtyFormatter(logging.Formatter):
-    _CODES = {
-        logging.DEBUG: "34",
-        logging.INFO: "32",
-        logging.WARNING: "33",
-        logging.ERROR: "31",
-    }
-
-    def __init__(self, color: bool) -> None:
-        super().__init__()
-        self._color = color
-
-    def format(self, record: logging.LogRecord) -> str:
-        tag = f"[{record.levelname}]"
-        if self._color:
-            tag = f"\033[0;{self._CODES.get(record.levelno, '0')}m{tag}\033[0m"
-        return f"{tag} {record.getMessage()}"
-
-
-def setup_logging(quiet: bool, verbose: bool) -> None:
-    log.setLevel(logging.DEBUG)
-    if not log.handlers:
-        err = logging.StreamHandler(sys.stderr)
-        err.setLevel(logging.CRITICAL + 1 if quiet else logging.DEBUG if verbose else logging.INFO)
-        err.setFormatter(
-            _TtyFormatter(color=sys.stderr.isatty() and not os.environ.get("NO_COLOR"))
-        )
-        log.addHandler(err)
-
-
-# ---------------------------------------------------------------------------
 # Theme & size resolution
 # ---------------------------------------------------------------------------
 
 
-def _resolve_installed_theme(candidate: str) -> str:
-    """Resolve logical 'Dusky' to its live slot, falling back cleanly if migrating."""
-    resolved = core.resolve_runtime_theme(candidate)
-    if core.theme_is_valid_installed(resolved):
-        return resolved
-    if core.is_dusky_theme(candidate) and core.theme_is_valid_installed(core.LOGICAL_THEME):
-        return core.LOGICAL_THEME
-    return resolved
+def detect_theme(explicit: str | None, gs_theme: str | None) -> str:
+    """Detect the active runtime cursor theme (A/B slot or stock theme).
 
-
-def detect_theme(explicit: str | None) -> str:
-    """Detect the active runtime cursor theme (A/B slot or stock theme)."""
+    Precedence:
+      1. Explicit --theme / $CURSOR_THEME
+      2. Authoritative cursor.conf preference
+      3. Live gsettings (only if actually installed on disk, avoiding schema defaults)
+      4. Persisted Hyprland Lua configs (user override > shipped base)
+      5. Process environment fallback
+    """
     if explicit:
-        return _resolve_installed_theme(explicit.strip())
+        return core.resolve_runtime_theme(explicit.strip(), gs_theme=gs_theme)
 
-    # 1. Live gsettings (kept current by Hyprland cursor:sync_gsettings_theme).
-    if gs_theme := core.gsettings_get("cursor-theme"):
-        resolved = _resolve_installed_theme(gs_theme)
-        log.debug("theme %r (resolved %r) from gsettings", gs_theme, resolved)
-        return resolved
-
-    # 2. Authoritative cursor.conf preference.
     conf_theme, _ = core.load_conf_theme_size()
     if conf_theme:
-        resolved = _resolve_installed_theme(conf_theme)
+        resolved = core.resolve_runtime_theme(conf_theme, gs_theme=gs_theme)
         log.debug("theme %r (resolved %r) from %s", conf_theme, resolved, core.CURSOR_CONF)
         return resolved
 
-    # 3. Persisted Hyprland Lua configs (user override > shipped base).
+    if gs_theme:
+        resolved = core.resolve_runtime_theme(gs_theme, gs_theme=gs_theme)
+        if core.theme_is_valid_installed(resolved):
+            log.debug("theme %r (resolved %r) from gsettings", gs_theme, resolved)
+            return resolved
+        log.debug("ignoring uninstalled gsettings theme %r", gs_theme)
+
     for path in (core.USER_ENV_LUA, core.BASE_ENV_LUA):
         vals = core.lua_env_values(path)
         for key in ("HYPRCURSOR_THEME", "XCURSOR_THEME"):
             if val := vals.get(key):
-                resolved = _resolve_installed_theme(val)
+                resolved = core.resolve_runtime_theme(val, gs_theme=gs_theme)
                 log.debug("theme %r (resolved %r) from %s", val, resolved, path)
                 return resolved
 
-    # 4. Process environment fallback.
     for var in ("HYPRCURSOR_THEME", "XCURSOR_THEME"):
         val = os.environ.get(var, "").strip()
         if val:
-            resolved = _resolve_installed_theme(val)
+            resolved = core.resolve_runtime_theme(val, gs_theme=gs_theme)
             log.debug("theme %r (resolved %r) from $%s", val, resolved, var)
             return resolved
 
     raise RuntimeError(
-        "Could not detect cursor theme from gsettings, cursor.conf, "
+        "Could not detect cursor theme from cursor.conf, gsettings, "
         "Hyprland Lua config, or environment. Pass --theme <name>."
     )
 
@@ -162,36 +123,32 @@ def compute_target(
     lo: int,
     hi: int,
     native: list[int],
-) -> tuple[int, str]:
+    runtime_theme: str,
+    gs_theme: str | None,
+) -> tuple[int, str, int, int]:
+    """Compute target size snapped onto native sizes within [lo, hi].
+
+    Returns (target, reason, effective_lo, effective_hi).
+    """
+    bounded_native = [s for s in native if lo <= s <= hi]
+    eff_lo = bounded_native[0] if bounded_native else lo
+    eff_hi = bounded_native[-1] if bounded_native else hi
+
     def snap(raw: int, sign: int) -> int:
-        return max(lo, min(hi, core.snap_to_native(raw, sign, native)))
+        if bounded_native:
+            return core.snap_to_native(raw, sign, bounded_native)
+        return max(lo, min(hi, raw))
 
     if args.reset:
-        return snap(core.get_default_size(), 0), "reset"
+        default_size = core.get_default_size(theme=runtime_theme, gs_theme=gs_theme)
+        return snap(default_size, 0), "reset", eff_lo, eff_hi
     if args.set is not None:
-        return snap(args.set, 0), "set"
+        return snap(args.set, 0), "set", eff_lo, eff_hi
 
     direction = args.direction or ""
     if direction in ("+", "up", "increase"):
-        return snap(current + step, 1), "increase"
-    return snap(current - step, -1), "decrease"
-
-
-def confirm_size(expected: int) -> bool:
-    """Confirm gsettings reports the expected live size after apply."""
-    if not core.have("gsettings"):
-        return True
-    _, got = core.current_gsettings()
-    if got == expected:
-        return True
-    log.warning("Verification: gsettings reports %s, expected %d", got, expected)
-    return False
-
-
-def _cleanup_legacy_cache() -> None:
-    if core.LEGACY_SIZE_STATE.is_file():
-        with contextlib.suppress(OSError):
-            core.LEGACY_SIZE_STATE.unlink()
+        return snap(current + step, 1), "increase", eff_lo, eff_hi
+    return snap(current - step, -1), "decrease", eff_lo, eff_hi
 
 
 # ---------------------------------------------------------------------------
@@ -270,28 +227,49 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _apply_size(args: argparse.Namespace, explicit_theme: str | None) -> int:
-    runtime_theme = detect_theme(explicit_theme)
+    live_theme, live_size = core.current_gsettings()
+    runtime_theme = detect_theme(explicit_theme, gs_theme=live_theme)
+
+    if not core.theme_is_valid_installed(runtime_theme):
+        msg = f"Cursor theme {runtime_theme!r} is not installed or missing cursors/left_ptr"
+        log.error("%s", msg)
+        if not args.dry_run and not args.no_notify and not args.quiet:
+            core.notify("Cursor size", msg, "critical", NOTIFY_TAG, timeout_ms=2200)
+        return 1
+
     display_theme = core.logical_theme_name(runtime_theme)
-    current = core.detect_size(prefer_conf=False)
+    current = core.detect_size(
+        prefer_conf=not args.no_persist,
+        gs_size=live_size,
+        gs_theme=live_theme,
+        theme=runtime_theme,
+    )
     step, lo, hi = resolve_bounds(args)
-    native = core.theme_native_sizes(runtime_theme)
+    native = core.theme_native_sizes(runtime_theme, gs_theme=live_theme)
     if native:
         log.debug("theme %r native bitmap sizes: %s", runtime_theme, native)
 
-    target, reason = compute_target(args, current, step, lo, hi, native)
+    target, reason, eff_lo, eff_hi = compute_target(
+        args, current, step, lo, hi, native, runtime_theme, live_theme
+    )
 
     if args.dry_run:
         log.info("Cursor %s (dry-run): %dpx -> %dpx (%s)", reason, current, target, display_theme)
         print(target)
         return 0
 
-    if target == current:
-        # Even at the same size, repair any drifted persistent files (<1ms).
+    theme_matches_live = live_theme is None or live_theme == runtime_theme
+    size_matches_live = live_size is None or live_size == target
+
+    if target == current and theme_matches_live and size_matches_live:
+        # Even when already at target, repair any drifted persistent files (<1ms).
         if not args.no_persist:
             core.reconcile_persistent_layers(runtime_theme, target)
-            core.set_conf_key("SIZE", str(target))
-            _cleanup_legacy_cache()
-        edge = "maximum" if target >= hi else "minimum" if target <= lo else "current"
+            conf_updates = {"SIZE": str(target)}
+            if explicit_theme is not None:
+                conf_updates["THEME"] = display_theme
+            core.set_conf_values(conf_updates)
+        edge = "maximum" if target >= eff_hi else "minimum" if target <= eff_lo else "current"
         msg = f"Cursor already at {edge}: {current}px ({display_theme})"
         log.warning("%s", msg)
         if not args.no_notify and not args.quiet:
@@ -308,22 +286,26 @@ def _apply_size(args: argparse.Namespace, explicit_theme: str | None) -> int:
     )
 
     ok_compositor = core.apply_compositor(runtime_theme, target)
-    ok_gsettings = core.apply_gsettings(runtime_theme, target)
+    gs_hint = None if (core.in_hyprland() and ok_compositor) else (live_theme, live_size)
+    ok_gsettings = core.apply_gsettings(runtime_theme, target, current=gs_hint)
     ok_dbus = core.apply_dbus_env(runtime_theme, target)
 
     ok_persist = True
     if not args.no_persist:
         ok_layers = core.reconcile_persistent_layers(runtime_theme, target)
-        ok_conf = core.set_conf_key("SIZE", str(target))
+        conf_updates = {"SIZE": str(target)}
+        if explicit_theme is not None:
+            conf_updates["THEME"] = display_theme
+        ok_conf = core.set_conf_values(conf_updates)
         ok_persist = ok_layers and ok_conf
-        _cleanup_legacy_cache()
 
-    verified = confirm_size(target)
-    all_ok = ok_compositor and ok_gsettings and ok_dbus and ok_persist and verified
+    all_ok = ok_compositor and ok_gsettings and ok_dbus and ok_persist
 
     if not args.no_notify and not args.quiet:
         if all_ok:
-            core.notify("Cursor size", f"{display_theme} — {target}px", "low", NOTIFY_TAG, timeout_ms=1800)
+            core.notify(
+                "Cursor size", f"{display_theme} — {target}px", "low", NOTIFY_TAG, timeout_ms=1800
+            )
         else:
             core.notify(
                 "Cursor size",
@@ -343,7 +325,7 @@ def _apply_size(args: argparse.Namespace, explicit_theme: str | None) -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     verbose = args.verbose or os.environ.get("DEBUG") == "1"
-    setup_logging(args.quiet, verbose)
+    core.setup_logging(args.quiet, verbose, log_file=False, quiet_level=logging.CRITICAL + 1)
 
     if args.get and (args.direction or args.set is not None or args.reset):
         log.error("--get is exclusive (no direction/--set/--reset alongside).")
@@ -358,6 +340,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.get:
         print(core.detect_size(prefer_conf=False))
         return 0
+
+    if not args.dry_run:
+        core.install_signal_handlers()
 
     explicit_theme = args.theme or os.environ.get("CURSOR_THEME", "").strip() or None
 

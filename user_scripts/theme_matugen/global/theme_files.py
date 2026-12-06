@@ -1,27 +1,49 @@
 """Atomic publication and preservation of unrelated KDE configuration."""
 
-import os
-from pathlib import Path
-import tempfile
-import re
 import contextlib
 import fcntl
+import os
+import re
+import time
+from pathlib import Path
+
+
+def _xdg_dir(var: str) -> Path | None:
+    val = os.environ.get(var, "").strip()
+    return Path(val) if val.startswith("/") else None
 
 
 @contextlib.contextmanager
-def publication_lock(kind: str):
+def publication_lock(kind: str, timeout: float = 30.0):
     """Keep process locks in runtime storage, separate from deployed dotfiles."""
-    root = Path(os.environ.get("XDG_RUNTIME_DIR") or
-                os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    root = _xdg_dir("XDG_RUNTIME_DIR") or _xdg_dir("XDG_CACHE_HOME") or (Path.home() / ".cache")
     directory = root / "dusky-theme"
     directory.mkdir(parents=True, exist_ok=True)
-    with (directory / f"{kind}.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    lock_path = directory / f"{kind}.lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"lock {lock_path} held by another instance for >{timeout:.0f}s"
+                    ) from None
+                time.sleep(0.025)
         yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def atomic_symlink(path: Path, target: Path) -> bool:
     """Publish a portable, relative link; report whether its entry changed."""
+    import tempfile
+
     relative = os.path.relpath(target, path.parent)
     if path.is_symlink() and os.readlink(path) == relative:
         return False
@@ -34,6 +56,8 @@ def atomic_symlink(path: Path, target: Path) -> bool:
 
 
 def atomic_write(path: Path, content: str) -> None:
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:

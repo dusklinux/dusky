@@ -15,10 +15,10 @@ import logging
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -55,7 +55,6 @@ USER_ENV_LUA = CONFIG_HOME / "hypr" / "edit_here" / "source" / "environment_vari
 BASE_ENV_LUA = CONFIG_HOME / "hypr" / "source" / "environment_variables.lua"
 MATUGEN_ENV = CONFIG_HOME / "matugen" / "generated" / "dusky_cursor.env"
 MATUGEN_TUI_JSON = CONFIG_HOME / "matugen" / "generated" / "dusky_tui.json"
-LEGACY_SIZE_STATE = CACHE_HOME / "hypr-cursor-size"
 WORK_DIR = CACHE_HOME / "dusky-cursor"
 HOOK_LOG = WORK_DIR / "hook.log"
 LOCK_FILE = RUNTIME_DIR / "dusky-cursor.lock"
@@ -76,6 +75,7 @@ FINGERPRINT_NAME = ".dusky-fingerprint.json"
 DEFAULT_FALLBACK_SIZE = 20  # Native Bibata-Modern-Classic size (18 is not native)
 MAX_CURSOR_SIZE = 256
 LOCK_TIMEOUT_S = 30.0
+LOG_MAX_BYTES = 256 << 10
 
 XCUR_MAGIC = 0x72756358  # "Xcur" little-endian
 XCUR_IMAGE_TYPE = 0xFFFD0002
@@ -96,24 +96,92 @@ HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
 THEME_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}")
 ENV_LINE_RE = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)")
 INT_RE = re.compile(r"[0-9]{1,4}")
+_INI_HEADER_RE = re.compile(r"\s*(?:\[[^\]\r\n]+\])+\s*")
 
 _LUA_ENV_RE: dict[str, re.Pattern[str]] = {
     key: re.compile(
-        r"""(?:hl\.env|hl_env)\s*\(\s*(["'])"""
-        + key
-        + r"""\1\s*,\s*(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^()\n]*?)\s*\)"""
+        r"""(?:hl\.env|hl_env)\s*\(\s*(["'])""" + key + r"""\1\s*,\s*(?:"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^()\n]*?)\s*\)"""
     )
     for key in ENV_KEYS
 }
 
 _LUA_EXTRACT_RE: dict[str, re.Pattern[str]] = {
     key: re.compile(
-        r"""(?:hl\.env|hl_env)\s*\(\s*(["'])"""
-        + key
-        + r"""\1\s*,\s*["']?([^"'\n,)]+?)["']?\s*\)"""
+        r"""(?:hl\.env|hl_env)\s*\(\s*(["'])""" + key + r"""\1\s*,\s*["']?([^"'\n,)]+?)["']?\s*\)"""
     )
     for key in ENV_KEYS
 }
+
+_UNSET = object()
+
+# ---------------------------------------------------------------------------
+# Logging & signal handling
+# ---------------------------------------------------------------------------
+
+
+class _TtyFormatter(logging.Formatter):
+    _CODES = {
+        logging.DEBUG: "34",
+        logging.INFO: "32",
+        logging.WARNING: "33",
+        logging.ERROR: "31",
+    }
+
+    def __init__(self, color: bool) -> None:
+        super().__init__()
+        self._color = color
+
+    def format(self, record: logging.LogRecord) -> str:
+        tag = f"[{record.levelname}]"
+        if self._color:
+            tag = f"\033[0;{self._CODES.get(record.levelno, '0')}m{tag}\033[0m"
+        return f"{tag} {record.getMessage()}"
+
+
+def setup_logging(
+    quiet: bool,
+    verbose: bool,
+    *,
+    log_file: bool = False,
+    quiet_level: int = logging.ERROR,
+) -> None:
+    """Configure shared stderr + optional rotating hook.log logging."""
+    log.setLevel(logging.DEBUG)
+    if log.handlers:
+        return
+
+    err = logging.StreamHandler(sys.stderr)
+    err.setLevel(quiet_level if quiet else logging.DEBUG if verbose else logging.INFO)
+    err.setFormatter(
+        _TtyFormatter(color=sys.stderr.isatty() and not os.environ.get("NO_COLOR"))
+    )
+    log.addHandler(err)
+
+    if not log_file:
+        return
+    try:
+        WORK_DIR.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            if HOOK_LOG.is_file() and HOOK_LOG.stat().st_size >= LOG_MAX_BYTES:
+                HOOK_LOG.replace(HOOK_LOG.with_name(f"{HOOK_LOG.name}.1"))
+        fh = logging.FileHandler(HOOK_LOG, encoding="utf-8")
+        fh.setLevel(logging.DEBUG if verbose else logging.INFO)
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        log.addHandler(fh)
+    except OSError as e:
+        log.debug("hook.log unavailable: %s", e)
+
+
+def install_signal_handlers() -> None:
+    """Convert SIGTERM/SIGHUP into SystemExit so finally blocks clean up."""
+
+    def _handle(signum: int, _frame: object) -> None:
+        log.warning("Received signal %d; aborting cleanly", signum)
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, _handle)
+
 
 # ---------------------------------------------------------------------------
 # Process, I/O, locking, and notifications
@@ -140,6 +208,8 @@ def in_hyprland() -> bool:
 
 def atomic_write(path: Path, data: str | bytes) -> None:
     """POSIX atomic replace: temp file in same directory + fsync + os.replace."""
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = 0o644
     with contextlib.suppress(OSError):
@@ -378,7 +448,7 @@ def find_source_cursors(name: str) -> Path | None:
 
 
 def theme_is_valid_installed(name: str) -> bool:
-    """Verify a cursor theme actually exists on disk before calling hyprctl."""
+    """Verify a cursor theme actually exists on disk before mutating layers."""
     d = find_theme_dir(name)
     if d is None:
         return False
@@ -423,12 +493,12 @@ def discover_themes() -> list[str]:
     return ordered
 
 
-def theme_native_sizes(theme: str) -> list[int]:
+def theme_native_sizes(theme: str, gs_theme: str | None | object = _UNSET) -> list[int]:
     """Discrete bitmap sizes shipped by an XCursor theme (from left_ptr TOC).
 
     Returns [] for vector (hyprcursor) themes or when undetectable.
     """
-    resolved = resolve_runtime_theme(theme)
+    resolved = resolve_runtime_theme(theme, gs_theme=gs_theme)
     d = find_theme_dir(resolved)
     if d is None and is_dusky_theme(theme):
         d = find_theme_dir(DEFAULT_SOURCE_THEME)
@@ -490,7 +560,24 @@ def gsettings_get(key: str) -> str | None:
 
 
 def current_gsettings() -> tuple[str | None, int | None]:
-    return gsettings_get("cursor-theme"), as_size(gsettings_get("cursor-size"))
+    """Read cursor-theme and cursor-size from gsettings in a single fork."""
+    if not have("gsettings"):
+        return None, None
+    r = run(["gsettings", "list-recursively", GSETTINGS_SCHEMA], timeout=5.0)
+    if r.returncode != 0:
+        return None, None
+    theme: str | None = None
+    size: int | None = None
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) != 3 or parts[0] != GSETTINGS_SCHEMA:
+            continue
+        key, raw_val = parts[1], parts[2].strip().strip("'\"")
+        if key == "cursor-theme":
+            theme = raw_val or None
+        elif key == "cursor-size":
+            size = as_size(raw_val)
+    return theme, size
 
 
 def split_lua_code_comment(line: str) -> tuple[str, str]:
@@ -541,11 +628,11 @@ def default_index_inherits() -> str | None:
     return m.group(1).strip() if m else None
 
 
-def detect_active_slot() -> str | None:
+def detect_active_slot(gs_theme: str | None | object = _UNSET) -> str | None:
     """Identify the currently active valid Dusky A/B slot, if any."""
-    gs_theme = gsettings_get("cursor-theme")
-    if gs_theme in SLOT_SET and slot_is_valid(gs_theme):
-        return gs_theme
+    resolved_gs = gsettings_get("cursor-theme") if gs_theme is _UNSET else gs_theme
+    if isinstance(resolved_gs, str) and resolved_gs in SLOT_SET and slot_is_valid(resolved_gs):
+        return resolved_gs
 
     lua_vals = lua_env_values(USER_ENV_LUA)
     for key in ("HYPRCURSOR_THEME", "XCURSOR_THEME"):
@@ -572,61 +659,79 @@ def detect_active_slot() -> str | None:
     return max(valid_slots, key=_slot_mtime)
 
 
-def resolve_runtime_theme(theme: str) -> str:
+def resolve_runtime_theme(theme: str, gs_theme: str | None | object = _UNSET) -> str:
     """Map logical 'Dusky' to the active on-disk slot; pass stock themes through."""
     if theme in SLOT_SET:
         return theme
     if theme == LOGICAL_THEME:
-        return detect_active_slot() or SLOTS[0]
+        return detect_active_slot(gs_theme=gs_theme) or SLOTS[0]
     return theme
+
+
+def get_default_size(
+    theme: str | None = None,
+    gs_theme: str | None | object = _UNSET,
+) -> int:
+    """Reset target from shipped base Lua config, snapped to native bitmap sizes."""
+    base_vals = lua_env_values(BASE_ENV_LUA)
+    for key in ("HYPRCURSOR_SIZE", "XCURSOR_SIZE"):
+        if size := as_size(base_vals.get(key)):
+            native = theme_native_sizes(theme or DEFAULT_SOURCE_THEME, gs_theme=gs_theme)
+            return snap_to_native(size, 0, native) if native else size
+    return DEFAULT_FALLBACK_SIZE
 
 
 def detect_size(
     prefer_conf: bool = True,
     fallback: int = DEFAULT_FALLBACK_SIZE,
+    *,
+    gs_size: int | None | object = _UNSET,
+    gs_theme: str | None | object = _UNSET,
+    theme: str | None = None,
 ) -> int:
-    """Detect cursor size cleanly without split-brain conflicts.
+    """Detect cursor size cleanly without split-brain or schema-default hijacking.
 
-    prefer_conf=True  (dusky_cursor.py): cursor.conf > gsettings > Lua > env > legacy > base > fallback
-    prefer_conf=False (cursor_size.py) : gsettings > cursor.conf > Lua > env > legacy > base > fallback
+    prefer_conf=True : cursor.conf > USER_ENV_LUA > gsettings > env > snapped BASE_ENV_LUA > fallback
+    prefer_conf=False: gsettings > cursor.conf > USER_ENV_LUA > env > snapped BASE_ENV_LUA > fallback
     """
-    _, conf_size = load_conf_theme_size()
-    gs_size = as_size(gsettings_get("cursor-size"))
+    conf_theme, conf_size = load_conf_theme_size()
+    if prefer_conf and conf_size is not None:
+        return conf_size
 
-    primary = (conf_size, gs_size) if prefer_conf else (gs_size, conf_size)
-    for size in primary:
-        if size is not None:
+    eff_theme = theme or conf_theme or DEFAULT_SOURCE_THEME
+
+    if not prefer_conf:
+        resolved_gs = (
+            as_size(gsettings_get("cursor-size")) if gs_size is _UNSET else gs_size
+        )
+        if isinstance(resolved_gs, int):
+            return resolved_gs
+        if conf_size is not None:
+            return conf_size
+
+    user_vals = lua_env_values(USER_ENV_LUA)
+    for key in ("HYPRCURSOR_SIZE", "XCURSOR_SIZE"):
+        if size := as_size(user_vals.get(key)):
             return size
 
-    for path in (USER_ENV_LUA,):
-        vals = lua_env_values(path)
-        for key in ("HYPRCURSOR_SIZE", "XCURSOR_SIZE"):
-            if size := as_size(vals.get(key)):
-                return size
+    if prefer_conf:
+        resolved_gs = (
+            as_size(gsettings_get("cursor-size")) if gs_size is _UNSET else gs_size
+        )
+        if isinstance(resolved_gs, int):
+            return resolved_gs
 
     for var in ("HYPRCURSOR_SIZE", "XCURSOR_SIZE"):
         if size := as_size(os.environ.get(var, "").strip()):
             return size
 
-    with contextlib.suppress(OSError):
-        if size := as_size(LEGACY_SIZE_STATE.read_text(encoding="utf-8").strip()):
-            return size
-
     base_vals = lua_env_values(BASE_ENV_LUA)
     for key in ("HYPRCURSOR_SIZE", "XCURSOR_SIZE"):
         if size := as_size(base_vals.get(key)):
-            return size
+            native = theme_native_sizes(eff_theme, gs_theme=gs_theme)
+            return snap_to_native(size, 0, native) if native else size
 
     return fallback
-
-
-def get_default_size() -> int:
-    """Reset target from shipped base Lua config (snapped upward by caller)."""
-    base_vals = lua_env_values(BASE_ENV_LUA)
-    for key in ("HYPRCURSOR_SIZE", "XCURSOR_SIZE"):
-        if size := as_size(base_vals.get(key)):
-            return size
-    return DEFAULT_FALLBACK_SIZE
 
 
 # ---------------------------------------------------------------------------
@@ -636,42 +741,44 @@ def get_default_size() -> int:
 
 def apply_compositor(theme: str, size: int) -> bool:
     """Apply live cursor via hyprctl setcursor without any size nudge."""
+    if not in_hyprland():
+        log.debug("Not inside a Hyprland session; skipping compositor layer")
+        return True
     if not theme_is_valid_installed(theme):
         log.error("Cursor theme %r is not installed or missing cursors/left_ptr", theme)
         return False
     if not have("hyprctl"):
-        if in_hyprland():
-            log.error("hyprctl not found inside a Hyprland session")
-            return False
-        log.warning("hyprctl not found; skipping compositor layer")
-        return True
+        log.error("hyprctl not found inside a Hyprland session")
+        return False
 
     r = run(["hyprctl", "setcursor", theme, str(size)], timeout=10.0)
     out = r.stdout.strip()
     err = r.stderr.strip()
-    ok = r.returncode == 0 and out == "ok"
-    if not ok:
-        log.log(
-            logging.ERROR if in_hyprland() else logging.WARNING,
+    if r.returncode != 0 or out != "ok":
+        log.error(
             "hyprctl setcursor %s %d failed (rc=%d): %s",
             theme,
             size,
             r.returncode,
             (out or err)[:200],
         )
-        return not in_hyprland()
+        return False
 
     log.info("Compositor cursor -> %r @ %dpx", theme, size)
     return True
 
 
-def apply_gsettings(theme: str, size: int) -> bool:
+def apply_gsettings(
+    theme: str,
+    size: int,
+    current: tuple[str | None, int | None] | None = None,
+) -> bool:
     """Ensure gsettings matches (theme, size), skipping redundant writes."""
     if not have("gsettings"):
         log.warning("gsettings not found; skipping GTK/desktop cursor sync")
         return False
 
-    cur_theme, cur_size = current_gsettings()
+    cur_theme, cur_size = current_gsettings() if current is None else current
     ok = True
     if cur_size != size:
         r = run(["gsettings", "set", GSETTINGS_SCHEMA, "cursor-size", str(size)], timeout=5.0)
@@ -753,7 +860,7 @@ def persist_lua_env(theme: str, size: int) -> bool:
 
 
 def update_default_index(theme: str) -> bool:
-    """Point icons/default/index.theme at theme (rewrite only Inherits=)."""
+    """Point icons/default/index.theme at theme, ensuring [Icon Theme] exists."""
     try:
         current = (
             DEFAULT_INDEX_THEME.read_text(encoding="utf-8")
@@ -763,7 +870,7 @@ def update_default_index(theme: str) -> bool:
     except OSError:
         current = ""
 
-    if not current.strip():
+    if not re.search(r"(?m)^\s*\[Icon Theme\]\s*$", current):
         text = f"[Icon Theme]\nName=Default\nComment=Default Cursor Theme\nInherits={theme}\n"
     else:
         text, n = re.subn(r"(?m)^\s*Inherits\s*=.*$", f"Inherits={theme}", current, count=1)
@@ -807,6 +914,23 @@ def update_gtk_settings(theme: str, size: int) -> bool:
         return ok
 
 
+def _read_ini_section(text: str, target_section: str) -> dict[str, str]:
+    """Extract key=value pairs strictly within a single simple INI section."""
+    group: str | None = None
+    out: dict[str, str] = {}
+    for line in text.splitlines():
+        if _INI_HEADER_RE.fullmatch(line):
+            header = line.strip()
+            group = header[1:-1] if header.count("[") == 1 else None
+            continue
+        if group != target_section or line.lstrip().startswith(("#", ";")):
+            continue
+        key, eq, val = line.partition("=")
+        if eq:
+            out[key.strip()] = val.strip()
+    return out
+
+
 def reconcile_persistent_layers(theme: str, size: int) -> bool:
     """Repair any drifted persistent config files (<1ms when already synced)."""
     ok_lua = persist_lua_env(theme, size)
@@ -840,18 +964,33 @@ def check_persistent_layers(theme: str, size: int) -> list[str]:
         except OSError:
             drifted.append(f"{name}/settings.ini")
             continue
-        t_m = re.search(r"(?m)^\s*gtk-cursor-theme-name\s*=\s*(.+?)\s*$", text)
-        s_m = re.search(r"(?m)^\s*gtk-cursor-theme-size\s*=\s*(.+?)\s*$", text)
-        if not t_m or t_m.group(1) != theme or not s_m or s_m.group(1) != size_s:
+        sec = _read_ini_section(text, "Settings")
+        if (
+            sec.get("gtk-cursor-theme-name") != theme
+            or sec.get("gtk-cursor-theme-size") != size_s
+        ):
             drifted.append(f"{name}/settings.ini")
 
     return drifted
 
 
-def apply_all(theme: str, size: int, persist: bool = True) -> bool:
-    """Apply live compositor/gsettings/dbus layers and optional persistent layers."""
+def apply_all(
+    theme: str,
+    size: int,
+    persist: bool = True,
+    *,
+    current_gs: tuple[str | None, int | None] | None = None,
+) -> bool:
+    """Validate theme, then apply live compositor/gsettings/dbus and persistent layers."""
+    if not theme_is_valid_installed(theme):
+        log.error("Cursor theme %r is not installed or missing cursors/left_ptr", theme)
+        return False
+
     ok_comp = apply_compositor(theme, size)
-    ok_gs = apply_gsettings(theme, size)
+    # Hyprland sync_gsettings_theme updates gsettings synchronously during setcursor;
+    # re-read once post-compositor so apply_gsettings skips redundant writes.
+    gs_hint = None if (in_hyprland() and ok_comp) else current_gs
+    ok_gs = apply_gsettings(theme, size, current=gs_hint)
     ok_dbus = apply_dbus_env(theme, size)
     ok_persist = reconcile_persistent_layers(theme, size) if persist else True
     return ok_comp and ok_gs and ok_dbus and ok_persist
