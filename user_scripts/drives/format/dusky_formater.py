@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 """Interactive and automated block-device formatter for the Dusky Linux ISO."""
 
-import os
-import sys
-import subprocess
-import json
-import shlex
-import uuid
-import shutil
 import argparse
-import re
-import signal
 from decimal import Decimal
+import json
+import os
 from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
 from typing import Any, TypedDict
+import uuid
 
 # ==============================================================================
 # 1. ARCHITECTURAL TYPE DEFINITIONS
@@ -30,11 +31,13 @@ class FormatPlan(TypedDict):
     passphrase: str | None
     non_interactive: bool
 
+
 class ExecutionStep(TypedDict):
     action: str
     desc: str
     cmd: list[str]
     input_data: str | None
+
 
 # ==============================================================================
 # 2. CLI ARGUMENT PARSING & HELP / MANUAL DISPLAY (NO ROOT REQUIRED)
@@ -71,12 +74,14 @@ Examples:
 """
 
 SUPPORTED_FS = ["btrfs", "ext4", "f2fs", "exfat", "xfs", "fat32", "ntfs", "bcachefs", "nilfs2", "ext2", "ext3"]
+PROTECTED_MOUNTPOINTS = frozenset({"/", "/usr", "/run/archiso"})
+
 
 def parse_cli_args() -> tuple[argparse.Namespace, bool]:
     parser = argparse.ArgumentParser(
         description="Dusky Formatter - Linux Storage Utility",
         formatter_class=argparse.RawTextHelpFormatter,
-        add_help=False
+        add_help=False,
     )
 
     parser.add_argument("-h", "--help", action="store_true", help="Show this help message and exit.")
@@ -88,7 +93,7 @@ def parse_cli_args() -> tuple[argparse.Namespace, bool]:
     parser.add_argument("--part-size", type=str, default="100%", help="Partition size allocation (e.g., 50%% to reserve 50%% as unallocated space)")
     parser.add_argument("-e", "--encrypt", action="store_true", help="Encrypt volume with LUKS2")
     parser.add_argument("--passphrase", type=str, help="LUKS2 passphrase for automated non-interactive format")
-    parser.add_argument("--csum", choices=["crc32c", "xxhash", "sha256", "blake2"], default="blake2", help="BTRFS checksum algorithm")
+    parser.add_argument("--csum", choices=["crc32c", "xxhash", "sha256", "blake2"], default="xxhash", help="BTRFS checksum algorithm (default: xxhash)")
     parser.add_argument("-y", "--yes", "--non-interactive", dest="non_interactive", action="store_true", help="Execute without interactive confirmation")
 
     args = parser.parse_args()
@@ -113,8 +118,11 @@ def parse_cli_args() -> tuple[argparse.Namespace, bool]:
     is_cli_mode = bool(args.device)
     return args, is_cli_mode
 
+
 def ensure_root_privileges() -> None:
     if os.geteuid() != 0:
+        if not shutil.which("sudo"):
+            raise PermissionError("Root privileges are required and 'sudo' was not found in PATH")
         sys.stdout.flush()
         sys.stderr.flush()
         argv = [os.path.abspath(sys.argv[0]), *sys.argv[1:]]
@@ -123,11 +131,11 @@ def ensure_root_privileges() -> None:
 
 try:
     from rich.console import Console
-    from rich.table import Table
-    from rich.prompt import Prompt, Confirm
-    from rich.panel import Panel
-    from rich.syntax import Syntax
     from rich.markup import escape
+    from rich.panel import Panel
+    from rich.prompt import Confirm, Prompt
+    from rich.syntax import Syntax
+    from rich.table import Table
 except ImportError:
     # Help and manual remain available without Rich or root privileges.
     if __name__ == "__main__":
@@ -137,25 +145,117 @@ except ImportError:
 console = Console()
 
 FS_TOOLS = {
-    "xfs": "mkfs.xfs", "btrfs": "mkfs.btrfs", "ext4": "mkfs.ext4",
-    "ext3": "mkfs.ext3", "ext2": "mkfs.ext2", "f2fs": "mkfs.f2fs",
-    "exfat": "mkfs.exfat", "fat32": "mkfs.fat", "ntfs": "mkfs.ntfs",
-    "bcachefs": "bcachefs", "nilfs2": "mkfs.nilfs2",
+    "xfs": "mkfs.xfs",
+    "btrfs": "mkfs.btrfs",
+    "ext4": "mkfs.ext4",
+    "ext3": "mkfs.ext3",
+    "ext2": "mkfs.ext2",
+    "f2fs": "mkfs.f2fs",
+    "exfat": "mkfs.exfat",
+    "fat32": "mkfs.fat",
+    "ntfs": "mkfs.ntfs",
+    "bcachefs": "bcachefs",
+    "nilfs2": "mkfs.nilfs2",
 }
 
+
+# ==============================================================================
+# 3. VALIDATION & TOPOLOGY INVARIANTS
+# ==============================================================================
 
 def ensure_fs_tool(fs_type: str) -> None:
     if not shutil.which(FS_TOOLS[fs_type]):
         raise ValueError(f"Missing required tool: {FS_TOOLS[fs_type]}. Install it first.")
 
 
-def validate_plan(plan: FormatPlan) -> None:
-    """Validate all user input and dependencies before touching the device."""
-    node = find_device_node(get_block_devices(), plan["device"])
-    if node is None or not Path(plan["device"]).is_block_device():
+def loop_partscan_enabled(dev_path: str) -> bool:
+    block_sysfs = sysfs_block(dev_path)
+    if block_sysfs is None:
+        return False
+    partscan_file = block_sysfs / "loop" / "partscan"
+    try:
+        return partscan_file.is_file() and partscan_file.read_text(encoding="ascii").strip() == "1"
+    except OSError:
+        return False
+
+
+def validate_holders(dev: dict[str, Any]) -> None:
+    """Allow partitions only directly under disks/loops and crypt under disks/loops/partitions."""
+    parent_type = get_val(dev, "type")
+    for child in get_val(dev, "children", []):
+        kind = get_val(child, "type")
+        path = get_val(child, "path", "unknown")
+        if kind == "part":
+            if parent_type not in ("disk", "loop"):
+                raise ValueError(f"Detach active nested partition {path} under {parent_type} device first")
+        elif kind == "crypt":
+            if parent_type not in ("disk", "loop", "part"):
+                raise ValueError(f"Detach active encrypted device {path} under {parent_type} device first")
+            if not shutil.which("cryptsetup"):
+                raise ValueError("cryptsetup is required to close active encrypted children")
+        else:
+            raise ValueError(f"Detach active {kind} device {path} first")
+        validate_holders(child)
+
+
+def validate_target_device(node: dict[str, Any] | None, dev_path: str) -> None:
+    if node is None or not Path(dev_path).is_block_device():
         raise ValueError("Target must be an existing block device")
     if get_val(node, "ro", False) or get_val(node, "type") == "rom":
         raise ValueError("Cannot format a read-only device")
+    validate_holders(node)
+    for _path, mountpoint in get_all_mountpoints(node):
+        if is_protected_mountpoint(mountpoint):
+            raise ValueError(f"Refusing to unmount protected system mountpoint '{mountpoint}' on {dev_path}")
+
+
+def validate_label(fs_type: str, label: str) -> None:
+    if any(ord(c) < 32 or ord(c) == 127 for c in label):
+        raise ValueError("Volume labels cannot contain control characters")
+    utf8_limits = {
+        "ext2": 16,
+        "ext3": 16,
+        "ext4": 16,
+        "xfs": 12,
+        "btrfs": 255,
+        "nilfs2": 80,
+        "bcachefs": 32,
+    }
+    utf8_limit = utf8_limits.get(fs_type)
+    if utf8_limit and len(label.encode("utf-8")) > utf8_limit:
+        raise ValueError(f"{fs_type} labels must fit in {utf8_limit} UTF-8 bytes")
+    if fs_type == "xfs" and " " in label:
+        raise ValueError("xfs labels cannot contain spaces")
+    utf16_limits = {
+        "exfat": (11, 22),
+        "f2fs": (512, 1024),
+        "ntfs": (128, 256),
+    }
+    if fs_type in utf16_limits:
+        code_units, byte_limit = utf16_limits[fs_type]
+        if len(label.encode("utf-16-le")) > byte_limit:
+            raise ValueError(f"{fs_type} labels must fit in {code_units} UTF-16 code units")
+    if fs_type == "fat32":
+        if not label.isascii() or len(label) > 11 or any(c in '*?.,;:/\\|+=<>[]"' for c in label):
+            raise ValueError("FAT labels must be at most 11 ASCII characters without reserved punctuation")
+
+
+def validate_plan(plan: FormatPlan, devices: list[dict[str, Any]]) -> None:
+    """Validate all user input, device topology, and dependencies before touching the device."""
+    node = find_device_node(devices, plan["device"])
+    validate_target_device(node, plan["device"])
+    assert node is not None
+
+    dev_type = get_val(node, "type")
+    if plan["partition_table"] != "none":
+        if dev_type not in ("disk", "loop") or plan["device"].startswith("/dev/zram"):
+            raise ValueError("Partition tables require a whole disk or loop device")
+        if dev_type == "loop" and not loop_partscan_enabled(plan["device"]):
+            raise ValueError(
+                f"Loop device {plan['device']} does not have partition scanning enabled; "
+                "reattach it with 'losetup -P' or use '--partition none'"
+            )
+
     ensure_fs_tool(plan["fs_type"])
     required = ["lsblk", "wipefs", "udevadm", "umount", "swapoff", "blockdev"]
     if plan["partition_table"] != "none":
@@ -167,20 +267,9 @@ def validate_plan(plan: FormatPlan) -> None:
     for binary in required:
         if not shutil.which(binary):
             raise ValueError(f"Missing required tool: {binary}")
-    label = plan["label"]
-    if any(ord(c) < 32 or ord(c) == 127 for c in label):
-        raise ValueError("Volume labels cannot contain control characters")
-    limits = {"ext2": 16, "ext3": 16, "ext4": 16, "xfs": 12,
-              "btrfs": 255, "nilfs2": 80, "bcachefs": 32}
-    limit = limits.get(plan["fs_type"])
-    if limit and len(label.encode("utf-8")) > limit:
-        raise ValueError(f"{plan['fs_type']} labels must fit in {limit} UTF-8 bytes")
-    if plan["fs_type"] == "exfat" and len(label.encode("utf-16-le")) > 30:
-        raise ValueError("exFAT labels must fit in 15 UTF-16 code units")
-    if plan["fs_type"] == "fat32":
-        if not label.isascii() or len(label) > 11 or any(c in '*?.,;:/\\|+=<>[]"' for c in label):
-            raise ValueError("FAT labels must be at most 11 ASCII characters without reserved punctuation")
-        plan["label"] = label.upper()
+
+    validate_label(plan["fs_type"], plan["label"])
+
     size = plan["partition_size"]
     if plan["partition_table"] == "none":
         if size != "100%":
@@ -209,6 +298,29 @@ def sysfs_block(dev_path: str) -> Path | None:
     except OSError:
         return None
 
+
+def _sysfs_is_rotational(node: Path, visited: set[str]) -> bool:
+    name = node.name
+    if name in visited:
+        return False
+    visited.add(name)
+    try:
+        real = node.resolve()
+        slaves_dir = real / "slaves"
+        slaves = list(slaves_dir.iterdir()) if slaves_dir.is_dir() else []
+        if slaves:
+            return any(
+                _sysfs_is_rotational(Path("/sys/class/block") / slave.name, visited)
+                for slave in slaves
+            )
+        for cand in (real / "queue" / "rotational", real.parent / "queue" / "rotational"):
+            if cand.is_file():
+                return cand.read_text(encoding="ascii").strip() == "1"
+    except (OSError, ValueError):
+        pass
+    return False
+
+
 def is_rotational(dev_path: str) -> bool:
     """Check if the device, its parent disk, or underlying slaves are rotational HDD."""
     if not dev_path or dev_path == "N/A":
@@ -216,17 +328,24 @@ def is_rotational(dev_path: str) -> bool:
     node = sysfs_block(dev_path)
     if node is None:
         return False
-    try:
-        real = node.resolve()
-        slaves = list((real / "slaves").iterdir()) if (real / "slaves").is_dir() else []
-        if slaves:
-            return any(is_rotational(str(Path("/dev") / slave.name)) for slave in slaves)
-        for cand in (real / "queue" / "rotational", real.parent / "queue" / "rotational"):
-            if cand.is_file():
-                return cand.read_text().strip() == "1"
-    except (OSError, ValueError):
-        pass
-    return False
+    return _sysfs_is_rotational(node, set())
+
+
+def classify_media(path: str, dev_type: str) -> str:
+    node = sysfs_block(path)
+    block_name = node.name if node is not None else Path(path).name
+    if dev_type in ("crypt", "dm", "lvm") or block_name.startswith("dm-"):
+        return "Mapped"
+    if dev_type == "loop" or block_name.startswith("loop"):
+        return "Loop"
+    if block_name.startswith("zram"):
+        return "ZRAM"
+    if is_rotational(path):
+        return "HDD"
+    if block_name.startswith("nvme"):
+        return "NVMe"
+    return "SSD/Flash"
+
 
 def get_mount_options() -> dict[str, dict[str, str]]:
     cmd = ["findmnt", "-A", "-l", "--json", "-o", "TARGET,FSTYPE,OPTIONS"]
@@ -240,11 +359,12 @@ def get_mount_options() -> dict[str, dict[str, str]]:
                 if target:
                     mounts[target] = {
                         "fstype": get_val(fs, "fstype", "unknown"),
-                        "flags": get_val(fs, "options", "unknown")
+                        "flags": get_val(fs, "options", "unknown"),
                     }
     except (subprocess.CalledProcessError, json.JSONDecodeError):
         console.print("[bold yellow]Warning:[/] Could not parse findmnt output.")
     return mounts
+
 
 def get_block_devices() -> list[dict[str, Any]]:
     cmd = ["lsblk", "--json", "--tree", "-o", "NAME,PATH,MODEL,TYPE,SIZE,FSTYPE,LABEL,MOUNTPOINTS,RO"]
@@ -256,6 +376,7 @@ def get_block_devices() -> list[dict[str, Any]]:
         console.print("[bold red]Critical Error:[/] Failed to parse lsblk output. Is util-linux functioning?")
         sys.exit(1)
 
+
 def get_all_paths(devices: list[dict[str, Any]]) -> list[str]:
     paths: list[str] = []
     for dev in devices:
@@ -265,6 +386,7 @@ def get_all_paths(devices: list[dict[str, Any]]) -> list[str]:
         if "children" in dev:
             paths.extend(get_all_paths(get_val(dev, "children", [])))
     return paths
+
 
 def get_all_mountpoints(device_node: dict[str, Any] | None) -> list[tuple[str, str]]:
     if not device_node:
@@ -282,17 +404,36 @@ def get_all_mountpoints(device_node: dict[str, Any] | None) -> list[tuple[str, s
         mounts.extend(get_all_mountpoints(child))
     return mounts
 
+
 def get_all_mappings(device_node: dict[str, Any] | None) -> list[str]:
     if not device_node:
         return []
     mappings: list[str] = []
     for child in get_val(device_node, "children", []):
-        if get_val(child, "type") in ["crypt", "dm", "lvm"]:
+        if get_val(child, "type") in ("crypt", "dm", "lvm"):
             path = get_val(child, "path")
             if path:
                 mappings.append(path)
         mappings.extend(get_all_mappings(child))
     return mappings
+
+
+def get_dm_name(dev: dict[str, Any]) -> str:
+    node = sysfs_block(get_val(dev, "path"))
+    if node is not None:
+        dm_name_file = node / "dm" / "name"
+        try:
+            if dm_name_file.is_file():
+                name = dm_name_file.read_text(encoding="utf-8").strip()
+                if name:
+                    return name
+        except OSError:
+            pass
+    name = get_val(dev, "name")
+    if name:
+        return name
+    return Path(get_val(dev, "path")).name
+
 
 def is_mounted_recursively(device_node: dict[str, Any] | None) -> bool:
     if not device_node:
@@ -305,15 +446,19 @@ def is_mounted_recursively(device_node: dict[str, Any] | None) -> bool:
             return True
     return False
 
+
 def find_device_node(devices: list[dict[str, Any]], target_path: str) -> dict[str, Any] | None:
+    resolved_target = os.path.realpath(target_path)
     for dev in devices:
-        if os.path.realpath(get_val(dev, "path")) == os.path.realpath(target_path):
+        dev_path = get_val(dev, "path")
+        if dev_path and os.path.realpath(dev_path) == resolved_target:
             return dev
         if "children" in dev:
             found = find_device_node(get_val(dev, "children", []), target_path)
             if found:
                 return found
     return None
+
 
 def display_device_tree(devices: list[dict[str, Any]], table: Table, mount_data: dict[str, dict[str, str]], level: int = 0) -> None:
     for dev in devices:
@@ -327,13 +472,13 @@ def display_device_tree(devices: list[dict[str, Any]], table: Table, mount_data:
         dev_type = get_val(dev, "type", "").strip()
         label = escape(get_val(dev, "label", "").strip())
 
-        rot_desc = "HDD" if is_rotational(path) else ("NVMe" if "nvme" in path else "SSD/Flash")
+        media_desc = classify_media(path, dev_type)
         if label:
-            identity_str = f"[green]{label}[/]\n[dim]({dev_type} • {rot_desc})[/]"
+            identity_str = f"[green]{label}[/]\n[dim]({dev_type} • {media_desc})[/]"
         elif model:
-            identity_str = f"[yellow]{model}[/]\n[dim]({dev_type} • {rot_desc})[/]"
+            identity_str = f"[yellow]{model}[/]\n[dim]({dev_type} • {media_desc})[/]"
         else:
-            identity_str = f"[dim]({dev_type} • {rot_desc})[/]"
+            identity_str = f"[dim]({dev_type} • {media_desc})[/]"
 
         size = get_val(dev, "size", "N/A")
         fstype = get_val(dev, "fstype") or "[dim]Raw[/]"
@@ -363,44 +508,112 @@ def display_device_tree(devices: list[dict[str, Any]], table: Table, mount_data:
         if "children" in dev:
             display_device_tree(get_val(dev, "children", []), table, mount_data, level + 1)
 
+
+def is_protected_mountpoint(mountpoint: str) -> bool:
+    return mountpoint in PROTECTED_MOUNTPOINTS or mountpoint.startswith("/run/archiso/")
+
+
+def close_luks_mapper(mapper_name: str, *, settle_first: bool = True, retries: int = 5) -> None:
+    if settle_first:
+        subprocess.run(["udevadm", "settle", "--timeout=10"], capture_output=True, check=False)
+    last_exc: subprocess.CalledProcessError | None = None
+    for attempt in range(retries):
+        try:
+            subprocess.run(
+                ["cryptsetup", "close", mapper_name],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            return
+        except subprocess.CalledProcessError as exc:
+            last_exc = exc
+            if not Path(f"/dev/mapper/{mapper_name}").is_block_device():
+                return
+            if attempt + 1 < retries:
+                subprocess.run(["udevadm", "settle", "--timeout=10"], capture_output=True, check=False)
+                time.sleep(0.25 * (attempt + 1))
+    assert last_exc is not None
+    raise last_exc
+
+
+def verify_exclusive_access(paths: list[str]) -> None:
+    """Confirm no kernel holder (e.g., secondary multi-device FS member or VM) holds O_EXCL."""
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_EXCL | os.O_NONBLOCK)
+        except OSError as exc:
+            raise ValueError(
+                f"Device {path} is busy or held exclusively by the kernel "
+                f"(e.g., active multi-device filesystem or VM): {exc.strerror or exc}"
+            ) from exc
+        else:
+            os.close(fd)
+
+
 def unmount_device_locks(target_device: str, current_devices: list[dict[str, Any]]) -> None:
-    """Detach normally; lazy unmount and forced mapper removal leave live I/O."""
+    """Detach mounts and crypt children cleanly, then verify exclusive access."""
     node = find_device_node(current_devices, target_device)
     if node is None:
         raise ValueError(f"Device disappeared: {target_device}")
+
+    validate_holders(node)
+
+    mounts = get_all_mountpoints(node)
+    for _path, mountpoint in mounts:
+        if is_protected_mountpoint(mountpoint):
+            raise ValueError(f"Refusing to unmount protected system mountpoint '{mountpoint}' on {target_device}")
+
+    for path, mountpoint in sorted(mounts, key=lambda item: len(item[1]), reverse=True):
+        cmd = ["swapoff", path] if mountpoint == "[SWAP]" else ["umount", "--", mountpoint]
+        subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=True)
 
     def close_children(dev: dict[str, Any]) -> None:
         for child in get_val(dev, "children", []):
             close_children(child)
             kind = get_val(child, "type")
             if kind == "crypt":
-                subprocess.run(["cryptsetup", "close", get_val(child, "path")], check=True)
+                close_luks_mapper(get_dm_name(child), settle_first=True)
             elif kind != "part":
                 raise ValueError(f"Detach active {kind} device {get_val(child, 'path')} first")
 
-    # Reject unsupported holders before unmounting anything.
-    def check_children(dev: dict[str, Any]) -> None:
-        for child in get_val(dev, "children", []):
-            if get_val(child, "type") not in ("part", "crypt"):
-                raise ValueError(f"Detach active {get_val(child, 'type')} device {get_val(child, 'path')} first")
-            if get_val(child, "type") == "crypt" and not shutil.which("cryptsetup"):
-                raise ValueError("cryptsetup is required to close active encrypted children")
-            check_children(child)
-
-    check_children(node)
-    mounts = set(get_all_mountpoints(node))
-    for path, mountpoint in sorted(mounts, key=lambda item: len(item[1]), reverse=True):
-        cmd = ["swapoff", path] if mountpoint == "[SWAP]" else ["umount", "--", mountpoint]
-        subprocess.run(cmd, check=True)
     close_children(node)
-    subprocess.run(["udevadm", "settle", "--timeout=10"], check=True)
+    subprocess.run(["udevadm", "settle", "--timeout=10"], capture_output=True, text=True, check=True)
+
     refreshed = find_device_node(get_block_devices(), target_device)
     if refreshed is None or get_all_mountpoints(refreshed) or get_all_mappings(refreshed):
         raise ValueError("Device disappeared or still has active mounts/mappings")
-    for path in get_all_paths([refreshed]):
+
+    subtree_paths = get_all_paths([refreshed])
+    for path in subtree_paths:
         node_path = sysfs_block(path)
-        if node_path is None or any((node_path / "holders").iterdir()):
+        if node_path is None or ((node_path / "holders").is_dir() and any((node_path / "holders").iterdir())):
             raise ValueError(f"Cannot verify that {path} is free of active holders")
+
+    verify_exclusive_access(subtree_paths)
+
+
+def print_destructive_summary(device: str, devices: list[dict[str, Any]]) -> None:
+    node = find_device_node(devices, device)
+    if node is None:
+        return
+    mounts = get_all_mountpoints(node)
+    mappings = get_all_mappings(node)
+    parts = [get_val(c, "path") for c in get_val(node, "children", []) if get_val(c, "type") == "part"]
+    if mounts:
+        console.print("\n[bold yellow]Active mounts/swap to detach:[/]")
+        for path, mp in mounts:
+            console.print(f"  • {path} -> {mp}", markup=False)
+    if mappings:
+        console.print("\n[bold yellow]Active encrypted mappings to close:[/]")
+        for mp in mappings:
+            console.print(f"  • {mp}", markup=False)
+    if parts:
+        console.print("\n[bold yellow]Existing partitions to wipe:[/]")
+        for part in parts:
+            console.print(f"  • {part}", markup=False)
+
 
 # ==============================================================================
 # 5. SETUP PIPELINE (INTERACTIVE & NON-INTERACTIVE)
@@ -409,43 +622,36 @@ def unmount_device_locks(target_device: str, current_devices: list[dict[str, Any
 def generate_mapper_name() -> str:
     return f"dusky_luks_{uuid.uuid4().hex}"
 
-def build_plan_from_cli(args: argparse.Namespace) -> FormatPlan:
-    args.device = os.path.realpath(args.device)
-    current_devices = get_block_devices()
-    if find_device_node(current_devices, args.device) is None:
-        console.print(f"[bold red]Error:[/] Selected device '{args.device}' not found in system block device tree.")
-        sys.exit(1)
+
+def build_plan_from_cli(args: argparse.Namespace, devices: list[dict[str, Any]]) -> FormatPlan:
+    target_device = os.path.realpath(args.device.strip())
+    if find_device_node(devices, target_device) is None:
+        raise ValueError(f"Selected device '{target_device}' not found in system block device tree")
 
     if args.encrypt and not args.passphrase:
-        console.print("[bold red]Error:[/] '--encrypt' requires '--passphrase' in CLI mode.")
-        sys.exit(1)
+        raise ValueError("'--encrypt' requires '--passphrase' in CLI mode")
 
     label = args.label or ""
-
-    device_node = find_device_node(current_devices, args.device)
-    dev_type = get_val(device_node, "type", "part")
-
-    if args.partition != "none" and (dev_type not in ("disk", "loop") or args.device.startswith("/dev/zram")):
-        raise ValueError("Partition tables require a whole disk or loop device")
-    partition_table = args.partition
+    if args.fs == "fat32":
+        label = label.upper()
 
     plan: FormatPlan = {
-        "device": args.device,
-        "partition_table": partition_table,
+        "device": target_device,
+        "partition_table": args.partition,
         "partition_size": getattr(args, "part_size", "100%"),
         "encrypt": bool(args.encrypt),
         "fs_type": args.fs,
         "csum": args.csum if args.fs == "btrfs" else None,
         "label": label,
         "passphrase": args.passphrase if args.encrypt else None,
-        "non_interactive": args.non_interactive
+        "non_interactive": args.non_interactive,
     }
     return plan
 
-def interactive_setup() -> FormatPlan:
+
+def interactive_setup(initial_devices: list[dict[str, Any]]) -> tuple[FormatPlan, list[dict[str, Any]]]:
     console.print(Panel.fit("[bold magenta]Dusky Formatter[/] - [cyan]Arch Linux Storage Utility[/]", border_style="magenta"))
 
-    initial_devices = get_block_devices()
     mount_data = get_mount_options()
 
     table = Table(
@@ -453,7 +659,7 @@ def interactive_setup() -> FormatPlan:
         header_style="bold cyan",
         border_style="blue",
         show_lines=True,
-        expand=True
+        expand=True,
     )
 
     table.add_column("Path", style="bold green", ratio=2, vertical="middle")
@@ -465,44 +671,63 @@ def interactive_setup() -> FormatPlan:
     display_device_tree(initial_devices, table, mount_data)
     console.print(table)
 
+    current_devices = initial_devices
     target_device: str | None = None
+    device_node: dict[str, Any] | None = None
 
     while True:
-        current_devices = get_block_devices()
-        if not target_device:
-            target_device = os.path.realpath(Prompt.ask("\nEnter the [bold green]Path[/] of the device to format (e.g., /dev/sda or /dev/sda1)"))
-
-        if not target_device or find_device_node(current_devices, target_device) is None:
-            console.print("[bold red]Invalid device path selected. Ensure it matches a physical path in the table.[/]")
-            target_device = None
+        raw_input = Prompt.ask("\nEnter the [bold green]Path[/] of the device to format (e.g., /dev/sda or /dev/sda1)").strip()
+        if not raw_input:
+            console.print("[bold red]Device path cannot be empty.[/]")
             continue
 
+        candidate = os.path.realpath(raw_input)
+        node = find_device_node(current_devices, candidate)
+        if node is None:
+            current_devices = get_block_devices()
+            node = find_device_node(current_devices, candidate)
+
+        try:
+            validate_target_device(node, candidate)
+        except ValueError as exc:
+            console.print(f"[bold red]{escape(str(exc))}[/]")
+            continue
+
+        target_device = candidate
+        device_node = node
         break
 
-    device_node = find_device_node(get_block_devices(), target_device)
+    assert target_device is not None and device_node is not None
     dev_type = get_val(device_node, "type", "part")
 
     partition_table = "none"
     partition_size = "100%"
-    if dev_type in ["disk", "loop"] and not target_device.startswith("/dev/zram"):
+    can_partition = dev_type in ("disk", "loop") and not target_device.startswith("/dev/zram")
+    if can_partition and dev_type == "loop" and not loop_partscan_enabled(target_device):
+        console.print(
+            "[yellow]Note:[/] Loop device lacks partition scanning ('losetup -P'); defaulting to '--partition none'."
+        )
+        can_partition = False
+
+    if can_partition:
         console.print(Panel(
             "[bold cyan]Partition Table Schemes:[/]\n"
             "  • [bold green]none[/]: Format raw block device directly (superfloppy mode, best for USB drives/flash media)\n"
             "  • [bold yellow]gpt[/] : Modern GPT scheme (Recommended for UEFI boot drives or disks > 2TB)\n"
             "  • [bold magenta]mbr[/] : Legacy DOS/MBR scheme (For old BIOS systems or legacy hardware compatibility)",
-            title="Partition Layout Options", border_style="cyan"
+            title="Partition Layout Options",
+            border_style="cyan",
         ))
-        partition_choice = Prompt.ask(
+        partition_table = Prompt.ask(
             "Select Partition Table scheme to write",
             choices=["none", "gpt", "mbr"],
-            default="none"
+            default="none",
         )
-        partition_table = partition_choice
-        if partition_table in ["gpt", "mbr"]:
+        if partition_table in ("gpt", "mbr"):
             partition_size = Prompt.ask(
                 "Enter partition size (e.g. 50% to reserve 50% as over-provisioned space, or 100% for full disk)",
-                default="100%"
-            )
+                default="100%",
+            ).strip()
 
     console.print("\n[bold cyan]--- Security & Encryption ---[/]")
     encrypt = Confirm.ask("Encrypt target using [bold]LUKS2[/]?", default=False)
@@ -515,8 +740,7 @@ def interactive_setup() -> FormatPlan:
             if p1 == p2 and len(p1) > 0:
                 passphrase = p1
                 break
-            else:
-                console.print("[bold red]Passphrases do not match or are empty. Try again.[/]")
+            console.print("[bold red]Passphrases do not match or are empty. Try again.[/]")
 
     console.print("\n[bold cyan]--- Filesystem Configuration ---[/]")
     fs_type = Prompt.ask("Select target filesystem", choices=SUPPORTED_FS, default="btrfs")
@@ -525,9 +749,12 @@ def interactive_setup() -> FormatPlan:
 
     csum = None
     if fs_type == "btrfs":
-        csum = Prompt.ask("Select BTRFS checksum algorithm", choices=["crc32c", "xxhash", "sha256", "blake2"], default="blake2")
+        csum = Prompt.ask("Select BTRFS checksum algorithm", choices=["crc32c", "xxhash", "sha256", "blake2"], default="xxhash")
 
     label = Prompt.ask("Enter a volume label (leave blank for none)", default="")
+    if fs_type == "fat32":
+        label = label.upper()
+
     plan: FormatPlan = {
         "device": target_device,
         "partition_table": partition_table,
@@ -537,16 +764,39 @@ def interactive_setup() -> FormatPlan:
         "csum": csum,
         "label": label,
         "passphrase": passphrase,
-        "non_interactive": False
+        "non_interactive": False,
     }
 
-    return plan
+    return plan, current_devices
+
 
 # ==============================================================================
 # 6. EXECUTION PLAN GENERATION
 # ==============================================================================
 
-def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, str | None]:
+def compute_capped_partition_mib(device: str, percentage: Decimal, partition_table: str) -> int:
+    capacity = int(subprocess.run(["blockdev", "--getsize64", device], capture_output=True, text=True, check=True).stdout)
+    sector_size = int(subprocess.run(["blockdev", "--getss", device], capture_output=True, text=True, check=True).stdout)
+    if partition_table == "gpt":
+        gpt_entry_sectors = (128 * 128 + sector_size - 1) // sector_size
+        tail_bytes = (1 + gpt_entry_sectors) * sector_size
+    else:
+        tail_bytes = 0
+    usable_bytes = capacity - (1024 ** 2) - tail_bytes
+    max_usable_mib = usable_bytes // (1024 ** 2)
+    if max_usable_mib < 1:
+        raise ValueError("Disk does not have at least 1 MiB of usable space for a partition")
+    requested_mib = int(Decimal(capacity) * percentage / 100) // (1024 ** 2)
+    size_mib = min(requested_mib, max_usable_mib)
+    if size_mib < 1:
+        raise ValueError("Requested partition is smaller than 1 MiB")
+    return size_mib
+
+
+def build_execution_plan(
+    plan: FormatPlan,
+    devices: list[dict[str, Any]],
+) -> tuple[list[ExecutionStep], str, str | None, str | None]:
     device = plan["device"].rstrip("/")
     fs_type = plan["fs_type"]
     label = plan["label"]
@@ -558,50 +808,71 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
     commands: list[ExecutionStep] = []
     bash_script = "#!/bin/bash\n# Dusky Formatter Native Execution Pipeline\n\n"
 
-    mapper_name = None
+    mapper_name: str | None = None
+    partition_target: str | None = None
 
     rotational = is_rotational(device)
     # A disk-level wipefs only clears partition-table signatures. Clear old
     # partition signatures first so they cannot be rediscovered in the new layout.
-    node = find_device_node(get_block_devices(), device)
+    node = find_device_node(devices, device)
+    part_children: list[str] = []
     for child in get_val(node, "children", []):
         path = get_val(child, "path")
-        if get_val(child, "type") == "crypt":
+        kind = get_val(child, "type")
+        if kind == "crypt":
             continue  # Closed after confirmation, before signature wiping.
-        if get_val(child, "type") != "part":
+        if kind != "part":
             raise ValueError(f"Detach active child {path} before formatting")
-        cmd = ["wipefs", "--all", "--force", "--lock", path]
-        commands.append({"action": "wipe_fs", "desc": f"Clearing signatures on {path}",
-                         "cmd": cmd, "input_data": None})
+        part_children.append(path)
+        cmd = ["wipefs", "--all", "--lock", path]
+        commands.append({
+            "action": "wipe_fs",
+            "desc": f"Clearing signatures on {path}",
+            "cmd": cmd,
+            "input_data": None,
+        })
         bash_script += shlex.join(cmd) + "\n"
 
-    # --force is required for nested partition tables; mounts/holders have
-    # already been checked before execution. --lock avoids udev probe races.
-    wipe_cmd = ["wipefs", "--all", "--force", "--lock", device]
+    wipe_cmd = ["wipefs", "--all", "--lock", device]
     commands.append({
         "action": "wipe_fs",
         "desc": f"Clearing signatures on {device}",
         "cmd": wipe_cmd,
-        "input_data": None
+        "input_data": None,
     })
-    bash_script += f"# Clear signature headers\n{shlex.join(wipe_cmd)}\n\n"
+    bash_script += f"# Clear signature headers\n{shlex.join(wipe_cmd)}\n"
 
+    if partition_table == "none" and part_children:
+        reread_cmd = ["blockdev", "--rereadpt", device]
+        commands.append({
+            "action": "rereadpt",
+            "desc": f"Dropping stale kernel partition table on {device}",
+            "cmd": reread_cmd,
+            "input_data": None,
+        })
+        settle_cmd = ["udevadm", "settle", "--timeout=10"]
+        commands.append({
+            "action": "settle",
+            "desc": "Synchronizing kernel block layer device nodes",
+            "cmd": settle_cmd,
+            "input_data": None,
+        })
+        bash_script += f"{shlex.join(reread_cmd)}\n{shlex.join(settle_cmd)}\n"
+
+    bash_script += "\n"
     target_block = device
 
     # Step 2: Create one aligned partition.
-    if partition_table in ["gpt", "mbr"]:
+    if partition_table in ("gpt", "mbr"):
         size_field = ""
         if partition_size.endswith("%"):
             percentage = Decimal(partition_size[:-1])
             if percentage < 100:
-                capacity = int(subprocess.run(["blockdev", "--getsize64", device],
-                               capture_output=True, text=True, check=True).stdout)
-                size_mib = int(Decimal(capacity) * percentage / 100) // (1024**2)
-                if size_mib < 1:
-                    raise ValueError("Requested partition is smaller than 1 MiB")
+                size_mib = compute_capped_partition_mib(device, percentage, partition_table)
                 size_field = f"size={size_mib}MiB, "
         else:
             size_field = f"size={partition_size}, "
+
         # Use documented Linux alias and Microsoft basic-data GUID for GPT.
         microsoft = fs_type in ("fat32", "exfat", "ntfs")
         if partition_table == "gpt":
@@ -610,31 +881,38 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
             part_type = "83" if encrypt or not microsoft else "c" if fs_type == "fat32" else "7"
         sfdisk_table = f"label: {'gpt' if partition_table == 'gpt' else 'dos'}\n{size_field}type={part_type}\n"
         desc_str = f"Creating {partition_size} {partition_table.upper()} partition on {device}"
+
         # Validate the table against actual geometry before wiping signatures.
-        subprocess.run(["sfdisk", "--no-act", "--no-reread", device], input=sfdisk_table,
-                       capture_output=True, text=True, check=True)
+        subprocess.run(
+            ["sfdisk", "--lock=no", "--no-act", "--no-reread", device],
+            input=sfdisk_table,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
 
         part_cmd = ["sfdisk", "--lock", "--wipe", "always", "--wipe-partitions", "always", device]
         commands.append({
             "action": "partition",
             "desc": desc_str,
             "cmd": part_cmd,
-            "input_data": sfdisk_table
+            "input_data": sfdisk_table,
         })
         bash_script += f"# Partition drive via sfdisk\nprintf %s {shlex.quote(sfdisk_table)} | {shlex.join(part_cmd)}\n"
 
-        # UNIVERSAL PARTITION SUFFIX RULE: Devices ending in digits (loop0, nvme0n1, zram1, mmcblk0) use 'p1', others (sda) use '1'
+        # Devices ending in digits (loop0, nvme0n1, mmcblk0) use 'p1'; others (sda) use '1'.
         part_suffix = "p1" if device[-1].isdigit() else "1"
         target_block = f"{device}{part_suffix}"
+        partition_target = target_block
 
         settle_cmd = ["udevadm", "settle", "--timeout=10"]
         commands.append({
-            "action": "settle",
+            "action": "partition_settle",
             "desc": "Synchronizing kernel block layer device nodes",
             "cmd": settle_cmd,
-            "input_data": None
+            "input_data": None,
         })
-        bash_script += f"udevadm settle --timeout=10\n\n"
+        bash_script += "udevadm settle --timeout=10\n\n"
 
     # Step 3: LUKS2 Encryption Setup
     if encrypt and passphrase:
@@ -646,7 +924,7 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
             "action": "luks_format",
             "desc": f"Initializing LUKS2 Encryption Container on {target_block}",
             "cmd": luks_fmt,
-            "input_data": passphrase
+            "input_data": passphrase,
         })
         bash_script += f"# Initialize LUKS2 Container\nprintf %s 'YOUR_PASSPHRASE' | {shlex.join(luks_fmt[:-1])} -\n"
 
@@ -663,7 +941,7 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
             "action": "luks_open",
             "desc": desc_open,
             "cmd": luks_open,
-            "input_data": passphrase
+            "input_data": passphrase,
         })
         bash_script += f"# Map LUKS volume\nprintf %s 'YOUR_PASSPHRASE' | {shlex.join(luks_open)}\n\n"
 
@@ -673,7 +951,7 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
     mkfs_cmd: list[str] = []
     match fs_type:
         case "btrfs":
-            csum = plan.get("csum") or "blake2"
+            csum = plan.get("csum") or "xxhash"
             mkfs_cmd = ["mkfs.btrfs", "-f", "--csum", csum]
             if rotational:
                 mkfs_cmd.append("-K")
@@ -684,7 +962,7 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
         case "ext4" | "ext3" | "ext2":
             mkfs_binary = f"mkfs.{fs_type}"
             ext_opts_list = ["lazy_itable_init=1"]
-            if fs_type in ["ext3", "ext4"]:
+            if fs_type in ("ext3", "ext4"):
                 ext_opts_list.append("lazy_journal_init=1")
             if not rotational:
                 ext_opts_list.append("discard")
@@ -728,10 +1006,10 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
 
         case "bcachefs":
             mkfs_cmd = ["bcachefs", "format", "-f"]
-            if rotational:
-                mkfs_cmd.append("--rotational")
             if label:
                 mkfs_cmd.append(f"--fs_label={label}")
+            if rotational:
+                mkfs_cmd.extend(["--rotational", "--nodiscard"])
             mkfs_cmd.append(target_block)
 
         case "nilfs2":
@@ -755,30 +1033,43 @@ def build_execution_plan(plan: FormatPlan) -> tuple[list[ExecutionStep], str, st
         "action": "mkfs",
         "desc": f"Building {fs_type.upper()} filesystem on {target_block}",
         "cmd": mkfs_cmd,
-        "input_data": None
+        "input_data": None,
     })
     bash_script += f"# Format block device\n{shlex.join(mkfs_cmd)}\n\n"
 
-    # Step 5: Close LUKS container if active
+    # Step 5: Settle udev and close LUKS container if active
     if encrypt and mapper_name:
+        settle_cmd = ["udevadm", "settle", "--timeout=10"]
+        commands.append({
+            "action": "settle",
+            "desc": "Synchronizing udev before locking volume",
+            "cmd": settle_cmd,
+            "input_data": None,
+        })
         close_cmd = ["cryptsetup", "close", mapper_name]
         commands.append({
             "action": "luks_close",
             "desc": f"Locking and securing volume '{mapper_name}'",
             "cmd": close_cmd,
-            "input_data": None
+            "input_data": None,
         })
-        bash_script += f"# Lock container\n{shlex.join(close_cmd)}\n"
+        bash_script += f"# Lock container\n{shlex.join(settle_cmd)}\n{shlex.join(close_cmd)}\n"
 
-    return commands, bash_script, mapper_name
+    return commands, bash_script, mapper_name, partition_target
+
 
 # ==============================================================================
 # 7. PIPELINE EXECUTION
 # ==============================================================================
 
-def execute_plan(commands: list[ExecutionStep], mapper_name: str | None = None) -> None:
+def execute_plan(
+    commands: list[ExecutionStep],
+    mapper_name: str | None = None,
+    partition_target: str | None = None,
+) -> None:
     console.print("\n[bold cyan]Executing Dusky Formatting Plan...[/]")
     luks_is_open = False
+    luks_close_failed = False
 
     try:
         for step in commands:
@@ -786,43 +1077,68 @@ def execute_plan(commands: list[ExecutionStep], mapper_name: str | None = None) 
                 console.print(f"\n[bold yellow]Executing:[/] {step['desc']}...")
                 console.print(f"$ {shlex.join(step['cmd'])}\n", style="dim", markup=False)
                 subprocess.run(step["cmd"], check=True)
-            else:
+            elif step["action"] == "luks_close" and mapper_name:
                 with console.status(f"[bold yellow]Executing:[/] {step['desc']}...", spinner="dots"):
                     try:
-                        subprocess.run(step["cmd"], input=step["input_data"],
-                                       capture_output=True, text=True, encoding="utf-8", check=True)
-
-                        if step["action"] == "luks_open":
-                            luks_is_open = True
-                        elif step["action"] == "luks_close":
-                            luks_is_open = False
-
-                    except subprocess.CalledProcessError as e:
-                        console.print(f"Command failed: {shlex.join(step['cmd'])}", style="bold red", markup=False)
-                        if e.stderr is not None:
-                            console.print(e.stderr.strip(), style="red", markup=False)
+                        close_luks_mapper(mapper_name, settle_first=False)
+                    except (OSError, subprocess.CalledProcessError):
+                        luks_close_failed = True
                         raise
-
+                    luks_is_open = False
+                console.print(f"[bold green]✔[/] {step['desc']} [dim](Completed)[/]")
+            else:
+                with console.status(f"[bold yellow]Executing:[/] {step['desc']}...", spinner="dots"):
+                    subprocess.run(
+                        step["cmd"],
+                        input=step["input_data"],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=True,
+                    )
+                    if step["action"] == "luks_open":
+                        luks_is_open = True
+                    elif step["action"] == "partition_settle" and partition_target:
+                        if not Path(partition_target).is_block_device():
+                            raise ValueError(
+                                f"Expected partition device {partition_target} did not appear after partitioning"
+                            )
                 console.print(f"[bold green]✔[/] {step['desc']} [dim](Completed)[/]")
 
         console.print("\n[bold green]✔ All formatting operations successfully completed![/]")
 
-    except (OSError, subprocess.CalledProcessError, ValueError) as e:
-        console.print(f"Operation failed: {e}", style="bold red", markup=False)
-        sys.exit(1)
-
     finally:
         # cryptsetup can create the mapping just before an interruption prevents
         # subprocess.run from returning. Check the actual mapping as well.
-        if mapper_name and (luks_is_open or Path(f"/dev/mapper/{mapper_name}").is_block_device()):
-            # Cleanup precedes output: a closed stdout pipe must not skip it.
+        if (
+            mapper_name
+            and not luks_close_failed
+            and (luks_is_open or Path(f"/dev/mapper/{mapper_name}").is_block_device())
+        ):
+            # Ignore termination signals during cleanup and run cleanup before output.
+            prev_handlers = {
+                sig: signal.signal(sig, signal.SIG_IGN)
+                for sig in (signal.SIGTERM, signal.SIGHUP)
+            }
             try:
-                subprocess.run(["cryptsetup", "close", mapper_name], capture_output=True, check=True)
+                close_luks_mapper(mapper_name, settle_first=True)
             except (OSError, subprocess.CalledProcessError) as exc:
-                console.print(f"Could not close mapper '{mapper_name}': {exc}. Check its holders and close it manually.",
-                              style="bold red", markup=False)
+                detail = (
+                    exc.stderr.strip()
+                    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr
+                    else str(exc)
+                )
+                console.print(
+                    f"Could not close mapper '{mapper_name}': {detail}. Check its holders and close it manually.",
+                    style="bold red",
+                    markup=False,
+                )
             else:
                 console.print(f"Closed mapper '{mapper_name}'.", style="bold green", markup=False)
+            finally:
+                for sig, handler in prev_handlers.items():
+                    signal.signal(sig, handler)
+
 
 # ==============================================================================
 # ENTRY POINT
@@ -839,31 +1155,41 @@ def main() -> None:
     cli_args, is_cli_mode = parse_cli_args()
     ensure_root_privileges()
 
+    devices = get_block_devices()
     if is_cli_mode:
-        plan = build_plan_from_cli(cli_args)
+        plan = build_plan_from_cli(cli_args, devices)
     else:
-        plan = interactive_setup()
+        plan, devices = interactive_setup(devices)
 
-    validate_plan(plan)
+    validate_plan(plan, devices)
     # Planning is read-only, including sfdisk's geometry check.
-    commands, bash_equivalent, mapper_name = build_execution_plan(plan)
+    commands, bash_equivalent, mapper_name, partition_target = build_execution_plan(plan, devices)
     console.print("\n[bold green]Command Execution Pipeline:[/]")
-    console.print(Panel(Syntax(bash_equivalent, "bash", theme="monokai", line_numbers=True),
-                        title="Subprocess Translation", border_style="green"))
+    console.print(Panel(
+        Syntax(bash_equivalent, "bash", theme="monokai", line_numbers=True),
+        title="Subprocess Translation",
+        border_style="green",
+    ))
+    print_destructive_summary(plan["device"], devices)
     console.print(f"\n[bold red]WARNING:[/] ALL DATA ON {plan['device']} WILL BE ERASED.")
     if not plan["non_interactive"] and not Confirm.ask("Proceed?", default=False):
         console.print("[yellow]Operation aborted.[/]")
         return
     unmount_device_locks(plan["device"], get_block_devices())
-    execute_plan(commands, mapper_name)
+    execute_plan(commands, mapper_name, partition_target)
+
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
-        console.print(f"Operation failed: {exc}", style="bold red", markup=False)
-        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+    except subprocess.CalledProcessError as exc:
+        cmd_str = shlex.join(exc.cmd) if isinstance(exc.cmd, list) else str(exc.cmd)
+        console.print(f"Command failed: {cmd_str}", style="bold red", markup=False)
+        if exc.stderr:
             console.print(exc.stderr.strip(), style="red", markup=False)
+        sys.exit(1)
+    except (OSError, ValueError) as exc:
+        console.print(f"Operation failed: {exc}", style="bold red", markup=False)
         sys.exit(1)
     except KeyboardInterrupt:
         console.print("\n[yellow]Process interrupted via keyboard.[/]")
