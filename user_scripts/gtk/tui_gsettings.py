@@ -4,38 +4,73 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
-lazy import configparser
-lazy import shutil
 lazy import shlex
-lazy import subprocess
+lazy import shutil
 
-_DUSKY_TUI_ROOT = Path(__file__).resolve().parents[1] / "dusky_tui"
-if str(_DUSKY_TUI_ROOT) not in sys.path:
-    sys.path.insert(0, str(_DUSKY_TUI_ROOT))
+_SCRIPT_PATH = Path(__file__).resolve()
+_USER_SCRIPTS_DIR = _SCRIPT_PATH.parents[1]
+_DUSKY_TUI_ROOT = _USER_SCRIPTS_DIR / "dusky_tui"
+_CURSOR_DIR = _USER_SCRIPTS_DIR / "cursor"
 
-from python.frontend.core_types import ConfigItem
+for _p in (str(_DUSKY_TUI_ROOT), str(_CURSOR_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--sync-cursor"]:
+        from python.engines.gsettings import GSettingsEngine
+
+        engine = GSettingsEngine()
+        if not engine.sync_cursor_wayland():
+            print(engine.last_sync_error, file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
+    router = _DUSKY_TUI_ROOT / "python/main/main.py"
+    if not router.is_file():
+        print(f"Error: Dusky TUI router not found at {router}", file=sys.stderr)
+        sys.exit(1)
+    os.execv(sys.executable, [sys.executable, str(router), str(_SCRIPT_PATH), *sys.argv[1:]])
+
+import cursor_core
 from python.engines.gsettings import GSettingsEngine, INTEGER_LIMITS, SCALAR_KINDS
+from python.frontend.core_types import ConfigItem
 
-ENGINE_TYPE = "gsettings"
-TARGET_FILE = str(Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dconf/user")
-APP_TITLE = "Dusky GSettings Manager"
-DEFAULT_MODE = "auto"
-THEME_FILE = "~/.config/matugen/generated/dusky_tui.json"
-ENABLE_USER_PRESETS = True
-USER_PRESETS_TAB = "Presets"
-HIDE_MISSING_ITEMS = True
-
-# Metadata is required for truthful defaults and typed controls. The engine also
-# supports CLI-only consumers; this schema deliberately requires PyGObject.
+# Metadata is required for truthful defaults and typed controls.
 import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio
+
+
+def _xdg(var: str, fallback: Path) -> Path:
+    val = os.environ.get(var, "").strip()
+    return Path(val) if val.startswith("/") else fallback
+
+
+HOME = Path.home()
+CONFIG_HOME = _xdg("XDG_CONFIG_HOME", HOME / ".config")
+DATA_HOME = _xdg("XDG_DATA_HOME", HOME / ".local/share")
+
+ENGINE_TYPE = "gsettings"
+TARGET_FILE = str(CONFIG_HOME / "dconf/user")
+APP_TITLE = "Dusky GSettings Manager"
+DEFAULT_MODE = "auto"
+THEME_FILE = str(CONFIG_HOME / "matugen/generated/dusky_tui.json")
+ENABLE_USER_PRESETS = True
+USER_PRESETS_TAB = "Presets"
+HIDE_MISSING_ITEMS = True
 
 SOURCE = Gio.SettingsSchemaSource.get_default()
 INSTALLED_SCHEMAS = set(SOURCE.list_schemas(True)[0]) if SOURCE else set()
 TABS: list[str] = []
 SCHEMA: dict[int, list[ConfigItem]] = {}
 TAB_NOTICES: dict[int, dict[str, str]] = {}
+
+_INT_STEPS = frozendict({
+    ("org.gnome.desktop.interface", "cursor-blink-time"): 50,
+    ("org.gnome.desktop.thumbnail-cache", "maximum-age"): 30,
+    ("org.gnome.desktop.thumbnail-cache", "maximum-size"): 64,
+    ("org.nemo.preferences", "thumbnail-limit"): 1048576,
+})
 
 
 class GSettingsItem(ConfigItem):
@@ -51,19 +86,59 @@ class GSettingsItem(ConfigItem):
         if value is None:
             raise ValueError("GSettings values cannot be null")
         _, variant = GSettingsEngine._variant_for_key(self.scope, self.key, str(value))
-        return self.deserialize(GSettingsEngine._variant_text(variant))
+        text = GSettingsEngine._normalize_cursor_value(
+            self.scope, self.key, GSettingsEngine._variant_text(variant)
+        )
+        return self.deserialize(text)
 
 
 def _data_roots() -> list[Path]:
-    return [Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share"),
-            *(Path(p) for p in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":") if p)]
+    data_home = _xdg("XDG_DATA_HOME", Path.home() / ".local/share")
+    roots = [data_home]
+    for entry in (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":"):
+        if entry.startswith("/"):
+            roots.append(Path(entry))
+    return list(dict.fromkeys(roots))
+
+
+def _is_valid_icon_theme(index_file: Path) -> bool:
+    """Inspect only the [Icon Theme] header without parsing entire directory tables."""
+    in_header = False
+    has_dirs = False
+    try:
+        with index_file.open("r", encoding="utf-8", errors="replace") as stream:
+            for raw_line in stream:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    if in_header:
+                        break
+                    in_header = line == "[Icon Theme]"
+                    continue
+                if not in_header:
+                    continue
+                key, eq, val = line.partition("=")
+                if not eq:
+                    continue
+                key = key.strip()
+                val = val.strip()
+                if key in ("Directories", "ScaledDirectories") and val:
+                    has_dirs = True
+                elif key == "Hidden" and val.lower() in ("true", "1", "yes"):
+                    return False
+    except OSError:
+        return False
+    return has_dirs
 
 
 def _discover_themes(kind: str) -> list[str]:
     subdirectory = "themes" if kind == "gtk" else "icons"
-    roots = [root / subdirectory for root in _data_roots()]
-    roots.append(Path.home() / (".themes" if kind == "gtk" else ".icons"))
-    found = set()
+    roots = list(dict.fromkeys([
+        *(root / subdirectory for root in _data_roots()),
+        Path.home() / (".themes" if kind == "gtk" else ".icons"),
+    ]))
+    found: set[str] = set()
     for root in roots:
         try:
             for entry in root.iterdir():
@@ -72,17 +147,9 @@ def _discover_themes(kind: str) -> list[str]:
                 if kind == "gtk":
                     valid = (entry / "gtk-3.0/gtk.css").is_file() or (entry / "gtk-4.0/gtk.css").is_file()
                 elif kind == "cursor":
-                    valid = (entry / "cursors").is_dir()
+                    valid = (entry / "cursors").is_dir() or (entry / "hyprcursors").is_dir() or (entry / "manifest.hl").is_file()
                 else:
-                    parser = configparser.ConfigParser(interpolation=None)
-                    parser.optionxform = str
-                    try:
-                        parser.read(entry / "index.theme", encoding="utf-8")
-                        valid = bool(parser.get("Icon Theme", "Directories", fallback="") or
-                                     parser.get("Icon Theme", "ScaledDirectories", fallback=""))
-                        valid = valid and not parser.getboolean("Icon Theme", "Hidden", fallback=False)
-                    except (configparser.Error, UnicodeError, ValueError):
-                        valid = False
+                    valid = _is_valid_icon_theme(entry / "index.theme")
                 if valid:
                     found.add(entry.name)
         except OSError:
@@ -92,7 +159,7 @@ def _discover_themes(kind: str) -> list[str]:
 
 GTK_THEMES = _discover_themes("gtk")
 ICON_THEMES = _discover_themes("icon")
-CURSOR_THEMES = _discover_themes("cursor")
+CURSOR_THEMES = cursor_core.discover_themes()
 TERMINALS = [
     name for name in (
         "xdg-terminal-exec", "kitty", "alacritty", "wezterm", "foot", "ghostty",
@@ -100,11 +167,36 @@ TERMINALS = [
     ) if shutil.which(name)
 ]
 
+INTERFACE = "org.gnome.desktop.interface"
+_LIVE_CURSOR_THEME: str | None = None
+if SOURCE is not None and INTERFACE in INSTALLED_SCHEMAS:
+    _iface_schema = SOURCE.lookup(INTERFACE, True)
+    if _iface_schema is not None and _iface_schema.has_key("cursor-theme"):
+        _LIVE_CURSOR_THEME = (
+            Gio.Settings.new_full(_iface_schema, None, None).get_string("cursor-theme").strip()
+            or None
+        )
+
+_HAS_DUSKY_CURSOR = any(
+    cursor_core.slot_is_valid(slot) for slot in cursor_core.SLOTS
+) or cursor_core.find_source_cursors(cursor_core.DEFAULT_SOURCE_THEME) is not None
+_NON_DUSKY_CURSORS = [name for name in CURSOR_THEMES if name != cursor_core.LOGICAL_THEME]
+DEFAULT_CURSOR_THEME = (
+    cursor_core.LOGICAL_THEME
+    if _HAS_DUSKY_CURSOR
+    else (_NON_DUSKY_CURSORS[0] if _NON_DUSKY_CURSORS else cursor_core.LOGICAL_THEME)
+)
+DEFAULT_CURSOR_SIZE = cursor_core.get_default_size(
+    theme=DEFAULT_CURSOR_THEME, gs_theme=_LIVE_CURSOR_THEME
+)
+
 
 def _add(tab: str, scope: str, keys: str | None, group: str, notice: str = "") -> None:
-    if scope not in INSTALLED_SCHEMAS:
+    if scope not in INSTALLED_SCHEMAS or SOURCE is None:
         return
     schema = SOURCE.lookup(scope, True)
+    if schema is None:
+        return
     settings = Gio.Settings.new_full(schema, None, None)
     items = []
     for name in keys.split() if keys is not None else sorted(schema.list_keys()):
@@ -121,35 +213,70 @@ def _add(tab: str, scope: str, keys: str | None, group: str, notice: str = "") -
         options = list(bounds) if range_kind == "enum" else []
         if options:
             kind = "cycle"
-        discovered = {"gtk-theme": GTK_THEMES, "icon-theme": ICON_THEMES,
-                      "cursor-theme": CURSOR_THEMES}.get(name)
-        if scope.endswith("default-applications.terminal") and name == "exec":
-            discovered = TERMINALS
+
+        is_terminal_exec = scope.endswith("default-applications.terminal") and name == "exec"
+        discovered = (
+            TERMINALS
+            if is_terminal_exec
+            else {"gtk-theme": GTK_THEMES, "icon-theme": ICON_THEMES,
+                  "cursor-theme": CURSOR_THEMES}.get(name)
+        )
         if discovered is not None:
             kind = "picker"
-            options = list(dict.fromkeys([*discovered, default, settings.get_string(name)]))
+            live_val = settings.get_string(name).strip()
+            if scope == INTERFACE and name == "cursor-theme":
+                default = DEFAULT_CURSOR_THEME
+                live_val = cursor_core.logical_theme_name(live_val) if live_val else ""
+                candidates = [*discovered, default, live_val]
+            elif is_terminal_exec:
+                if default not in discovered and discovered:
+                    default = discovered[0]
+                candidates = [*discovered, live_val]
+            elif name == "gtk-theme":
+                # GTK embeds built-in themes (such as Adwaita) without on-disk CSS files.
+                candidates = [*discovered, default, live_val]
+            else:
+                candidates = [*discovered, live_val]
+            options = list(dict.fromkeys(opt for opt in candidates if opt))
+
         minimum = maximum = None
         if range_kind == "range":
             minimum, maximum = bounds
         elif kind == "int":
             minimum, maximum = INTEGER_LIMITS[signature]
-        if scope == "org.gnome.desktop.interface" and name == "cursor-size":
-            minimum = 1
-            default = 16  # Dusky's preferred size; the live value is loaded separately.
+
         description = metadata.get_description() or metadata.get_summary() or name
+        if scope == INTERFACE and name == "cursor-size":
+            minimum = 1
+            maximum = cursor_core.MAX_CURSOR_SIZE
+            default = DEFAULT_CURSOR_SIZE
+            raw_live_theme = settings.get_string("cursor-theme").strip() or None
+            active_theme = cursor_core.logical_theme_name(
+                raw_live_theme or DEFAULT_CURSOR_THEME
+            )
+            native = cursor_core.theme_native_sizes(active_theme, gs_theme=raw_live_theme)
+            if native:
+                description += (
+                    f"\n\nNative bitmap sizes for `{active_theme}`: "
+                    f"{', '.join(str(s) for s in native)}px."
+                )
         if signature == "as":
-            description += "\n\nEnter a GVariant string array, for example `[\"one\", \"two\"]` or `[]`."
+            description += "\n\nEnter a GVariant string array, for example `['one', 'two']` or `@as []`."
         if scope == "org.gnome.desktop.privacy":
             description += (
-                "\n\nThis is a preference for services that honor it; "
-                "it does not enforce hardware restrictions in Hyprland."
+                "\n\nThis preference applies to participating GTK applications and file managers."
             )
+
+        step = (
+            0.1 if kind == "float"
+            else _INT_STEPS.get((scope, name), 1) if kind == "int"
+            else None
+        )
         items.append(GSettingsItem(
             label=metadata.get_summary() or name.replace("-", " ").title(),
             key=name, scope=scope, type_=kind, default=default,
             options=options, min_val=minimum, max_val=maximum,
-            step=0.1 if kind == "float" else 1 if kind == "int" else None,
-            group=group, read_only=not settings.is_writable(name),
+            step=step, group=group, read_only=not settings.is_writable(name),
             extended_help=f"**{name}**\n\n{description}\n\nSchema: `{scope}`",
         ))
     if not items:
@@ -165,14 +292,13 @@ def _add(tab: str, scope: str, keys: str | None, group: str, notice: str = "") -
     SCHEMA[TABS.index(tab)].extend(items)
 
 
-INTERFACE = "org.gnome.desktop.interface"
 _add(
     "Appearance",
     INTERFACE,
     "color-scheme accent-color gtk-theme icon-theme cursor-theme cursor-size",
     "Themes & Cursor",
-    'GTK and libadwaita appearance preferences. Cursor changes also synchronize Hyprland; '
-    'application support varies.',
+    'GTK and libadwaita appearance preferences. Cursor changes stay synchronized across '
+    'Hyprland, cursor.conf, GTK 3/4, Lua env, and systemd/D-Bus.',
 )
 _add("Fonts", INTERFACE, "font-name document-font-name monospace-font-name text-scaling-factor", "Fonts & Scaling")
 _add("Fonts", INTERFACE, "font-rendering font-antialiasing font-hinting font-rgba-order", "Rendering")
@@ -242,23 +368,21 @@ _add(
     "Media handling requires a file manager or service that implements these preferences.",
 )
 _add("Media", "org.gnome.desktop.thumbnail-cache", None, "Thumbnail Cache")
-_add("Sound", "org.gnome.desktop.sound", None, "Application Sounds",
-     "Sound preferences for participating applications and GNOME services; these do not configure PipeWire volume.")
+_add(
+    "Sound",
+    "org.gnome.desktop.sound",
+    "event-sounds input-feedback-sounds theme-name",
+    "Application Sounds",
+    "Sound preferences for participating applications and GTK/canberra event sounds; "
+    "these do not configure PipeWire volume.",
+)
 _add(
     "Privacy",
     "org.gnome.desktop.privacy",
     'remember-recent-files recent-files-max-age remember-app-usage remove-old-temp-files '
     'remove-old-trash-files old-files-age',
     "History & Cleanup",
-    'Preferences for participating services. Hyprland does not enforce GNOME camera, '
-    'microphone, telemetry, or cleanup policies.',
-)
-_add(
-    "Privacy",
-    "org.gnome.desktop.privacy",
-    'disable-camera disable-microphone disable-sound-output send-software-usage-stats '
-    'report-technical-problems',
-    "Service Preferences",
+    'Recent-file and cleanup preferences honored by GTK dialogs and participating file managers.',
 )
 _add("Proxy", "org.gnome.system.proxy", "mode autoconfig-url use-same-proxy ignore-hosts", "Proxy Mode",
      "Proxy preferences for applications using GSettings; these do not change system routing or all applications.")
@@ -279,11 +403,15 @@ SCHEMA[len(TABS) - 1] = [
         type_="preset",
         default=None,
         group="Defaults",
-        confirm_message="Apply defaults to all managed settings (cursor size: 16)?",
+        confirm_message=(
+            f"Apply defaults to all managed settings "
+            f"(cursor: {DEFAULT_CURSOR_THEME} @ {DEFAULT_CURSOR_SIZE}px)?"
+        ),
         preset_payload={"__ALL_DEFAULTS__": True},
         extended_help=(
-            "Applies installed defaults, with Dusky cursor size 16, to managed keys. "
-            "This writes explicit values; it does not erase dconf overrides or change unmanaged keys."
+            f"Applies installed defaults, with cursor `{DEFAULT_CURSOR_THEME}` @ `{DEFAULT_CURSOR_SIZE}px`, "
+            "to managed keys. This writes explicit values; it does not erase dconf overrides or "
+            "change unmanaged keys."
         ),
     ),
 ]
@@ -293,12 +421,13 @@ if INTERFACE in INSTALLED_SCHEMAS:
             label="Sync Hyprland Cursor", key="action_sync_cursor",
             scope="DEFAULT", type_="action",
             default=shlex.join([
-                sys.executable, str(Path(__file__).resolve()), "--sync-cursor",
+                sys.executable, str(_SCRIPT_PATH), "--sync-cursor",
             ]),
             group="Actions", popup_message="Cursor synchronization completed.",
             extended_help=(
-                "Reads the active cursor theme and size, updates the running "
-                "Hyprland session, and writes ~/.icons/default/index.theme."
+                "Reads the active cursor theme and size from GSettings and synchronizes "
+                "Hyprland, cursor.conf, environment_variables.lua, GTK 3/4 settings.ini, "
+                "default/index.theme, and the systemd/D-Bus session environment."
             ),
         )
     )
@@ -306,13 +435,3 @@ TAB_NOTICES[len(TABS) - 1] = {
     "level": "info",
     "message": "Apply installed defaults, manage saved presets, or synchronize the current cursor.",
 }
-
-if __name__ == "__main__":
-    if sys.argv[1:] == ["--sync-cursor"]:
-        engine = GSettingsEngine()
-        success = engine.sync_cursor_wayland()
-        if not success:
-            print(engine.last_sync_error, file=sys.stderr)
-        sys.exit(0 if success else 1)
-    router = _DUSKY_TUI_ROOT / "python/main/main.py"
-    sys.exit(subprocess.run([sys.executable, str(router), str(Path(__file__).resolve()), *sys.argv[1:]]).returncode)

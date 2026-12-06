@@ -31,6 +31,7 @@ if str(_THEME_GLOBAL_DIR) not in sys.path:
 from theme_files import merge_groups, publication_lock
 
 log = logging.getLogger("dusky_cursor")
+log.addHandler(logging.NullHandler())
 
 # ---------------------------------------------------------------------------
 # XDG locations (runtime discovery, zero hardcoded usernames/paths)
@@ -50,6 +51,8 @@ RUNTIME_DIR = _xdg("XDG_RUNTIME_DIR", CACHE_HOME)
 
 ICONS_DIR = DATA_HOME / "icons"
 DEFAULT_INDEX_THEME = ICONS_DIR / "default" / "index.theme"
+LEGACY_DEFAULT_INDEX = HOME / ".icons" / "default" / "index.theme"
+DUSKY_CURSOR_SCRIPT = Path(__file__).resolve().parent / "color" / "dusky_cursor.py"
 CURSOR_CONF = CONFIG_HOME / "dusky" / "settings" / "cursor.conf"
 USER_ENV_LUA = CONFIG_HOME / "hypr" / "edit_here" / "source" / "environment_variables.lua"
 BASE_ENV_LUA = CONFIG_HOME / "hypr" / "source" / "environment_variables.lua"
@@ -147,7 +150,7 @@ def setup_logging(
 ) -> None:
     """Configure shared stderr + optional rotating hook.log logging."""
     log.setLevel(logging.DEBUG)
-    if log.handlers:
+    if any(not isinstance(h, logging.NullHandler) for h in log.handlers):
         return
 
     err = logging.StreamHandler(sys.stderr)
@@ -859,8 +862,18 @@ def persist_lua_env(theme: str, size: int) -> bool:
     return True
 
 
+def _has_stale_legacy_index() -> bool:
+    """Return True if legacy ~/.icons/default/index.theme exists at a distinct location."""
+    if not os.path.lexists(LEGACY_DEFAULT_INDEX):
+        return False
+    try:
+        return LEGACY_DEFAULT_INDEX.parent.resolve() != DEFAULT_INDEX_THEME.parent.resolve()
+    except OSError:
+        return True
+
+
 def update_default_index(theme: str) -> bool:
-    """Point icons/default/index.theme at theme, ensuring [Icon Theme] exists."""
+    """Point icons/default/index.theme at theme and remove any shadowing legacy file."""
     try:
         current = (
             DEFAULT_INDEX_THEME.read_text(encoding="utf-8")
@@ -877,15 +890,26 @@ def update_default_index(theme: str) -> bool:
         if not n:
             text = current.rstrip("\n") + f"\nInherits={theme}\n"
 
-    if text == current:
-        return True
-    try:
-        atomic_write(DEFAULT_INDEX_THEME, text)
-        log.info("Default icon theme inherits -> %s", theme)
-        return True
-    except OSError as e:
-        log.warning("Cannot write %s: %s", DEFAULT_INDEX_THEME, e)
-        return False
+    ok = True
+    if text != current:
+        try:
+            atomic_write(DEFAULT_INDEX_THEME, text)
+            log.info("Default icon theme inherits -> %s", theme)
+        except OSError as e:
+            log.warning("Cannot write %s: %s", DEFAULT_INDEX_THEME, e)
+            ok = False
+
+    if _has_stale_legacy_index():
+        try:
+            LEGACY_DEFAULT_INDEX.unlink()
+            log.info("Removed shadowing legacy %s", LEGACY_DEFAULT_INDEX)
+            with contextlib.suppress(OSError):
+                LEGACY_DEFAULT_INDEX.parent.rmdir()
+        except OSError as e:
+            log.warning("Cannot remove legacy %s: %s", LEGACY_DEFAULT_INDEX, e)
+            ok = False
+
+    return ok
 
 
 def update_gtk_settings(theme: str, size: int) -> bool:
@@ -957,6 +981,9 @@ def check_persistent_layers(theme: str, size: int) -> list[str]:
     if default_index_inherits() != theme:
         drifted.append("default/index.theme")
 
+    if _has_stale_legacy_index():
+        drifted.append("~/.icons/default/index.theme")
+
     for name in ("gtk-3.0", "gtk-4.0"):
         path = CONFIG_HOME / name / "settings.ini"
         try:
@@ -994,3 +1021,79 @@ def apply_all(
     ok_dbus = apply_dbus_env(theme, size)
     ok_persist = reconcile_persistent_layers(theme, size) if persist else True
     return ok_comp and ok_gs and ok_dbus and ok_persist
+
+
+def sync_cursor_preference(theme: str, size: int) -> tuple[bool, str]:
+    """Authoritative external sync across compositor, gsettings, dbus, GTK, Lua, and cursor.conf.
+
+    Acquires the shared exclusive lock and handles logical 'Dusky' themes by
+    building an initial A/B slot via dusky_cursor.py when none exists yet.
+    """
+    if not isinstance(theme, str) or not theme or any(c in theme for c in "\n\r\0"):
+        return False, "Cursor theme must be nonempty and contain no line breaks or NULs"
+    if type(size) is not int or not (0 < size <= MAX_CURSOR_SIZE):
+        return False, f"Cursor size must be an integer between 1 and {MAX_CURSOR_SIZE}"
+
+    if is_dusky_theme(theme) and not any(slot_is_valid(slot) for slot in SLOTS):
+        if not DUSKY_CURSOR_SCRIPT.is_file():
+            return False, f"No built Dusky cursor slot and builder missing at {DUSKY_CURSOR_SCRIPT}"
+        # Invoke before acquiring exclusive_lock so dusky_cursor.py does not deadlock on us.
+        r = run(
+            [
+                sys.executable,
+                str(DUSKY_CURSOR_SCRIPT),
+                "--apply",
+                "--theme",
+                LOGICAL_THEME,
+                "--size",
+                str(size),
+                "--quiet",
+            ],
+            timeout=60.0,
+        )
+        if r.returncode != 0:
+            detail = (r.stderr.strip() or r.stdout.strip() or f"exit status {r.returncode}")[:300]
+            return False, f"Failed to build Dusky cursor theme: {detail}"
+        return True, ""
+
+    try:
+        with exclusive_lock():
+            if is_dusky_theme(theme):
+                if theme in SLOT_SET and slot_is_valid(theme):
+                    runtime_theme = theme
+                else:
+                    runtime_theme = detect_active_slot()
+                if runtime_theme is None:
+                    return False, "No built Dusky cursor slot found; run dusky_cursor.py --apply"
+            else:
+                runtime_theme = theme
+
+            if not theme_is_valid_installed(runtime_theme):
+                return (
+                    False,
+                    f"Cursor theme {runtime_theme!r} is not installed or missing cursors/left_ptr",
+                )
+
+            logical_theme = logical_theme_name(runtime_theme)
+            errors: list[str] = []
+
+            if not apply_compositor(runtime_theme, size):
+                errors.append(f"compositor update failed for {runtime_theme} @ {size}px")
+            if not apply_gsettings(runtime_theme, size, current=None):
+                errors.append("gsettings sync failed")
+            if not apply_dbus_env(runtime_theme, size):
+                errors.append("systemd/D-Bus environment update failed")
+            if not persist_lua_env(runtime_theme, size):
+                errors.append(f"failed to update {USER_ENV_LUA.name}")
+            if not update_default_index(runtime_theme):
+                errors.append("failed to update default/index.theme")
+            if not update_gtk_settings(runtime_theme, size):
+                errors.append("failed to update GTK settings.ini")
+            if not set_conf_values({"THEME": logical_theme, "SIZE": str(size)}):
+                errors.append(f"failed to update {CURSOR_CONF.name}")
+
+            if errors:
+                return False, "; ".join(errors)
+            return True, ""
+    except (TimeoutError, OSError) as e:
+        return False, str(e)
