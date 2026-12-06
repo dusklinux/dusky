@@ -3,14 +3,10 @@ set -euo pipefail
 
 # Fast terminal chat launcher for Qwen4-35B-A3B-OBLITERATED (4 GB VRAM + 100k context)
 
-DEFAULT_MODEL="/mnt/media/downloads/llm/models/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED/Qwen4-35B-A3B-OBLITERATED-Q4_K_M-00001-of-00003.gguf"
-MODEL_PATH="${QWEN4_MODEL:-$DEFAULT_MODEL}"
-DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/qwen4_chat"
-CLI_BIN="${QWEN4_CLI_BIN:-${DATA_DIR}/llama.cpp/build/bin/llama-cli}"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+# shellcheck source=./qwen4-common.sh
+source "${SCRIPT_DIR}/qwen4-common.sh"
 
-DEFAULT_OT='(per_layer_token_embd|token_embd|output\.weight|blk\..*\.ffn_.*exps)=CPU'
-OT_EXPR="${QWEN4_OT:-$DEFAULT_OT}"
-CTX_SIZE="${QWEN4_CTX:-102400}"
 CHAT_DIR="${QWEN4_CHAT_DIR:-${DATA_DIR}/chats}"
 SAVE_CHAT="${QWEN4_SAVE:-auto}"
 
@@ -23,165 +19,15 @@ for arg in "$@"; do
   esac
 done
 
-verify_gguf_file() {
-  local path="$1"
-  if [[ ! -r "$path" ]]; then
-    if [[ "$path" == /mnt/media || "$path" == /mnt/media/* ]] && ! mountpoint -q /mnt/media; then
-      echo "ERROR: Model not accessible because /mnt/media is not mounted. Unlock/mount the media drive first." >&2
-    else
-      echo "ERROR: Model not found or not readable: ${path}" >&2
-    fi
-    return 1
-  fi
-  if [[ ! -s "$path" ]]; then
-    echo "ERROR: Model file is empty (0 bytes): ${path}" >&2
-    return 1
-  fi
-  local magic
-  magic="$(LC_ALL=C od -An -tx1 -N4 -- "$path" | tr -d '[:space:]')"
-  if [[ "$magic" != "47475546" ]]; then
-    echo "ERROR: Invalid GGUF header (got 0x${magic:-empty}): ${path}" >&2
-    return 1
-  fi
-}
-
-expand_cpu_list() {
-  local spec="${1//[[:space:]]/}"
-  local IFS=','
-  local part start end i
-  for part in $spec; do
-    if [[ "$part" == *-* ]]; then
-      start="${part%-*}"
-      end="${part#*-}"
-      for ((i = start; i <= end; i++)); do
-        printf '%d\n' "$i"
-      done
-    elif [[ -n "$part" ]]; then
-      printf '%d\n' "$part"
-    fi
-  done
-}
-
-build_hex_mask() {
-  local -A present=()
-  local cpu max_cpu=-1
-  for cpu in "$@"; do
-    present["$cpu"]=1
-    if (( cpu > max_cpu )); then
-      max_cpu="$cpu"
-    fi
-  done
-  if (( max_cpu < 0 )); then
-    return 1
-  fi
-
-  local top_nibble=$(( max_cpu / 4 ))
-  local hex="" n base val bit
-  local -r digits="0123456789ABCDEF"
-
-  for ((n = top_nibble; n >= 0; n--)); do
-    base=$(( n * 4 ))
-    val=0
-    for ((bit = 0; bit < 4; bit++)); do
-      if [[ -n "${present[$((base + bit))]+x}" ]]; then
-        val=$(( val | (1 << bit) ))
-      fi
-    done
-    hex+="${digits:val:1}"
-  done
-
-  printf '0x%s\n' "$hex"
-}
-
 if [[ ! -x "$CLI_BIN" ]]; then
   echo "ERROR: llama-cli binary not found or not executable: ${CLI_BIN}" >&2
-  echo "Run /home/dusk/user_scripts/llm/qwen4_chat/setup.sh first." >&2
+  echo "Run ${SCRIPT_DIR}/setup.sh first." >&2
   exit 1
 fi
 
 verify_gguf_file "$MODEL_PATH"
-
-# Isolate CUDA session from Vulkan ICD probing (zero-wake dGPU/iGPU hygiene)
-export GGML_VK_VISIBLE_DEVICES=""
-export VK_LOADER_DRIVERS_DISABLE="*"
-unset VK_DRIVER_FILES VK_ICD_FILENAMES
-export CUDA_DEVICE_ORDER="PCI_BUS_ID"
-
-ARGS=(
-  -m "$MODEL_PATH"
-  -ngl 99
-  -ot "$OT_EXPR"
-  --fit off
-  -fa on
-  -ctk q4_0 -ctv q4_0
-  -c "$CTX_SIZE"
-  -b 2048 -ub 512
-)
-
-# Runtime CPU topology discovery: P-core threads for decode, all physical cores for prefill
-if [[ -r /sys/devices/system/cpu/online ]]; then
-  ONLINE_SPEC="$(< /sys/devices/system/cpu/online)"
-  mapfile -t ONLINE_CPUS < <(expand_cpu_list "$ONLINE_SPEC")
-
-  declare -A ONLINE_SET=()
-  for cpu in "${ONLINE_CPUS[@]}"; do
-    ONLINE_SET["$cpu"]=1
-  done
-
-  PHYS_CPUS=()
-  for cpu in "${ONLINE_CPUS[@]}"; do
-    topo_file="/sys/devices/system/cpu/cpu${cpu}/topology/core_cpus_list"
-    if [[ -r "$topo_file" ]]; then
-      sib_spec="$(< "$topo_file")"
-      min_sib="$cpu"
-      while IFS= read -r sib; do
-        if [[ -n "${ONLINE_SET[$sib]+x}" ]] && (( sib < min_sib )); then
-          min_sib="$sib"
-        fi
-      done < <(expand_cpu_list "$sib_spec")
-      if (( cpu == min_sib )); then
-        PHYS_CPUS+=("$cpu")
-      fi
-    else
-      PHYS_CPUS+=("$cpu")
-    fi
-  done
-
-  DECODE_CPUS=()
-  if [[ -r /sys/devices/cpu_core/cpus ]]; then
-    pcore_spec="$(< /sys/devices/cpu_core/cpus)"
-    while IFS= read -r cpu; do
-      if [[ -n "${ONLINE_SET[$cpu]+x}" ]]; then
-        DECODE_CPUS+=("$cpu")
-      fi
-    done < <(expand_cpu_list "$pcore_spec")
-  fi
-
-  if (( ${#DECODE_CPUS[@]} == 0 )); then
-    DECODE_CPUS=("${PHYS_CPUS[@]}")
-  fi
-
-  DECODE_THREADS="${#DECODE_CPUS[@]}"
-  DECODE_MASK="$(build_hex_mask "${DECODE_CPUS[@]}")"
-  PREFILL_THREADS="${#PHYS_CPUS[@]}"
-  PREFILL_MASK="$(build_hex_mask "${PHYS_CPUS[@]}")"
-
-  ARGS+=(
-    -t "$DECODE_THREADS" -C "$DECODE_MASK" --cpu-strict 1
-    -tb "$PREFILL_THREADS" -Cb "$PREFILL_MASK" --cpu-strict-batch 1
-  )
-else
-  FALLBACK_THREADS="$(nproc)"
-  ARGS+=(
-    -t "$FALLBACK_THREADS"
-    -tb "$FALLBACK_THREADS"
-  )
-fi
-
-ARGS+=(
-  --jinja
-  --temp 0.6 --top-p 0.95
-)
+init_qwen4_env_and_args
+stop_existing_instances
 
 if [[ "$SAVE_CHAT" == "auto" ]]; then
   if [[ -t 0 && -t 1 ]]; then
@@ -192,8 +38,22 @@ if [[ "$SAVE_CHAT" == "auto" ]]; then
 fi
 
 if [[ "$SAVE_CHAT" == "1" && -z "${QWEN4_IN_SCRIPT:-}" ]] && command -v script >/dev/null 2>&1; then
+  parent_comm="$(ps -o comm= -p "$PPID" 2>/dev/null || true)"
+  grandparent_ppid="$(ps -o ppid= -p "$PPID" 2>/dev/null | tr -d ' ' || true)"
+  grandparent_comm=""
+  if [[ -n "$grandparent_ppid" ]]; then
+    grandparent_comm="$(ps -o comm= -p "$grandparent_ppid" 2>/dev/null || true)"
+  fi
+  if [[ "$parent_comm" == "script" || "$grandparent_comm" == "script" ]]; then
+    printf 'WARNING: Detected outer "script" wrapper — it creates a separate raw log. Just run "qwen4-chat" directly.\n' >&2
+  fi
+
   mkdir -p "$CHAT_DIR"
-  CHAT_LOG="${CHAT_DIR}/$(date +%Y%m%d_%H%M%S).log"
+  CHAT_BASE="$(date +%Y%m%d_%H%M%S)"
+  CHAT_LOG="${CHAT_DIR}/${CHAT_BASE}.log"
+  if [[ -e "$CHAT_LOG" ]]; then
+    CHAT_LOG="${CHAT_DIR}/${CHAT_BASE}_$$.log"
+  fi
 
   finish_chat_log() {
     wait 2>/dev/null || true
@@ -204,13 +64,25 @@ if [[ "$SAVE_CHAT" == "1" && -z "${QWEN4_IN_SCRIPT:-}" ]] && command -v script >
   trap finish_chat_log EXIT
   trap ':' INT TERM
 
-  printf -v CMD_STR '%q ' "$CLI_BIN" "${ARGS[@]}" "${PASS_ARGS[@]}"
+  printf -v CMD_STR '%q ' "$CLI_BIN" "${QWEN4_COMMON_ARGS[@]}" "${PASS_ARGS[@]}"
   export QWEN4_IN_SCRIPT=1
   set +e
-  script -q -f >(LC_ALL=C sed -u -E $'s/\r//g; s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g' > "$CHAT_LOG") -c "$CMD_STR"
+  script -q -f >(
+    LC_ALL=C sed -u -E $'
+      /^Script started on /d
+      /^Script done on /d
+      s/\r//g
+      s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g
+      s/\x1b\\][^\x07\x1b]*(\x07|\x1b\\\\)//g
+      :b
+      s/[^\x08]\x08//g
+      tb
+      s/\x08//g
+    ' > "$CHAT_LOG"
+  ) -c "$CMD_STR"
   rc=$?
   set -e
   exit "$rc"
 fi
 
-exec "$CLI_BIN" "${ARGS[@]}" "${PASS_ARGS[@]}"
+exec "$CLI_BIN" "${QWEN4_COMMON_ARGS[@]}" "${PASS_ARGS[@]}"

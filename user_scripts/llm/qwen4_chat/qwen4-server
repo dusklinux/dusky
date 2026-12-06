@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Hardware-tuned OpenAI-compatible llama-server launcher for Qwen4-35B-A3B-OBLITERATED (OpenCode/tool use)
+
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd -P)"
+# shellcheck source=./qwen4-common.sh
+source "${SCRIPT_DIR}/qwen4-common.sh"
+
+if [[ ! -x "$SERVER_BIN" ]]; then
+  echo "ERROR: llama-server binary not found or not executable: ${SERVER_BIN}" >&2
+  echo "Run ${SCRIPT_DIR}/setup.sh first." >&2
+  exit 1
+fi
+
+verify_gguf_file "$MODEL_PATH"
+init_qwen4_env_and_args
+stop_existing_instances
+
+HOST="${QWEN4_HOST:-127.0.0.1}"
+PORT="${QWEN4_PORT:-8080}"
+ALIAS="${QWEN4_ALIAS:-qwen4}"
+
+exec "$SERVER_BIN" "${QWEN4_COMMON_ARGS[@]}" \
+  -np 1 \
+  --alias "$ALIAS" \
+  --host "$HOST" --port "$PORT" \
+  "$@"

@@ -99,8 +99,9 @@ if [[ $FORCE_REBUILD -eq 1 || ! -x "$CLI_BIN" ]]; then
   cmake --build "${SRC_DIR}/build" -j "$(nproc)" --target llama-cli llama-bench llama-server
 fi
 
-chmod +x "${SCRIPT_DIR}/qwen4-chat" "${SCRIPT_DIR}/setup.sh"
+chmod +x "${SCRIPT_DIR}/qwen4-chat" "${SCRIPT_DIR}/qwen4-server" "${SCRIPT_DIR}/setup.sh"
 mkdir -p "$(dirname "$BIN_LINK")"
 ln -sfn "${SCRIPT_DIR}/qwen4-chat" "$BIN_LINK"
+ln -sfn "${SCRIPT_DIR}/qwen4-server" "$(dirname "$BIN_LINK")/qwen4-server"
 
-echo "Setup complete. Launch terminal chat with: qwen4-chat"
+echo "Setup complete. Launch terminal chat with: qwen4-chat (or server for OpenCode with: qwen4-server)"
