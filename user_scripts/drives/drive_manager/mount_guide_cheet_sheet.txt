@@ -4,6 +4,7 @@
 Runtime reference for Arch Linux (rolling), Wayland/Hyprland:
   Linux 7.3+ (7.4 tested) | Python 3.15+ (3.15.1 tested) | util-linux 2.42+
   cryptsetup 2.8+ | systemd 262+ | rclone 1.76+ | fusermount3 3.18+ | lsof 4.99+
+  Script version: 2026.12.1
 
 --------------------------------------------------------------------------------
  1. CLI USAGE & RUNTIME BEHAVIOUR
@@ -23,31 +24,56 @@ Runtime reference for Arch Linux (rolling), Wayland/Hyprland:
 
   Engine guarantees:
   * Never runs as root; every privileged step is an individual 'sudo -n <cmd>' (timed
-    privileged calls run under coreutils 'timeout --kill-after=5'). The only interactive
-    sudo call is 'sudo -v' for local-drive operations, acquired after the instance flock,
-    refreshed every 60 s by a daemon thread, and re-verified before parallel phases.
+    privileged calls run under coreutils 'timeout --kill-after=5', distinguishing real
+    timeouts from early SIGKILL/OOM kills). The only interactive sudo call is 'sudo -v'
+    for local-drive operations, acquired after the instance flock, refreshed every 60 s
+    by a daemon thread, and re-verified before parallel phases.
+  * Clean cancellation: interruptible long-running/read-only commands (cryptsetup open,
+    lsof, blkid, hooks, rclone probes) are tracked and terminated via 'sudo -n kill' or
+    process-group signals on Ctrl-C, SIGTERM, or SIGHUP, shutting down parallel pools
+    immediately without aborting in-flight mount/umount/cryptsetup-close syscalls.
   * All interactive prompts (passphrase, FTP credentials, busy-process resolver) run ONLY
     on the main thread. Parallel workers return NEEDS_PASSPHRASE or NEEDS_INTERACTION and
     are finished sequentially on the main thread (busy lock retries resume at unmount
     without re-running pre_lock or stop_trim).
+  * Keyring unlock state is tri-state per run (untried / unlocked / unavailable): once a
+    Wayland Secret Service prompt is dismissed or Secret Service is unavailable, no
+    repeated unlock dialogs are shown for remaining drives. Prompted credentials that
+    pass container open or FTP mount+RC verification are saved on the main thread even
+    if a subsequent post_unlock hook fails.
   * One mutating instance at a time: flock on $XDG_RUNTIME_DIR/drive_manager/drive_manager.lock.
   * Mount truth comes from /proc/self/mountinfo (parent_id stack, maj:min match, btrfs-aware,
-    memoized /dev/ source resolution); crypt truth from /sys/class/block/<part>/holders and
-    /sys/class/block/dm-N/dm/uuid (distinguishing live mappings, dead ghosts including
-    unplug+replug, and live foreign clones).
+    memoized /dev/ source resolution, nested submount inspection); crypt truth from
+    /sys/class/block/<part>/holders and /sys/class/block/dm-N/dm/uuid (distinguishing
+    live mappings, dead ghosts including unplug+replug, and live foreign clones).
+  * Freshly opened dm-crypt nodes (/dev/dm-N) are probed immediately with uncached
+    'blkid -p -s TYPE -s UUID -o export' (2 s settle grace only if dm-N has not appeared
+    yet), strictly verifying inner_uuid and surfacing ambivalent signatures (rc=8) without
+    /run/blkid/blkid.tab cache staleness or 15 s udev polling.
   * The configured mountpoint is canonical: divergent mounts are unmounted and relocated,
     and empty stale directories under /mnt, /media, /run/media, /home are pruned (never
-    climbing inside $HOME). A non-blocking warning is emitted if a local mountpoint is
-    already non-empty before mounting.
-  * TRIM runs only when non-rotational, discard-capable (queue/discard_max_bytes > 0),
-    supported FS, and no discard* mount option is active. Dispatched as:
-    'systemd-run --quiet --collect --no-block -p Nice=19 -p IOSchedulingClass=idle fstrim'
+    climbing inside $HOME). Local mountpoints reject leaf symlinks and non-directory files;
+    $HOME-relative mountpoints are created unprivileged (and any root-owned pre-existing
+    directory healed) before mounting. A non-blocking warning is emitted if a local
+    mountpoint is already non-empty before mounting.
+  * Disconnected SIMPLE mounts (backing /dev/* node gone, including after replugging at
+    a new block node) are reported as Stale and automatically detached on unlock or lock.
+  * Busy-process resolver runs 'sudo lsof -w -n -P -F pcuL +f' with '-e' exemptions for
+    unrelated FUSE/network mounts and a 15 s timeout. It displays login names (UID
+    fallback), skips drive_manager and ancestor shells (advising 'cd' out), offers
+    [y/n/a=all/q=quit], and inspects mountinfo for nested child submounts whenever lsof
+    finds no userspace holders.
+  * TRIM runs only when non-rotational, writable (skipped on 'ro' mounts; $HOME chown is
+    also skipped on 'ro'), discard-capable (queue/discard_max_bytes > 0), supported FS,
+    and no discard/discard=* mount option is active. Dispatched as:
+    'systemd-run --quiet --collect --no-block -p Nice=19 -p IOSchedulingClass=idle fstrim --quiet-unsupported <mountpoint>'
     (inspect via 'journalctl -u drive-manager-trim-<name>.service').
   * CPU Accelerator: ref-counted KDF-only helper that temporarily onlines offlined
     performance cores in a single batched privileged call only during 'cryptsetup open'
-    KDF execution (never during lock, SIMPLE unlocks, or idle passphrase prompts), and
-    restores them cleanly on exit, atexit, SIGTERM, or SIGHUP. Override P-core discovery
-    via DRIVE_MANAGER_PCORES (e.g. '0-11').
+    KDF execution (never during lock, SIMPLE unlocks, or idle passphrase prompts),
+    pre-tracks candidate cores for mid-call exception safety, and restores them cleanly
+    on exit, finally, atexit, SIGTERM, or SIGHUP. Override P-core discovery via
+    DRIVE_MANAGER_PCORES (e.g. '0-11').
   * Status table states:
       Local : Mounted | Unmounted | Divergent | Stale | Conflict
               (CRYPT: open | closed | absent | ghost | stale)
@@ -61,13 +87,16 @@ Search order: 1. $XDG_CONFIG_HOME/drive_manager/drives.toml (default ~/.config/.
 
   [drives.<name>]
   type          = "PROTECTED" | "SIMPLE" | "FTP"  REQUIRED
-  mountpoint    = "/mnt/x" | "~/x"                REQUIRED, absolute after ~/$VAR expansion, not / or $HOME
+  mountpoint    = "/mnt/x" | "~/x"                REQUIRED, absolute after ~/$VAR expansion,
+                                                  '..' collapsed & parent resolved (leaf symlink
+                                                  not followed and rejected at mount), not / or $HOME
   outer_uuid    = "<UUID or GPT PARTUUID>"        REQUIRED for local drives, forbidden for FTP (case-sensitive)
   inner_uuid    = "<UUID>"                        REQUIRED for PROTECTED, forbidden for SIMPLE and FTP
   hint          = "<string>"                      OPTIONAL, displayed before manual prompts
   fstype        = "ext4"|"btrfs"|"ntfs"|"exfat".. OPTIONAL, in-kernel ntfs driver ('ntfs3' rejected)
   mount_options = ["a", "b=c"]                    OPTIONAL, one option per element, "force" rejected
-  symlinks      = ["~/.link"]                     OPTIONAL, must not collide with any mountpoint
+  symlinks      = ["~/.link"]                     OPTIONAL, parent-normalized; must not collide with
+                                                  any mountpoint in either direction
   post_unlock   = ["cmd", ...]                    OPTIONAL, string or list of unprivileged commands
   pre_lock      = ["cmd", ...]                    OPTIONAL, string or list of unprivileged commands
   post_lock     = ["cmd", ...]                    OPTIONAL, string or list of unprivileged commands
@@ -76,8 +105,10 @@ Search order: 1. $XDG_CONFIG_HOME/drive_manager/drives.toml (default ~/.config/.
   remote        = "<name>"                        OPTIONAL for FTP (unique rclone cache identity; defaults to name)
 
 Rejected at load time (exit 1, before sudo): unknown keys, malformed/incorrect-case UUIDs,
-duplicate UUIDs / mountpoints / symlinks / FTP remotes across drives, inner_uuid on SIMPLE,
-retired fstype "ntfs3", "force" mount option, empty tables.
+duplicate UUIDs / mountpoints / symlinks / FTP remotes across drives, overlapping
+mountpoints or bidirectional symlink/mountpoint collisions (symlink containing or inside
+any mountpoint), inner_uuid on SIMPLE, retired fstype "ntfs3", "force" mount option,
+empty tables.
 
 Non-POSIX ownership: ntfs, vfat, exfat, and msdos automatically receive the invoking user's
 uid and gid at mount time even when custom mount_options omit them (explicit uid=/gid= values
@@ -159,30 +190,39 @@ f2fs    | flash only    | atgc,gc_merge,lazytime,compress_algorithm=zstd:6     |
   (LUKS SSD flags match crypttab discard,no-read-workqueue,no-write-workqueue)
 * Local mounts pass the resolved block source directly (--source /dev/mapper/luks-<outer_uuid>
   for PROTECTED; resolved block device for SIMPLE), avoiding redundant libblkid rescans and
-  duplicate-UUID ambiguity.
+  duplicate-UUID ambiguity. Freshly opened dm-crypt nodes are verified with uncached
+  'blkid -p' against inner_uuid (ambivalent rc=8 signatures fail fast with a wipefs hint).
+  Stale mappings encountered during unlock use the same 5x close retry loop before re-opening.
 * Format new containers 4K-aligned:  cryptsetup luksFormat --type luks2 --sector-size 4096 <dev>
 * Make LUKS2 workqueue/discard flags persistent in the header:
     sudo cryptsetup --persistent --allow-discards --perf-no_read_workqueue --perf-no_write_workqueue refresh luks-<outer_uuid>
 * NTFS: always mounted '-i -t ntfs' — the Linux 7.1+ in-kernel driver (iomap/folio,
   full read/write, high performance; docs: https://docs.kernel.org/filesystems/ntfs.html).
-  Legacy 'ntfs3' and FUSE 'ntfs-3g' are never used. Supported: windows_names, iocharset=utf8,
-  preallocated_size=. Unsupported/deprecated: force (rejected), prealloc, delalloc, nls=.
+  Legacy 'ntfs3' and FUSE 'ntfs-3g' are never used; no pre-mount modprobe subprocess is
+  spawned (/proc/filesystems is checked only if mount fails). Supported: windows_names,
+  iocharset=utf8, preallocated_size=. Unsupported/deprecated: force (rejected), prealloc,
+  delalloc, nls=. Rotational disks also warn on any discard or discard=* option.
 * Lifecycle Hooks: drives.toml supports 'post_unlock', 'pre_lock', and 'post_lock' commands
   (strings or lists of strings, executed unprivileged with $DRIVE_NAME, $DRIVE_MOUNTPOINT,
-  $DRIVE_TYPE, and $DRIVE_FSTYPE). Any hook failure returns failure; failed pre_lock aborts
-  before unmount. Lock is idempotent: already-unmounted/closed drives short-circuit cleanly
-  without running pre_lock against an unmounted directory.
+  $DRIVE_TYPE, and $DRIVE_FSTYPE; 120 s timeout per command). Any hook failure returns
+  failure; failed pre_lock aborts before unmount. Unlock re-runs post_unlock even when a
+  drive is already mounted to keep dependent services converged. Lock is idempotent:
+  already-unmounted/closed drives short-circuit cleanly, and pre_lock runs only when the
+  drive is actually mounted (for both local and FTP drives).
   Close Firefox before locking browser; --force does not bypass its profile lock.
   The Firefox service uses --disk-fallback: insufficient RAM/disk headroom or an active
   disk profile keeps Firefox on disk without failing unlock. The resync timer skips
   these disk profiles. Changed checkpoint files use atomic replacement, requiring
   temporary space; a failed checkpoint retains RAM data and the previous disk files.
-* Teardown ladder: check state (short-circuit if already locked) -> pre_lock hooks (when
-  mounted) -> cancel queued TRIM unit (best-effort) -> umount -i deepest-first (up to 5x,
-  busy resolver, aborts immediately if user declines kill, detaches dead unplugged SIMPLE
-  mounts, refuses foreign mounts) -> blockdev --flushbufs -> cryptsetup close -> 5x retry
-  -> cryptsetup close --deferred (reported as FAILURE until gone) -> post_lock hooks
-  -> forensics (lsof, sysfs holders, cryptsetup status).
+* Teardown ladder: check state (short-circuit if already locked) -> pre_lock hooks (only
+  when mounted) -> cancel queued TRIM unit (best-effort) -> umount -i deepest-first (up to
+  5x, lsof busy resolver with FUSE/network '-e' exemptions, ancestor shell protection,
+  [y/n/a/q], and nested submount detection; aborts immediately if user declines kill;
+  detaches dead unplugged/replugged SIMPLE mounts; refuses foreign mounts) -> blockdev
+  --flushbufs (10 s timeout; skipped when physical device is absent or mapping is dead)
+  -> cryptsetup close -> 5x retry -> on clean close: post_lock hooks; if still held:
+  cryptsetup close --deferred (reported as FAILURE without running post_lock) -> forensics
+  (lsof with '-e' exemptions & 15 s timeout, sysfs holders, cryptsetup status).
 * Verify a mapping any time:  sudo cryptsetup status luks-<outer_uuid> ; lsblk --tree /dev/disk/by-uuid/<outer_uuid>
 
 --------------------------------------------------------------------------------
@@ -206,9 +246,10 @@ Usernames cannot have surrounding whitespace; CR/LF/NUL are refused in either
 field. Password spaces and punctuation are preserved. Optional authenticated login
 uses the username/password YOU provide; no phone settings are changed and the SSH
 password is never assumed to be the FTP password. Unlock retrieves the saved
-credentials; if unavailable it prompts on the main thread and saves them after a
-successful mount. FTP has no plaintext failed-attempt history. Changing saved
-credentials takes effect on the next mount.
+credentials; if unavailable it prompts on the main thread and saves them right
+after mount and RC VFS verification succeed (even if a post_unlock hook fails).
+FTP has no plaintext failed-attempt history. Changing saved credentials takes
+effect on the next mount.
 
 Dependencies: rclone, fuse3, systemd user manager, a Secret Service provider,
 python-rich, python-keyring, python-secretstorage installed for the shebang Python
@@ -251,13 +292,14 @@ that the phone is currently reachable.
 
 FTP-only unlock/lock uses no sudo, CPU changes, UUID probing, cryptsetup, or TRIM.
 Mixed FTP/local requests keep normal parallel local behavior. On lock, already
-unmounted/stopped entries still verify no dirty cache remains before succeeding.
-For active mounts, pending or failed uploads are given up to 30 seconds; failure
-retains the mount and cache. Dirty cache metadata is checked too; clean cache
-files/directories disappearing during rclone eviction do not abort the scan, while
-unreadable or malformed metadata still fails lock. Unknown service state never
-counts as stopped. Normal 'fusermount3 -u' runs before service stop: busy open
-files cause failure and keep the service alive. Close files/editors and retry;
+unmounted/stopped entries still verify no dirty cache remains before succeeding,
+and pre_lock hooks run only when the mountpoint is actually mounted. For active
+mounts (with a live MainPID), pending or failed uploads are given up to 30 seconds;
+failure retains the mount and cache. Dirty cache metadata is checked too; clean
+cache files/directories disappearing during rclone eviction do not abort the scan,
+while unreadable or malformed metadata still fails lock. Unknown service state
+never counts as stopped. Normal 'fusermount3 -u' runs before service stop: busy
+open files cause failure and keep the service alive. Close files/editors and retry;
 never force/lazily detach or kill editors. Any unsent metadata discovered after
 teardown returns failure; unlock with the same endpoint/remote to resume. Do not
 run a second mount using the same remote/cache concurrently or stop the service
@@ -268,9 +310,10 @@ when it is no longer busy. Recovery checks the exact kernel mount identity, FUSE
 owner, remote source, and endpoint; unrelated/unverified mounts remain untouched.
 Unlock resumes pending writes from the same cache. A rejected login/service exit
 is detected promptly with the journal command shown; use set-password to correct
-saved credentials before retrying. A verified service stuck before mounting can be
-cancelled with lock without a VFS socket; any unsent cache bytes are retained and
-reported as incomplete.
+saved credentials before retrying. A verified service stuck before mounting or in
+a transitional activating/deactivating state (MainPID=0) can be cancelled with lock
+without a VFS socket (verified via runtime config and mount record when mounted);
+any unsent cache bytes are retained and reported as incomplete.
 
 Settings: direct I/O, writes-only VFS cache, write-back 1ms, directory cache 1s.
 A positive 1ms write-back delay selects rclone's asynchronous upload queue and

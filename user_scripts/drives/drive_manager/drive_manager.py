@@ -12,12 +12,16 @@
 
  Design:
   - Kernel-native truth sources: /proc/self/mountinfo (parent_id stack, maj:min
-    match, btrfs anon-dev aware), /sys/class/block/*/holders + dm/uuid (live,
-    stale, and ghost mapper discovery), /sys/.../queue/{rotational,discard_max_bytes}.
+    match, btrfs anon-dev aware, nested submount inspection),
+    /sys/class/block/*/holders + dm/uuid (live, stale, and ghost mapper
+    discovery), /sys/.../queue/{rotational,discard_max_bytes}, direct
+    'blkid -p' superblock verification on freshly opened dm-crypt nodes.
   - sudo boundary: 'sudo -v' primed once on the main thread, kept alive by a
     daemon thread (sudo -n -v / 60 s); every privileged command runs via
     'sudo -n' (with coreutils 'timeout' for timed calls) so a password prompt
-    never collides with a cryptsetup stdin pipe.
+    never collides with a cryptsetup stdin pipe. Interruptible privileged
+    children are tracked and cleanly signalled via 'sudo -n kill' on Ctrl-C /
+    SIGTERM / SIGHUP.
   - Interactive prompts (passphrase, FTP credentials, busy-process resolver)
     run ONLY on the main thread. Parallel workers return NEEDS_PASSPHRASE or
     NEEDS_INTERACTION for sequential main-thread completion.
@@ -30,8 +34,9 @@
     'ntfs-3g' are never used). Non-POSIX filesystems always receive invoking
     user uid/gid.
   - TRIM: fstrim dispatched as a transient systemd unit (systemd-run --collect
-    --no-block, idle IO class) only when non-rotational, discard-capable, and
-    no discard mount option is active; cancelled safely during teardown.
+    --no-block, idle IO class) only when non-rotational, writable,
+    discard-capable, and no discard mount option is active; cancelled safely
+    during teardown.
   - CPU Accelerator: ref-counted KDF-only helper that temporarily onlines
     offlined performance cores in a single batched call during cryptsetup open.
   - Lifecycle Hooks: configurable pre_lock, post_lock, and post_unlock commands.
@@ -52,7 +57,6 @@ import threading
 import time
 import tomllib
 from dataclasses import dataclass
-from functools import cache
 from pathlib import Path
 from typing import Final, NamedTuple
 
@@ -83,10 +87,12 @@ except ImportError as exc:
 # ------------------------------------------------------------------------------
 #  CONSTANTS
 # ------------------------------------------------------------------------------
-VERSION: Final = "2026.12.0"
-FILESYSTEM_TIMEOUT: Final = 15          # by-uuid poll per UUID (seconds, single deadline)
-FILESYSTEM_POLL_INTERVAL: Final = 0.1
+VERSION: Final = "2026.12.1"
+DM_SETTLE_TIMEOUT: Final = 2.0          # brief dm-node appearance grace after cryptsetup open
+DM_SETTLE_POLL: Final = 0.05
 CRYPTSETUP_TIMEOUT: Final = 180         # argon2id on a throttled laptop can take >30 s
+LSOF_TIMEOUT: Final = 15.0
+FLUSHBUFS_TIMEOUT: Final = 10.0
 LOCK_MAX_RETRIES: Final = 5
 LOCK_RETRY_DELAY: Final = 1.0
 UMOUNT_MAX_ATTEMPTS: Final = 5
@@ -99,7 +105,7 @@ MAX_PARALLEL: Final = 8
 MAX_PARALLEL_KDF: Final = 2             # concurrent Argon2 opens (RAM pressure)
 ATTEMPT_HISTORY_CAP: Final = 50
 ATTEMPT_HISTORY_SHOW: Final = 6
-HOOK_TIMEOUT: Final = 30.0
+HOOK_TIMEOUT: Final = 120.0
 
 EXIT_OK: Final = 0
 EXIT_FAIL: Final = 1
@@ -107,6 +113,7 @@ EXIT_CANCEL: Final = 130
 
 NON_POSIX_FSTYPES: Final = frozenset({"ntfs", "vfat", "exfat", "msdos"})
 TRIM_FSTYPES: Final = frozenset({"ext4", "xfs", "f2fs", "vfat", "exfat", "ntfs", "btrfs"})
+LSOF_EXEMPT_NETWORK_FSTYPES: Final = frozenset({"nfs", "nfs4", "cifs", "smb3"})
 FSTYPE_ALIASES: Final = {"fat32": "vfat", "fat": "vfat"}
 PRUNE_ROOTS: Final = (Path("/mnt"), Path("/media"), Path("/run/media"), Path("/home"))
 SYSFS_CPU: Final = Path("/sys/devices/system/cpu")
@@ -116,21 +123,18 @@ err_console = Console(stderr=True)
 print_lock = threading.RLock()
 KDF_SLOTS = threading.Semaphore(MAX_PARALLEL_KDF)
 _lock_fd: int | None = None
-_keyring_unlocked: bool = False
 
 
-@cache
-def kernel_ntfs_driver() -> str:
-    """The NTFS mount type: always 'ntfs' (Linux 7.1+ in-kernel implementation)."""
-    try:
-        fs_list = Path("/proc/filesystems").read_text().split()
-        if "ntfs" not in fs_list:
-            res = run(["modprobe", "-n", "ntfs"], new_session=False)
-            if not res.ok:
-                warn("Kernel module 'ntfs' not found; NTFS mounts may fail unless built into kernel.")
-    except OSError:
-        pass
-    return "ntfs"
+class _KeyringState(enum.Enum):
+    UNTRIED = enum.auto()
+    UNLOCKED = enum.auto()
+    UNAVAILABLE = enum.auto()
+
+
+_keyring_state: _KeyringState = _KeyringState.UNTRIED
+_cancel_event = threading.Event()
+_active_procs_lock = threading.Lock()
+_active_procs: dict[int, tuple[subprocess.Popen[bytes], bool, bool, bool]] = {}
 
 
 def is_ntfs_fstype(fstype: str | None) -> bool:
@@ -228,7 +232,12 @@ class DriveDevices(NamedTuple):
     outer_dev: Path | None
     mapping: CryptMapping | None
     fs_dev: Path | None
-    by_uuid: Path | None
+
+
+class SuperblockInfo(NamedTuple):
+    fstype: str | None
+    uuid: str | None
+    ambivalent: bool = False
 
 
 class Cmd(NamedTuple):
@@ -279,33 +288,48 @@ def cancel_exit() -> None:
 # ------------------------------------------------------------------------------
 #  SUBPROCESS PRIMITIVES & SUDO LIFECYCLE
 # ------------------------------------------------------------------------------
-def _terminate_child(proc: subprocess.Popen[bytes], *, use_pg: bool) -> None:
-    """Stop and reap a timed-out or interrupted child, including its process group when isolated."""
-    if use_pg:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            pass
-    else:
-        try:
-            proc.terminate()
-        except (ProcessLookupError, PermissionError):
-            pass
+def _signal_sudo_pids(pids: list[int], sig: str) -> None:
+    if not pids:
+        return
+    run(
+        ["sudo", "-n", "kill", f"-{sig}", *(str(p) for p in pids)],
+        timeout=5, new_session=False, track=False,
+    )
+
+
+def _terminate_child(proc: subprocess.Popen[bytes], *, use_pg: bool, is_sudo: bool = False) -> None:
+    """Stop and reap a timed-out or interrupted child, crossing sudo cleanly when privileged."""
+    if proc.poll() is None:
+        if is_sudo:
+            _signal_sudo_pids([proc.pid], "TERM")
+        elif use_pg:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                pass
+        else:
+            try:
+                proc.terminate()
+            except (ProcessLookupError, PermissionError):
+                pass
     try:
         proc.communicate(timeout=2)
         return
     except subprocess.TimeoutExpired:
         pass
-    if use_pg:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
     if proc.poll() is None:
-        try:
-            proc.kill()
-        except (ProcessLookupError, PermissionError):
-            pass
+        if is_sudo:
+            _signal_sudo_pids([proc.pid], "KILL")
+        elif use_pg:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        else:
+            try:
+                proc.kill()
+            except (ProcessLookupError, PermissionError):
+                pass
     for stream in (proc.stdin, proc.stdout, proc.stderr):
         if stream is not None:
             try:
@@ -318,14 +342,59 @@ def _terminate_child(proc: subprocess.Popen[bytes], *, use_pg: bool) -> None:
         err(f"Timed-out child PID {proc.pid} is uninterruptible; inspect it before retrying.")
 
 
+def cancel_active_processes() -> None:
+    """Signal all tracked interruptible children (both sudo and unprivileged) on cancellation."""
+    _cancel_event.set()
+    with _active_procs_lock:
+        targets = [
+            (proc, use_pg, is_sudo)
+            for proc, use_pg, is_sudo, interruptible in _active_procs.values()
+            if interruptible and proc.poll() is None
+        ]
+    if not targets:
+        return
+    sudo_pids = [proc.pid for proc, _, is_sudo in targets if is_sudo]
+    _signal_sudo_pids(sudo_pids, "TERM")
+    for proc, use_pg, is_sudo in targets:
+        if is_sudo or proc.poll() is not None:
+            continue
+        try:
+            if use_pg:
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if all(proc.poll() is not None for proc, _, _ in targets):
+            return
+        time.sleep(0.05)
+    still_sudo = [proc.pid for proc, _, is_sudo in targets if is_sudo and proc.poll() is None]
+    _signal_sudo_pids(still_sudo, "KILL")
+    for proc, use_pg, is_sudo in targets:
+        if is_sudo or proc.poll() is not None:
+            continue
+        try:
+            if use_pg:
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
 def run(argv: list[str], *, stdin: bytes | None = None, timeout: float | None = None,
-        new_session: bool = True, env: dict[str, str] | None = None) -> Cmd:
-    """Run argv (shell=False), always capturing output. Never raises.
+        new_session: bool = True, env: dict[str, str] | None = None,
+        is_sudo: bool = False, interruptible: bool = True, track: bool = True) -> Cmd:
+    """Run argv (shell=False), always capturing output. Never raises except BaseException.
 
     new_session=True isolates the child in its own process group so a timeout
     can reap the whole group. sudo callers MUST pass False: the sudo ticket
     is bound to our terminal session, and a setsid child never matches it.
     """
+    if track and interruptible and _cancel_event.is_set():
+        return Cmd(-1, "", "cancelled")
     try:
         proc = subprocess.Popen(
             argv,
@@ -335,14 +404,26 @@ def run(argv: list[str], *, stdin: bytes | None = None, timeout: float | None = 
         )
     except OSError as e:
         return Cmd(-1, "", f"{argv[0]}: {e.strerror}")
+    if track:
+        with _active_procs_lock:
+            _active_procs[proc.pid] = (proc, new_session, is_sudo, interruptible)
+        if interruptible and _cancel_event.is_set():
+            _terminate_child(proc, use_pg=new_session, is_sudo=is_sudo)
+            with _active_procs_lock:
+                _active_procs.pop(proc.pid, None)
+            return Cmd(-1, "", "cancelled")
     try:
         out, errtxt = proc.communicate(stdin, timeout=timeout)
     except subprocess.TimeoutExpired:
-        _terminate_child(proc, use_pg=new_session)
+        _terminate_child(proc, use_pg=new_session, is_sudo=is_sudo)
         return Cmd(-1, "", f"timed out after {timeout}s: {' '.join(argv)}")
     except BaseException:
-        _terminate_child(proc, use_pg=new_session)
+        _terminate_child(proc, use_pg=new_session, is_sudo=is_sudo)
         raise
+    finally:
+        if track:
+            with _active_procs_lock:
+                _active_procs.pop(proc.pid, None)
     return Cmd(proc.returncode, out.decode(errors="replace"), errtxt.decode(errors="replace"))
 
 
@@ -361,7 +442,7 @@ class Sudo:
 
     @classmethod
     def ensure(cls) -> None:
-        if run(["sudo", "-n", "-v"], new_session=False).ok:
+        if run(["sudo", "-n", "-v"], new_session=False, track=False).ok:
             return
         log("sudo timestamp expired; re-authenticating...")
         cls.prime()
@@ -375,7 +456,7 @@ class Sudo:
 
         def loop() -> None:
             while not cls._stop.wait(SUDO_KEEPALIVE_INTERVAL):
-                run(["sudo", "-n", "-v"], new_session=False)
+                run(["sudo", "-n", "-v"], new_session=False, track=False)
 
         threading.Thread(target=loop, daemon=True, name="sudo-keepalive").start()
 
@@ -384,13 +465,15 @@ class Sudo:
         cls._stop.set()
 
 
-def sudo(argv: list[str], *, stdin: bytes | None = None, timeout: float | None = None, report: bool = True) -> Cmd:
+def sudo(argv: list[str], *, stdin: bytes | None = None, timeout: float | None = None,
+         report: bool = True, interruptible: bool = False) -> Cmd:
     """Privileged call. 'sudo -n' guarantees no password prompt can ever touch stdin.
 
     Timed commands run under coreutils 'timeout --kill-after=5' inside the root
-    context so a hung privileged child is reliably terminated without hitting
-    unprivileged PermissionError on kill().
+    context so a hung privileged child is reliably terminated.
     """
+    if interruptible and _cancel_event.is_set():
+        return Cmd(-1, "", "cancelled")
     if timeout is not None:
         cmd = ["sudo", "-n", "timeout", "--kill-after=5", f"{timeout:g}", *argv]
         outer_timeout: float | None = timeout + 10
@@ -398,16 +481,28 @@ def sudo(argv: list[str], *, stdin: bytes | None = None, timeout: float | None =
         cmd = ["sudo", "-n", *argv]
         outer_timeout = None
 
-    res = run(cmd, stdin=stdin, timeout=outer_timeout, new_session=False)
-    if res.rc == 1 and res.errtxt.strip() and not run(["sudo", "-n", "-v"], new_session=False).ok:
+    t0 = time.monotonic()
+    res = run(cmd, stdin=stdin, timeout=outer_timeout, new_session=False,
+              is_sudo=True, interruptible=interruptible)
+    elapsed = time.monotonic() - t0
+    if (res.rc == 1 and res.errtxt.strip() and not _cancel_event.is_set()
+            and not run(["sudo", "-n", "-v"], new_session=False, track=False).ok):
         if threading.current_thread() is threading.main_thread():
             Sudo.ensure()
-            res = run(cmd, stdin=stdin, timeout=outer_timeout, new_session=False)
+            t0 = time.monotonic()
+            res = run(cmd, stdin=stdin, timeout=outer_timeout, new_session=False,
+                      is_sudo=True, interruptible=interruptible)
+            elapsed = time.monotonic() - t0
         else:
             err("sudo timestamp expired during worker execution.")
-    if timeout is not None and res.rc in (124, 137):
-        res = Cmd(-1, res.out, f"timed out after {timeout}s: {' '.join(argv)}")
-    if not res.ok and report and res.errtxt.strip():
+    if timeout is not None:
+        if res.rc == 124 or (res.rc == 137 and elapsed >= timeout):
+            res = Cmd(-1, res.out, f"timed out after {timeout}s: {' '.join(argv)}")
+        elif res.rc == 137 and not _cancel_event.is_set():
+            detail = res.errtxt.strip()
+            msg = f"killed by SIGKILL (possible OOM) after {elapsed:.1f}s: {' '.join(argv)}"
+            res = Cmd(137, res.out, f"{detail} ({msg})" if detail else msg)
+    if not res.ok and report and res.errtxt.strip() and not _cancel_event.is_set():
         err(f"{escape(argv[0])} failed (rc={res.rc}): {escape(res.errtxt.strip())}")
     return res
 
@@ -503,6 +598,22 @@ def device_majmin(dev: Path | None) -> str | None:
     return f"{os.major(st.st_rdev)}:{os.minor(st.st_rdev)}"
 
 
+def is_ro_mount(entry: MountEntry | None) -> bool:
+    if entry is None:
+        return False
+    return "ro" in entry.options.split(",") or "ro" in entry.super_options.split(",")
+
+
+def is_dead_local_mount(entry: MountEntry, expected_fstype: str | None) -> bool:
+    """True when entry is a non-FUSE /dev/* mount whose backing block node has disappeared."""
+    return (
+        not entry.fstype.startswith("fuse")
+        and entry.source.startswith("/dev/")
+        and not Path(entry.source).exists()
+        and (expected_fstype is None or entry.fstype.lower() == expected_fstype.lower())
+    )
+
+
 class MountSnapshot:
     """Single-read /proc/self/mountinfo snapshot with memoized /dev source maj:min resolution."""
 
@@ -562,6 +673,23 @@ class MountSnapshot:
         parents = {e.parent_id for e in stack}
         top = [e for e in stack if e.mount_id not in parents]
         return top[0] if len(top) == 1 else stack[-1]
+
+    def child_mounts(self, parent: MountEntry) -> list[MountEntry]:
+        """Nested mounts directly stacked beneath parent."""
+        return [e for e in self.entries if e.parent_id == parent.mount_id and e.target != parent.target]
+
+    def lsof_exempt_args(self, exclude_target: Path | None = None) -> list[str]:
+        """'-e <mp>' flags to keep lsof from blocking on unrelated FUSE/network mounts."""
+        skip = exclude_target.absolute() if exclude_target is not None else None
+        targets: set[str] = set()
+        for e in self.entries:
+            if e.fstype.startswith("fuse") or e.fstype in LSOF_EXEMPT_NETWORK_FSTYPES:
+                if skip is None or e.target != skip:
+                    targets.add(str(e.target))
+        args: list[str] = []
+        for t in sorted(targets):
+            args.extend(("-e", t))
+        return args
 
     def matches(self, entry: MountEntry, dev: Path | None, fstype: str | None) -> bool:
         """True when entry is a managed kernel mount backed by dev with the expected fstype."""
@@ -636,8 +764,31 @@ def is_discard_supported(dev: Path | None) -> bool:
     return False
 
 
+def probe_superblock(dev: Path) -> SuperblockInfo:
+    """Low-level uncached libblkid superblock probe (avoids /run/blkid/blkid.tab staleness)."""
+    res = sudo(
+        ["blkid", "-p", "-s", "TYPE", "-s", "UUID", "-o", "export", str(dev)],
+        timeout=10, report=False, interruptible=True,
+    )
+    if res.rc == 8:
+        return SuperblockInfo(None, None, ambivalent=True)
+    if not res.ok:
+        return SuperblockInfo(None, None, False)
+    fstype: str | None = None
+    uuid: str | None = None
+    for line in res.out.splitlines():
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        if key == "TYPE":
+            fstype = normalize_fstype(val)
+        elif key == "UUID":
+            uuid = val.strip() or None
+    return SuperblockInfo(fstype, uuid, False)
+
+
 def probe_fstype(dev: Path | None, *, privileged: bool = False) -> str | None:
-    """libblkid superblock type: udev DB first (zero subprocess), privileged blkid or lsblk fallback."""
+    """libblkid superblock type: udev DB first (zero subprocess), uncached blkid -p or lsblk fallback."""
     if dev is None:
         return None
     mm = device_majmin(dev)
@@ -650,9 +801,9 @@ def probe_fstype(dev: Path | None, *, privileged: bool = False) -> str | None:
         except OSError:
             pass
     if privileged:
-        res = sudo(["blkid", "-o", "value", "-s", "TYPE", str(dev)], timeout=10, report=False)
-        if res.ok and res.out.strip():
-            return normalize_fstype(res.out.strip())
+        sb = probe_superblock(dev)
+        if sb.fstype:
+            return sb.fstype
     res = run(["lsblk", "--noheadings", "--nodeps", "-o", "FSTYPE", str(dev)])
     if not res.ok:
         return None
@@ -703,6 +854,19 @@ def find_crypt_mapping(drive: Drive, outer_dev: Path | None) -> CryptMapping | N
     return None
 
 
+def wait_for_crypt_mapping(drive: Drive, outer_dev: Path,
+                           timeout: float = DM_SETTLE_TIMEOUT) -> CryptMapping | None:
+    """Immediate dm-node check after cryptsetup open, with brief settle grace."""
+    deadline = time.monotonic() + timeout
+    while True:
+        mapping = find_crypt_mapping(drive, outer_dev)
+        if mapping is not None and mapping.dm_node.exists():
+            return mapping
+        if time.monotonic() >= deadline or _cancel_event.is_set():
+            return mapping
+        time.sleep(DM_SETTLE_POLL)
+
+
 def mapping_is_live(mapping: CryptMapping, outer_dev: Path | None = None) -> bool:
     """Pure sysfs liveness: suspended==0, backing slaves exist in /dev, and match outer_dev when known."""
     node = Path("/sys/class/block") / mapping.dm_node.name
@@ -728,25 +892,14 @@ def mapping_is_live(mapping: CryptMapping, outer_dev: Path | None = None) -> boo
 def resolve_drive_devices(drive: Drive) -> DriveDevices:
     """Unified device/mapping resolution shared by status, unlock, and lock."""
     if drive.type is DriveType.FTP:
-        return DriveDevices(None, None, None, None)
+        return DriveDevices(None, None, None)
     if drive.type is DriveType.SIMPLE:
-        by_uuid = resolve_device(drive.outer_uuid)
-        return DriveDevices(None, None, by_uuid, by_uuid)
+        dev = resolve_device(drive.outer_uuid)
+        return DriveDevices(None, None, dev)
     outer_dev = resolve_device(drive.outer_uuid, allow_partuuid=True)
     mapping = find_crypt_mapping(drive, outer_dev)
-    by_uuid = resolve_device(drive.inner_uuid)
     fs_dev = mapping.dm_node if mapping is not None else None
-    return DriveDevices(outer_dev, mapping, fs_dev, by_uuid)
-
-
-def wait_for_device(uuid: str, timeout: int = FILESYSTEM_TIMEOUT) -> Path | None:
-    """Poll only this UUID to a single deadline (no global udevadm settle)."""
-    deadline = time.monotonic() + timeout
-    while True:
-        dev = resolve_device(uuid)
-        if dev or time.monotonic() >= deadline:
-            return dev
-        time.sleep(FILESYSTEM_POLL_INTERVAL)
+    return DriveDevices(outer_dev, mapping, fs_dev)
 
 
 # ------------------------------------------------------------------------------
@@ -828,9 +981,11 @@ def _call_with_timeout(fn, timeout: float):
 
 
 def ensure_keyring_unlocked() -> bool:
-    global _keyring_unlocked
-    if _keyring_unlocked:
+    global _keyring_state
+    if _keyring_state is _KeyringState.UNLOCKED:
         return True
+    if _keyring_state is _KeyringState.UNAVAILABLE:
+        return False
 
     def probe() -> bool:
         coll = _secret_service_collection()
@@ -855,20 +1010,21 @@ def ensure_keyring_unlocked() -> bool:
     try:
         timeout = KEYRING_SET_TIMEOUT if is_gui_available() else KEYRING_GET_TIMEOUT
         unlocked = bool(_call_with_timeout(probe, timeout))
-        if unlocked:
-            _keyring_unlocked = True
+        _keyring_state = _KeyringState.UNLOCKED if unlocked else _KeyringState.UNAVAILABLE
         return unlocked
     except ImportError as exc:
+        _keyring_state = _KeyringState.UNAVAILABLE
         warn(f"Keyring unavailable (missing {exc.name}); using terminal prompt.")
         hint_msg("Install once: sudo pacman -S --needed python-keyring python-secretstorage")
         return False
     except Exception as exc:
+        _keyring_state = _KeyringState.UNAVAILABLE
         log(f"Secret Service unavailable ({escape(type(exc).__name__)}); using terminal prompt.")
         return False
 
 
 def keyring_get(name: str, timeout: float = KEYRING_GET_TIMEOUT) -> str | None:
-    global _keyring_unlocked
+    global _keyring_state
     if not ensure_keyring_unlocked():
         return None
     try:
@@ -877,7 +1033,7 @@ def keyring_get(name: str, timeout: float = KEYRING_GET_TIMEOUT) -> str | None:
         log("Keyring lookup timed out. Falling through to terminal prompt.")
         return None
     except keyring.errors.KeyringLocked:
-        _keyring_unlocked = False
+        _keyring_state = _KeyringState.UNAVAILABLE
         log("Keyring became locked. Falling through to terminal prompt.")
         return None
     except Exception as e:
@@ -887,7 +1043,7 @@ def keyring_get(name: str, timeout: float = KEYRING_GET_TIMEOUT) -> str | None:
 
 
 def keyring_set(name: str, secret: str, timeout: float = KEYRING_SET_TIMEOUT) -> bool:
-    global _keyring_unlocked
+    global _keyring_state
     if not ensure_keyring_unlocked():
         err("Keyring locked or unavailable; credentials NOT saved.")
         return False
@@ -897,7 +1053,7 @@ def keyring_set(name: str, secret: str, timeout: float = KEYRING_SET_TIMEOUT) ->
         err(f"Keyring store timed out after {timeout}s; credentials NOT saved.")
         return False
     except keyring.errors.KeyringLocked:
-        _keyring_unlocked = False
+        _keyring_state = _KeyringState.UNAVAILABLE
         err("Keyring is locked; credentials NOT saved.")
         return False
     except Exception as e:
@@ -997,8 +1153,8 @@ class CPUAccelerator:
 
     def __enter__(self) -> "CPUAccelerator":
         with self._lock:
-            self._active += 1
-            if self._active != 1:
+            if self._active > 0:
+                self._active += 1
                 return self
             offline: list[int] = []
             for cpu in self.performance_cores():
@@ -1009,10 +1165,12 @@ class CPUAccelerator:
                 except OSError:
                     pass
             if not offline:
+                self._active += 1
                 return self
             if not self._atexit_registered:
                 atexit.register(self.force_restore)
                 self._atexit_registered = True
+            self._enabled = list(offline)  # pre-populate superset so mid-call interruption still restores
             log(f"Offline performance cores {offline}: enabling for crypto KDF...")
             cpu_args = " ".join(str(c) for c in offline)
             script = (
@@ -1020,12 +1178,17 @@ class CPUAccelerator:
                 "if printf 1 > /sys/devices/system/cpu/cpu$c/online 2>/dev/null; then "
                 "printf '%s\\n' \"$c\"; fi; done"
             )
-            res = sudo(["sh", "-c", script], report=False)
+            try:
+                res = sudo(["sh", "-c", script], report=False)
+            except BaseException:
+                self._restore_locked()
+                raise
             onlined = [int(line) for line in res.out.splitlines() if line.strip().isdigit()]
             self._enabled = onlined
             failed = [c for c in offline if c not in onlined]
             if failed:
                 warn(f"Could not online performance cores {failed} (CONFIG_HOTPLUG_CPU disabled or locked).")
+            self._active += 1
         return self
 
     def __exit__(self, *exc) -> None:
@@ -1049,7 +1212,7 @@ class CPUAccelerator:
             "printf 0 > /sys/devices/system/cpu/cpu$c/online 2>/dev/null && break; "
             "sleep 0.05; done; done"
         )
-        sudo(["sh", "-c", script], report=False)
+        run(["sudo", "-n", "sh", "-c", script], timeout=10, new_session=False, is_sudo=True, track=False)
         self._enabled.clear()
 
 
@@ -1071,6 +1234,8 @@ def run_hooks(drive: Drive, stage: str, commands: tuple[str, ...]) -> bool:
     env["DRIVE_TYPE"] = drive.type.value
     env["DRIVE_FSTYPE"] = drive.fstype or ""
     for cmd_str in commands:
+        if _cancel_event.is_set():
+            return False
         log(f"\\[{escape(drive.name)}] {stage}: {escape(cmd_str)}")
         try:
             res = run(["/bin/sh", "-c", cmd_str], timeout=HOOK_TIMEOUT, new_session=True, env=env)
@@ -1104,6 +1269,8 @@ def container_type(outer_dev: Path) -> tuple[str | None, str | None]:
 
 
 def open_container(drive: Drive, outer_dev: Path, secret: str) -> OpenResult:
+    if _cancel_event.is_set():
+        return OpenResult.FATAL
     ctype, probe = container_type(outer_dev)
     if ctype is None:
         err(f"'{drive.name}': no LUKS/BitLocker superblock on {outer_dev} (blkid TYPE={probe or 'none'}).")
@@ -1117,9 +1284,16 @@ def open_container(drive: Drive, outer_dev: Path, secret: str) -> OpenResult:
     argv += [str(outer_dev), drive.mapper_name]
     with cpu_accel:
         with KDF_SLOTS:  # cap concurrent Argon2 memory demand; filesystem work stays parallel
-            res = sudo(argv, stdin=secret.encode(), timeout=CRYPTSETUP_TIMEOUT, report=False)
+            if _cancel_event.is_set():
+                return OpenResult.FATAL
+            res = sudo(
+                argv, stdin=secret.encode(), timeout=CRYPTSETUP_TIMEOUT,
+                report=False, interruptible=True,
+            )
     if res.ok:
         return OpenResult.OPENED
+    if _cancel_event.is_set():
+        return OpenResult.FATAL
     if res.rc == 2:
         err(f"Decryption failed for '{drive.name}': passphrase rejected.")
         return OpenResult.BAD_PASSPHRASE
@@ -1137,7 +1311,11 @@ def close_container(name: str, *, deferred: bool = False, report: bool = False) 
 
 def crypt_forensics(mapping: CryptMapping) -> None:
     log(f"Forensics for /dev/mapper/{mapping.name} ({mapping.dm_node})...")
-    res = sudo(["lsof", "-w", str(mapping.dm_node), f"/dev/mapper/{mapping.name}"], report=False)
+    exempt = MountSnapshot.read().lsof_exempt_args()
+    res = sudo(
+        ["lsof", "-w", "-n", "-P", *exempt, str(mapping.dm_node), f"/dev/mapper/{mapping.name}"],
+        timeout=LSOF_TIMEOUT, report=False, interruptible=True,
+    )
     if res.out.strip():
         with print_lock:
             console.print(Panel(escape(res.out.strip()), title="Processes holding the crypt node", border_style="red"))
@@ -1153,6 +1331,29 @@ def crypt_forensics(mapping: CryptMapping) -> None:
              f"'sudo cryptsetup close --deferred {mapping.name}' once the holder is gone.")
 
 
+def close_container_with_retry(drive: Drive, mapping: CryptMapping, *, allow_deferred: bool = False) -> bool:
+    """Close dm-crypt mapping with bounded retries; optionally request --deferred (still returns False)."""
+    if close_container(mapping.name):
+        return True
+    for attempt in range(1, LOCK_MAX_RETRIES + 1):
+        time.sleep(LOCK_RETRY_DELAY)
+        if close_container(mapping.name):
+            log(f"Closed crypt node {mapping.name} (attempt {attempt + 1}).")
+            return True
+        log(f"Close attempt {attempt}/{LOCK_MAX_RETRIES} for '{drive.name}' failed; retrying...")
+    if allow_deferred:
+        log(f"'{drive.name}' is still held; requesting deferred close (kernel removes it when the last opener exits)...")
+        if close_container(mapping.name, deferred=True):
+            err(f"'{drive.name}' is only DEFERRED-closed (still visible until holders exit); returning failure. "
+                f"Verify later with: sudo cryptsetup status {mapping.name}")
+            return False
+        err(f"All close strategies failed for {mapping.name}.")
+    else:
+        err(f"Cannot close stale mapping {mapping.name}.")
+    crypt_forensics(mapping)
+    return False
+
+
 # ------------------------------------------------------------------------------
 #  UNMOUNT / BUSY-PROCESS RESOLVER (MAIN THREAD FOR PROMPTS)
 # ------------------------------------------------------------------------------
@@ -1166,6 +1367,24 @@ def process_alive(pid: int) -> bool:
     return True
 
 
+def _ancestor_pids() -> set[int]:
+    """PIDs from our own process up to init, so interactive lock never kills its own shell."""
+    ancestors: set[int] = set()
+    pid = os.getpid()
+    while pid > 1 and pid not in ancestors:
+        ancestors.add(pid)
+        try:
+            stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen == -1:
+                break
+            fields = stat_txt[rparen + 2:].split()
+            pid = int(fields[1]) if len(fields) > 1 else 0
+        except (OSError, ValueError):
+            break
+    return ancestors
+
+
 def parse_lsof(out: str) -> list[dict[str, str]]:
     procs: list[dict[str, str]] = []
     cur: dict[str, str] | None = None
@@ -1174,12 +1393,16 @@ def parse_lsof(out: str) -> list[dict[str, str]]:
             continue
         tag, val = line[0], line[1:]
         if tag == "p":
-            cur = {"pid": val, "cmd": "unknown", "user": "unknown"}
+            cur = {"pid": val, "cmd": "unknown", "user": "unknown", "uid": ""}
             procs.append(cur)
         elif cur is not None and tag == "c":
             cur["cmd"] = val
-        elif cur is not None and tag == "u":
+        elif cur is not None and tag == "L" and val:
             cur["user"] = val
+        elif cur is not None and tag == "u":
+            cur["uid"] = val
+            if cur["user"] == "unknown" and val:
+                cur["user"] = val
     seen: set[str] = set()
     unique: list[dict[str, str]] = []
     for p in procs:
@@ -1189,12 +1412,20 @@ def parse_lsof(out: str) -> list[dict[str, str]]:
     return unique
 
 
-def resolve_busy_processes(mountpoint: Path, *, interactive: bool) -> BusyResolution:
-    """lsof via sudo (defeats hidepid=2). Prompts only when interactive=True."""
-    res = sudo(["lsof", "-w", "-F", "pcu", "+f", "--", str(mountpoint)], report=False)
-    procs = parse_lsof(res.out)
+def resolve_busy_processes(mountpoint: Path, *, interactive: bool,
+                           snapshot: MountSnapshot | None = None) -> BusyResolution:
+    """lsof via sudo (defeats hidepid=2), skipping unrelated FUSE/network mounts. Prompts only on main thread."""
+    snap = snapshot if snapshot is not None else MountSnapshot.read()
+    exempt = snap.lsof_exempt_args(exclude_target=mountpoint)
+    res = sudo(
+        ["lsof", "-w", "-n", "-P", "-F", "pcuL", *exempt, "+f", "--", str(mountpoint)],
+        timeout=LSOF_TIMEOUT, report=False, interruptible=True,
+    )
+    own_pid = str(os.getpid())
+    procs = [p for p in parse_lsof(res.out) if p["pid"] != own_pid]
     if not procs:
         return BusyResolution.NONE
+    ancestors = _ancestor_pids()
     with print_lock:
         console.print(Panel(
             "[bold red]FILESYSTEM IS BUSY[/]\n\n"
@@ -1206,23 +1437,35 @@ def resolve_busy_processes(mountpoint: Path, *, interactive: bool) -> BusyResolu
         table.add_column("PID", justify="right", style="yellow")
         table.add_column("USER")
         for p in procs:
-            table.add_row(escape(p["cmd"]), p["pid"], escape(p["user"]))
+            cmd_label = escape(p["cmd"])
+            if int(p["pid"]) in ancestors:
+                cmd_label += " [dim](ancestor shell)[/]"
+            table.add_row(cmd_label, p["pid"], escape(p["user"]))
         console.print(table)
     if not interactive:
         hint_msg("Parallel mode: busy-process resolution is deferred to the main thread.")
         return BusyResolution.DEFERRED
     acted = False
+    kill_all = False
     for p in procs:
         pid = int(p["pid"])
+        if pid in ancestors:
+            warn(f"Skipping ancestor {escape(p['cmd'])} (PID {pid}); 'cd' out of {escape(str(mountpoint))} and retry.")
+            continue
         if not process_alive(pid):
             continue
-        with print_lock:
-            ans = Prompt.ask(
-                f"Terminate [bold cyan]{escape(p['cmd'])}[/] (PID [bold yellow]{pid}[/])?",
-                choices=["y", "n"], default="y",
-            )
-        if ans != "y":
-            continue
+        if not kill_all:
+            with print_lock:
+                ans = Prompt.ask(
+                    f"Terminate [bold cyan]{escape(p['cmd'])}[/] (PID [bold yellow]{pid}[/])? \\[y/n/a=all/q=quit]",
+                    choices=["y", "n", "a", "q"], default="y",
+                )
+            if ans == "q":
+                break
+            if ans == "n":
+                continue
+            if ans == "a":
+                kill_all = True
         if not sudo(["kill", "-TERM", str(pid)], report=True).ok:
             continue
         deadline = time.monotonic() + SIGTERM_GRACE
@@ -1247,14 +1490,7 @@ def unmount_path(mountpoint: Path, dev: Path | None = None, fstype: str | None =
     # Never unmount an unrelated filesystem occupying our target.
     if dev is not None or fstype is not None:
         if not snapshot.matches(occupant, dev, fstype):
-            dead_match = (
-                allow_dead_source
-                and dev is None
-                and not occupant.fstype.startswith("fuse")
-                and (fstype is None or occupant.fstype.lower() == fstype.lower())
-                and occupant.source.startswith("/dev/")
-                and not Path(occupant.source).exists()
-            )
+            dead_match = allow_dead_source and is_dead_local_mount(occupant, fstype)
             if not dead_match:
                 err(f"Refusing to unmount unrelated {occupant.fstype} filesystem at {escape(str(mountpoint))}.")
                 return UnmountResult.FAILED
@@ -1266,13 +1502,20 @@ def unmount_path(mountpoint: Path, dev: Path | None = None, fstype: str | None =
             return UnmountResult.OK
         if "busy" in res.errtxt.lower():
             log(f"{escape(str(mountpoint))} is busy (attempt {attempt}/{UMOUNT_MAX_ATTEMPTS}); scanning holders...")
-            resolution = resolve_busy_processes(mountpoint, interactive=interactive)
+            cur_snap = MountSnapshot.read()
+            resolution = resolve_busy_processes(mountpoint, interactive=interactive, snapshot=cur_snap)
             if resolution is BusyResolution.DEFERRED:
                 return UnmountResult.BUSY
             if resolution is BusyResolution.DECLINED:
                 err(f"Aborted unmount of {escape(str(mountpoint))}: busy processes left running.")
                 return UnmountResult.FAILED
             if resolution is BusyResolution.NONE:
+                cur_occ = cur_snap.entry_for(mountpoint)
+                children = cur_snap.child_mounts(cur_occ) if cur_occ is not None else []
+                if children:
+                    child_list = ", ".join(escape(str(c.target)) for c in children)
+                    err(f"Cannot unmount {escape(str(mountpoint))}: active nested submount(s): {child_list}")
+                    return UnmountResult.FAILED
                 if not interactive:
                     return UnmountResult.BUSY
                 log("No userspace holder found; waiting for the kernel to settle...")
@@ -1291,7 +1534,7 @@ def prune_stale_dir(path: Path, keep: set[Path]) -> None:
     Never touches: $HOME itself, anything above PRUNE_ROOTS, configured mountpoints,
     non-empty or mounted directories, or parent directories inside $HOME.
     """
-    home = Path.home()
+    home = Path.home().resolve()
     p = path.resolve()
     first = True
     while True:
@@ -1321,13 +1564,13 @@ def prune_stale_dir(path: Path, keep: set[Path]) -> None:
 # ------------------------------------------------------------------------------
 #  INTEGRATIONS: ownership + declarative symlinks (rename-not-delete)
 # ------------------------------------------------------------------------------
-def reconcile_integrations(drive: Drive) -> bool:
-    """Heal $HOME mountpoint ownership + atomic symlinks. True when healthy."""
+def reconcile_integrations(drive: Drive, entry: MountEntry | None = None) -> bool:
+    """Heal $HOME mountpoint ownership (when writable) + atomic symlinks. True when healthy."""
     uid, gid = os.getuid(), os.getgid()
-    home = Path.home()
-    target = drive.mountpoint.resolve()
+    home = Path.home().resolve()
+    target = drive.mountpoint
     healthy = True
-    if target.is_relative_to(home):
+    if target.is_relative_to(home) and not is_ro_mount(entry):
         try:
             st = target.stat()
             if st.st_uid != uid or st.st_gid != gid:
@@ -1342,7 +1585,7 @@ def reconcile_integrations(drive: Drive) -> bool:
         try:
             if link.is_symlink():
                 current = (link.parent / os.readlink(link)).resolve()
-                if current == target:
+                if current == target.resolve():
                     continue
                 log(f"Re-pointing symlink {escape(str(link))} -> {escape(str(target))}")
             elif link.exists():
@@ -1385,8 +1628,8 @@ def audit_mount_options(drive: Drive, fstype: str | None, rotational: bool) -> N
             warn(f"'{drive.name}': 'delalloc' is unsupported by Linux 7.1+ in-kernel ntfs; mount will fail.")
         if any(o.startswith("nls=") for o in opts):
             warn(f"'{drive.name}': 'nls=' is deprecated on in-kernel ntfs; use 'iocharset='.")
-    if "discard" in opts and rotational:
-        warn(f"'{drive.name}': 'discard' on a rotational disk is a no-op; remove it.")
+    if rotational and any(o == "discard" or o.startswith("discard=") for o in opts):
+        warn(f"'{drive.name}': discard option on a rotational disk is a no-op; remove it.")
     if "discard" in opts and fstype == "ext4":
         hint_msg(f"'{drive.name}': ext4 synchronous 'discard' stalls unlink(); prefer the background fstrim this tool dispatches.")
     if "autodefrag" in opts and not rotational:
@@ -1399,8 +1642,6 @@ def audit_mount_options(drive: Drive, fstype: str | None, rotational: bool) -> N
 
 def build_mount_argv(drive: Drive, source: str, fstype: str | None) -> list[str]:
     uid, gid = os.getuid(), os.getgid()
-    if is_ntfs_fstype(fstype):
-        fstype = kernel_ntfs_driver()
     argv = ["mount", "-i", "--mkdir"]
     if fstype:
         argv += ["-t", fstype]
@@ -1443,9 +1684,9 @@ def stop_trim(drive: Drive) -> None:
 
 def dispatch_trim(drive: Drive, dev: Path | None, fstype: str | None, rotational: bool,
                   entry: MountEntry | None = None) -> None:
-    if rotational or fstype not in TRIM_FSTYPES or not is_discard_supported(dev):
+    if rotational or is_ro_mount(entry) or fstype not in TRIM_FSTYPES or not is_discard_supported(dev):
         return
-    active = [o for o in drive.mount_options if o.startswith("discard")]
+    active = [o for o in drive.mount_options if o == "discard" or o.startswith("discard=")]
     if entry is not None:
         active += [o for o in (*entry.options.split(","), *entry.super_options.split(","))
                    if o == "discard" or o.startswith("discard=")]
@@ -1554,9 +1795,11 @@ def ftp_matches(drive: Drive, entry: MountEntry | None, *, service: FTPService |
         if not (section["type"] == "ftp" and section["host"] == drive.host
                 and section.getint("port") == drive.port):
             return False
-        if not service.running:
-            if not stopped or entry is None:
+        if not service.running or service.pid == 0:
+            if not stopped:
                 return False
+            if entry is None:
+                return service.running  # transitional activating/deactivating unit verified by runtime config
             record = json.loads(config.with_suffix(".json").read_text(encoding="utf-8"))
             return record == {"mount_id": entry.mount_id, "majmin": entry.majmin}
         proc = Path(f"/proc/{service.pid}")
@@ -1592,12 +1835,13 @@ def ftp_cleanup(drive: Drive) -> None:
 def ftp_detach(drive: Drive, entry: MountEntry) -> None:
     if mount_entry_for(drive.mountpoint) != entry:
         raise ValueError("mount changed during teardown; refusing to unmount it")
-    res = run(["fusermount3", "-u", str(drive.mountpoint)], timeout=10)
+    res = run(["fusermount3", "-u", str(drive.mountpoint)], timeout=10, interruptible=False)
     if not res.ok or mount_entry_for(drive.mountpoint) is not None:
         raise ValueError("unmount failed (close open files and retry); service retained")
 
 
-def ftp_unlock(drive: Drive, secret: str | None) -> Outcome:
+def ftp_unlock(drive: Drive, secret: str | None, *, save_secret: bool = False,
+               validated: set[str] | None = None) -> Outcome:
     try:
         service = ftp_service(drive)
         occupant = mount_entry_for(drive.mountpoint)
@@ -1654,11 +1898,13 @@ def ftp_unlock(drive: Drive, secret: str | None) -> Outcome:
                    "--vfs-cache-poll-interval", "1s",
                    # Positive 1ms selects async upload queue and retries rather than sync drops.
                    "--vfs-write-back", "1ms", "--dir-cache-time", "1s", "--poll-interval", "0",
-                   "--rc", "--rc-addr", f"unix://{sock}"], timeout=10)
+                   "--rc", "--rc-addr", f"unix://{sock}"], timeout=10, interruptible=False)
         if not res.ok:
             raise ValueError(f"user-service start failed; inspect journalctl --user -u {ftp_unit(drive)}")
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
+            if _cancel_event.is_set():
+                return Outcome.FAILED
             service = ftp_service(drive)
             if not service.running:
                 raise ValueError(f"FTP service exited; check endpoint/login and journalctl --user -u {ftp_unit(drive)}")
@@ -1670,6 +1916,11 @@ def ftp_unlock(drive: Drive, secret: str | None) -> Outcome:
                 except ValueError:
                     time.sleep(0.2)
                     continue
+                if validated is not None:
+                    with print_lock:
+                        validated.add(drive.name)
+                if save_secret and secret and keyring_set(ftp_account(drive), secret):
+                    success(f"Credentials for '{drive.name}' saved to the keyring.")
                 success(f"'{drive.name}' mounted at {target}.")
                 return Outcome.OK if run_hooks(drive, "post_unlock", drive.post_unlock) else Outcome.FAILED
             time.sleep(0.2)
@@ -1723,12 +1974,11 @@ def ftp_lock(drive: Drive) -> Outcome:
             return Outcome.OK
         if not ftp_matches(drive, entry, service=service, stopped=True):
             raise ValueError("mount identity mismatch; refusing teardown")
-        if not run_hooks(drive, "pre_lock", drive.pre_lock):
+        if entry is not None and not run_hooks(drive, "pre_lock", drive.pre_lock):
             return Outcome.FAILED
-        # No mount means no application can be writing through it. A verified
-        # service stuck before VFS initialization can be stopped without RC; disk
-        # cache is still checked and retained after it exits.
-        if service.running and entry is not None:
+        # No mount (or transitional MainPID=0) means no live RC drain; disk cache
+        # is still checked and retained after teardown.
+        if service.running and service.pid != 0 and entry is not None:
             deadline = time.monotonic() + 30
             while True:
                 cache = ftp_stats(drive)
@@ -1737,12 +1987,12 @@ def ftp_lock(drive: Drive) -> Outcome:
                 if time.monotonic() >= deadline:
                     raise ValueError("pending/failed uploads; mount and cache retained, retry after upload completes")
                 time.sleep(0.5)
-        if service.running and entry is not None and ftp_cache_dirty(drive):
+        if service.running and service.pid != 0 and entry is not None and ftp_cache_dirty(drive):
             raise ValueError("unsent cache data remains; mount retained, wait for upload or recover before locking")
         if entry is not None:
             # Busy files leave a working mount/service. Never force or lazily detach.
             ftp_detach(drive, entry)
-        run(["systemctl", "--user", "stop", ftp_unit(drive)], timeout=20)
+        run(["systemctl", "--user", "stop", ftp_unit(drive)], timeout=20, interruptible=False)
         if ftp_service(drive).running or mount_entry_for(drive.mountpoint) is not None:
             raise ValueError("teardown incomplete; runtime config and cache retained")
         if ftp_cache_dirty(drive):
@@ -1808,8 +2058,12 @@ def show_status(drives: dict[str, Drive]) -> None:
                 crypt = "[yellow]stale[/]"
         occupant = snapshot.entry_for(mp)
         if occupant is not None and not snapshot.matches(occupant, devs.fs_dev, fstype if fstype != "?" else None):
-            table.add_row(f"[bold yellow]▲[/] {name}", drive.type, fstype, crypt, "[bold yellow]Conflict[/]",
-                          f"{mp} holds {occupant.fstype} (expected {fstype})")
+            if drive.type is DriveType.SIMPLE and is_dead_local_mount(occupant, normalize_fstype(drive.fstype)):
+                table.add_row(f"[bold yellow]▲[/] {name}", drive.type, occupant.fstype, crypt, "[bold yellow]Stale[/]",
+                              f"{mp} (disconnected mount; unlock or lock to recover)")
+            else:
+                table.add_row(f"[bold yellow]▲[/] {name}", drive.type, fstype, crypt, "[bold yellow]Conflict[/]",
+                              f"{mp} holds {occupant.fstype} (expected {fstype})")
         elif mp in mounts:
             if drive.type is DriveType.PROTECTED and (
                 devs.outer_dev is None or devs.mapping is None or not mapping_is_live(devs.mapping, devs.outer_dev)
@@ -1833,18 +2087,14 @@ def show_status(drives: dict[str, Drive]) -> None:
 #  CORE UNLOCK & LOCK OPERATIONS
 # ------------------------------------------------------------------------------
 def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
-              all_mountpoints: set[Path], save_secret: bool = False) -> Outcome:
+              all_mountpoints: set[Path], save_secret: bool = False,
+              validated: set[str] | None = None) -> Outcome:
     """interactive=True only on the main thread. Workers return NEEDS_PASSPHRASE / NEEDS_INTERACTION."""
     if drive.type is DriveType.FTP:
-        outcome = ftp_unlock(drive, secret)
-        if outcome is Outcome.OK and save_secret and secret:
-            if keyring_set(ftp_account(drive), secret):
-                success(f"Credentials for '{drive.name}' saved to the keyring.")
-        elif outcome is Outcome.NEEDS_PASSPHRASE and interactive:
+        outcome = ftp_unlock(drive, secret, save_secret=save_secret, validated=validated)
+        if outcome is Outcome.NEEDS_PASSPHRASE and interactive:
             secret = prompt_ftp_credentials(drive)
-            outcome = ftp_unlock(drive, secret)
-            if outcome is Outcome.OK and keyring_set(ftp_account(drive), secret):
-                success(f"Credentials for '{drive.name}' saved to the keyring.")
+            outcome = ftp_unlock(drive, secret, save_secret=True, validated=validated)
         return outcome
 
     log(f"Unlock sequence for '{drive.name}' started.")
@@ -1856,7 +2106,12 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
     mounts = snapshot.mounts_for(devs.fs_dev)
     expected = normalize_fstype(drive.fstype) or normalize_fstype(probe_fstype(devs.fs_dev, privileged=True))
     occupant = snapshot.entry_for(target)
-    if occupant is not None and not snapshot.matches(occupant, devs.fs_dev, expected):
+    dead_simple = (
+        drive.type is DriveType.SIMPLE
+        and occupant is not None
+        and is_dead_local_mount(occupant, expected)
+    )
+    if occupant is not None and not snapshot.matches(occupant, devs.fs_dev, expected) and not dead_simple:
         err(f"'{drive.name}': target {escape(str(target))} holds an unrelated {occupant.fstype} mount; refusing to replace it.")
         return Outcome.FAILED
 
@@ -1868,6 +2123,18 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
             err(f"Physical device for '{drive.name}' not present (outer UUID {drive.outer_uuid}).")
             hint_msg("Is it plugged in? Check: lsblk -o NAME,FSTYPE,UUID,PARTUUID")
         return Outcome.FAILED
+
+    if dead_simple:
+        warn(f"'{drive.name}': detaching disconnected mount at {escape(str(target))} before remounting...")
+        ures = unmount_path(target, None, expected, interactive=interactive, allow_dead_source=True)
+        if ures is UnmountResult.BUSY:
+            return Outcome.NEEDS_INTERACTION
+        if ures is not UnmountResult.OK:
+            err(f"Cannot proceed with '{drive.name}': disconnected mount at {escape(str(target))} is still busy.")
+            return Outcome.FAILED
+        snapshot = MountSnapshot.read()
+        mounts = snapshot.mounts_for(devs.fs_dev)
+        occupant = snapshot.entry_for(target)
 
     mapping_live = (
         drive.type is not DriveType.PROTECTED
@@ -1883,7 +2150,7 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
             if ures is not UnmountResult.OK:
                 return Outcome.FAILED
             prune_stale_dir(stale, all_mountpoints)
-        if not reconcile_integrations(drive):
+        if not reconcile_integrations(drive, occupant):
             return Outcome.FAILED
         success(f"'{drive.name}' is already mounted at {escape(str(target))}.")
         return Outcome.OK if run_hooks(drive, "post_unlock", drive.post_unlock) else Outcome.FAILED
@@ -1904,6 +2171,7 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
     # --- Step 2: crypt container ------------------------------------------------------------
     mapping = devs.mapping
     opened_here = False
+    probed_fstype: str | None = None
     if drive.type is DriveType.PROTECTED:
         outer_dev = devs.outer_dev
         assert outer_dev is not None
@@ -1912,9 +2180,7 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
         else:
             if mapping:
                 warn(f"Stale/unresponsive mapping /dev/mapper/{mapping.name}; closing before re-open...")
-                if not close_container(mapping.name, report=True):
-                    err(f"Cannot close stale mapping {mapping.name}.")
-                    crypt_forensics(mapping)
+                if not close_container_with_retry(drive, mapping, allow_deferred=False):
                     return Outcome.FAILED
                 mapping = None
             should_save = save_secret
@@ -1929,6 +2195,9 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
                 if ores is OpenResult.OPENED:
                     clear_attempts(drive.name)
                     opened_here = True
+                    if validated is not None:
+                        with print_lock:
+                            validated.add(drive.name)
                     break
                 if ores is OpenResult.FATAL:
                     return Outcome.FAILED
@@ -1939,25 +2208,32 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
             if should_save and secret is not None and keyring_set(drive.name, secret):
                 success(f"Passphrase for '{drive.name}' saved to the keyring.")
             secret = None
-            by_uuid = wait_for_device(drive.inner_uuid or "")
-            mapping = find_crypt_mapping(drive, outer_dev)
+            mapping = wait_for_crypt_mapping(drive, outer_dev)
             if mapping is None:
                 err(f"Container opened but no mapping found for '{drive.name}' — udev/dm inconsistency.")
                 hint_msg(f"Check: lsblk --tree {outer_dev} ; sudo dmsetup ls --target crypt")
                 return Outcome.FAILED
-            if by_uuid is not None and device_majmin(by_uuid) != device_majmin(mapping.dm_node):
-                err(f"'{drive.name}': inner UUID resolves to a different device than /dev/mapper/{mapping.name}; refusing.")
+            sb = probe_superblock(mapping.dm_node)
+            if sb.ambivalent:
+                err(f"'{drive.name}': ambivalent filesystem signatures on /dev/mapper/{mapping.name}.")
+                hint_msg(f"Inspect with: sudo wipefs /dev/mapper/{mapping.name}")
                 if opened_here:
                     close_container(mapping.name, report=False)
                 return Outcome.FAILED
-            if by_uuid is None:
-                if probe_fstype(mapping.dm_node, privileged=True) is None:
-                    err(f"Container opened but no filesystem detected on /dev/mapper/{mapping.name}.")
-                    hint_msg(f"Check inner_uuid in drives.toml: lsblk -f /dev/mapper/{mapping.name}")
-                    if opened_here:
-                        close_container(mapping.name, report=False)
-                    return Outcome.FAILED
-                hint_msg(f"udev did not publish /dev/disk/by-uuid/{drive.inner_uuid}; mounting via /dev/mapper/{mapping.name}.")
+            if sb.fstype is None:
+                err(f"Container opened but no filesystem detected on /dev/mapper/{mapping.name}.")
+                hint_msg(f"Check inner_uuid in drives.toml: sudo blkid -p /dev/mapper/{mapping.name}")
+                if opened_here:
+                    close_container(mapping.name, report=False)
+                return Outcome.FAILED
+            if drive.inner_uuid and sb.uuid != drive.inner_uuid:
+                err(f"'{drive.name}': decrypted superblock UUID ({sb.uuid or 'none'}) does not match "
+                    f"configured inner_uuid ({drive.inner_uuid}); refusing.")
+                hint_msg(f"Verify with: sudo blkid -p /dev/mapper/{mapping.name}")
+                if opened_here:
+                    close_container(mapping.name, report=False)
+                return Outcome.FAILED
+            probed_fstype = sb.fstype
 
     # --- Step 3: mount ----------------------------------------------------------------------
     if drive.type is DriveType.PROTECTED:
@@ -1970,7 +2246,32 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
             return Outcome.FAILED
         source, source_dev = str(devs.fs_dev), devs.fs_dev
 
-    fstype = normalize_fstype(drive.fstype) or normalize_fstype(probe_fstype(source_dev, privileged=True))
+    if target.is_symlink():
+        err(f"'{drive.name}': mountpoint {escape(str(target))} is a symlink; refusing to mount.")
+        if opened_here and mapping is not None:
+            close_container(mapping.name, report=False)
+        return Outcome.FAILED
+    if target.exists() and not target.is_dir():
+        err(f"'{drive.name}': mountpoint {escape(str(target))} exists and is not a directory.")
+        if opened_here and mapping is not None:
+            close_container(mapping.name, report=False)
+        return Outcome.FAILED
+    home = Path.home().resolve()
+    if target.is_relative_to(home):
+        try:
+            if not target.exists():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                st = target.stat()
+                if st.st_uid != os.getuid() or st.st_gid != os.getgid():
+                    sudo(["chown", f"{os.getuid()}:{os.getgid()}", str(target)], report=False)
+        except OSError as e:
+            err(f"'{drive.name}': cannot prepare mountpoint {escape(str(target))}: {e.strerror}")
+            if opened_here and mapping is not None:
+                close_container(mapping.name, report=False)
+            return Outcome.FAILED
+
+    fstype = normalize_fstype(drive.fstype) or probed_fstype or normalize_fstype(probe_fstype(source_dev, privileged=True))
     rotational = is_rotational(source_dev)
     audit_mount_options(drive, fstype, rotational)
     argv = build_mount_argv(drive, source, fstype)
@@ -1980,7 +2281,7 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
             close_container(mapping.name, report=False)
         return Outcome.FAILED
     try:
-        if target.is_dir() and not target.is_symlink() and any(target.iterdir()):
+        if target.is_dir() and any(target.iterdir()):
             warn(f"'{drive.name}': mountpoint {escape(str(target))} is non-empty; existing files will be hidden while mounted.")
     except OSError:
         pass
@@ -1989,9 +2290,13 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
     if not res.ok:
         err(f"mount failed for '{drive.name}' (rc={res.rc}): {escape(res.errtxt.strip())}")
         if is_ntfs_fstype(fstype):
-            ntd = kernel_ntfs_driver()
-            hint_msg(f"Next: sudo dmesg | tail -n 20 ; lsblk -f {source_dev} ; driver used: {ntd} "
-                     "(/proc/filesystems). Dirty/hibernated NTFS needs Windows chkdsk + full shutdown; never use 'force'.")
+            try:
+                has_ntfs = "ntfs" in Path("/proc/filesystems").read_text().split()
+            except OSError:
+                has_ntfs = True
+            ntfs_note = "" if has_ntfs else " (driver 'ntfs' not in /proc/filesystems — check CONFIG_NTFS_FS)"
+            hint_msg(f"Next: sudo dmesg | tail -n 20 ; lsblk -f {source_dev} ; driver used: ntfs{ntfs_note}. "
+                     "Dirty/hibernated NTFS needs Windows chkdsk + full shutdown; never use 'force'.")
         else:
             hint_msg(f"Next: sudo dmesg | tail -n 20 ; lsblk -f {source_dev} ; check mount_options for {fstype or 'this fs'}")
         if opened_here and mapping is not None:
@@ -2005,7 +2310,7 @@ def do_unlock(drive: Drive, secret: str | None, *, interactive: bool,
             close_container(mapping.name, report=False)
         return Outcome.FAILED
     success(f"'{drive.name}' mounted at {escape(str(target))}.")
-    if not reconcile_integrations(drive):
+    if not reconcile_integrations(drive, mounted):
         return Outcome.FAILED
     dispatch_trim(drive, source_dev, fstype, rotational, mounted)
     if not run_hooks(drive, "post_unlock", drive.post_unlock):
@@ -2030,12 +2335,8 @@ def do_lock(drive: Drive, *, interactive: bool, all_mountpoints: set[Path],
     if occupant is not None:
         if snapshot.matches(occupant, devs.fs_dev, expected):
             mounts.add(drive.mountpoint)
-        elif (drive.type is DriveType.SIMPLE and devs.fs_dev is None
-              and not occupant.fstype.startswith("fuse")
-              and (expected is None or occupant.fstype.lower() == expected.lower())
-              and occupant.source.startswith("/dev/")
-              and not Path(occupant.source).exists()):
-            warn(f"'{drive.name}': physical device absent; detaching disconnected mount at {escape(str(drive.mountpoint))}.")
+        elif drive.type is DriveType.SIMPLE and is_dead_local_mount(occupant, expected):
+            warn(f"'{drive.name}': detaching disconnected mount at {escape(str(drive.mountpoint))}.")
             mounts.add(drive.mountpoint)
             dead_simple_occupant = True
         elif not mounts:
@@ -2089,25 +2390,13 @@ def do_lock(drive: Drive, *, interactive: bool, all_mountpoints: set[Path],
         return Outcome.OK if run_hooks(drive, "post_lock", drive.post_lock) else Outcome.FAILED
     if devs.outer_dev is None:
         warn(f"Physical device gone but ghost mapping /dev/mapper/{mapping.name} remains; forcing teardown.")
+    elif mapping_is_live(mapping, devs.outer_dev):
+        sudo(["blockdev", "--flushbufs", str(mapping.dm_node)], timeout=FLUSHBUFS_TIMEOUT, report=False)
 
-    sudo(["blockdev", "--flushbufs", str(mapping.dm_node)], report=False)
     log(f"Closing crypt node {mapping.name}...")
-    if close_container(mapping.name):
+    if close_container_with_retry(drive, mapping, allow_deferred=True):
         success(f"'{drive.name}' locked.")
         return Outcome.OK if run_hooks(drive, "post_lock", drive.post_lock) else Outcome.FAILED
-    for attempt in range(1, LOCK_MAX_RETRIES + 1):
-        time.sleep(LOCK_RETRY_DELAY)
-        if close_container(mapping.name):
-            success(f"'{drive.name}' locked (attempt {attempt + 1}).")
-            return Outcome.OK if run_hooks(drive, "post_lock", drive.post_lock) else Outcome.FAILED
-        log(f"Close attempt {attempt}/{LOCK_MAX_RETRIES} for '{drive.name}' failed; retrying...")
-    log(f"'{drive.name}' is still held; requesting deferred close (kernel removes it when the last opener exits)...")
-    if close_container(mapping.name, deferred=True):
-        err(f"'{drive.name}' is only DEFERRED-closed (still visible until holders exit); returning failure. "
-            f"Verify later with: sudo cryptsetup status {mapping.name}")
-        return Outcome.FAILED
-    err(f"All close strategies failed for {mapping.name}.")
-    crypt_forensics(mapping)
     return Outcome.FAILED
 
 
@@ -2146,6 +2435,7 @@ def unlock_pipeline(drives: dict[str, Drive], targets: list[str]) -> int:
     all_mps = {d.mountpoint for d in drives.values()}
     secrets: dict[str, str | None] = {}
     prompted: set[str] = set()
+    validated: set[str] = set()
     snapshot = MountSnapshot.read()
 
     # Phase 1 — sequential credential collection (main thread)
@@ -2184,16 +2474,20 @@ def unlock_pipeline(drives: dict[str, Drive], targets: list[str]) -> int:
         name = targets[0]
         outcomes[name] = do_unlock(
             drives[name], secrets[name],
-            interactive=True, all_mountpoints=all_mps, save_secret=(name in prompted),
+            interactive=True, all_mountpoints=all_mps,
+            save_secret=(name in prompted), validated=validated,
         )
         prompted.discard(name)
     else:
         log(f"Dispatching parallel unlock for {len(targets)} drives...")
-        with ThreadPoolExecutor(max_workers=min(len(targets), MAX_PARALLEL), thread_name_prefix="unlock") as pool:
+        pool = ThreadPoolExecutor(max_workers=min(len(targets), MAX_PARALLEL), thread_name_prefix="unlock")
+        interrupted = False
+        try:
             futs = {
                 pool.submit(
                     do_unlock, drives[n], secrets[n],
-                    interactive=False, all_mountpoints=all_mps, save_secret=False,
+                    interactive=False, all_mountpoints=all_mps,
+                    save_secret=False, validated=validated,
                 ): n
                 for n in targets
             }
@@ -2204,6 +2498,14 @@ def unlock_pipeline(drives: dict[str, Drive], targets: list[str]) -> int:
                 except Exception as e:  # noqa: BLE001 - worker bug must not take down siblings
                     err(f"Internal error unlocking '{n}': {escape(repr(e))}")
                     outcomes[n] = Outcome.FAILED
+        except BaseException:
+            interrupted = True
+            cancel_active_processes()
+            cpu_accel.force_restore()
+            raise
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=interrupted)
+
         # Phase 3 — finish anything that needs a human, sequentially on the main thread
         for n in targets:
             out = outcomes.get(n)
@@ -2212,7 +2514,8 @@ def unlock_pipeline(drives: dict[str, Drive], targets: list[str]) -> int:
                 log(f"'{n}' needs credentials; continuing on the main thread...")
                 outcomes[n] = do_unlock(
                     drives[n], None,
-                    interactive=True, all_mountpoints=all_mps, save_secret=False,
+                    interactive=True, all_mountpoints=all_mps,
+                    save_secret=False, validated=validated,
                 )
             elif out is Outcome.NEEDS_INTERACTION:
                 was_prompted = n in prompted
@@ -2220,12 +2523,13 @@ def unlock_pipeline(drives: dict[str, Drive], targets: list[str]) -> int:
                 log(f"'{n}' hit a busy mount; continuing interactively on the main thread...")
                 outcomes[n] = do_unlock(
                     drives[n], secrets[n],
-                    interactive=True, all_mountpoints=all_mps, save_secret=was_prompted,
+                    interactive=True, all_mountpoints=all_mps,
+                    save_secret=was_prompted, validated=validated,
                 )
 
-    # Persist Phase-1 prompted credentials that succeeded directly in Phase 2 (main thread only).
+    # Persist Phase-1 prompted credentials validated in Phase 2 (main thread only, even if post_unlock failed).
     for n in targets:
-        if n in prompted and outcomes.get(n) is Outcome.OK and secrets.get(n):
+        if n in prompted and n in validated and secrets.get(n):
             account = ftp_account(drives[n]) if drives[n].type is DriveType.FTP else n
             if keyring_set(account, secrets[n] or ""):
                 success(f"Credentials for '{n}' saved to the keyring.")
@@ -2248,7 +2552,9 @@ def lock_pipeline(drives: dict[str, Drive], targets: list[str]) -> int:
         if any(drives[n].type is not DriveType.FTP for n in targets):
             Sudo.ensure()
         log(f"Dispatching parallel lock for {len(targets)} drives...")
-        with ThreadPoolExecutor(max_workers=min(len(targets), MAX_PARALLEL), thread_name_prefix="lock") as pool:
+        pool = ThreadPoolExecutor(max_workers=min(len(targets), MAX_PARALLEL), thread_name_prefix="lock")
+        interrupted = False
+        try:
             futs = {
                 pool.submit(do_lock, drives[n], interactive=False, all_mountpoints=all_mps): n
                 for n in targets
@@ -2260,6 +2566,13 @@ def lock_pipeline(drives: dict[str, Drive], targets: list[str]) -> int:
                 except Exception as e:  # noqa: BLE001
                     err(f"Internal error locking '{n}': {escape(repr(e))}")
                     outcomes[n] = Outcome.FAILED
+        except BaseException:
+            interrupted = True
+            cancel_active_processes()
+            raise
+        finally:
+            pool.shutdown(wait=not interrupted, cancel_futures=interrupted)
+
         for n in targets:
             if outcomes.get(n) is Outcome.NEEDS_INTERACTION:
                 log(f"'{n}' has busy holders; resolving interactively on the main thread...")
@@ -2324,13 +2637,16 @@ class ConfigError(ValueError):
     pass
 
 
-def resolve_configured_path(raw: str, *, resolve_symlinks: bool) -> Path:
-    """Expands $VARS and ~, requiring an absolute path."""
+def _normalize_configured_path(raw: str) -> Path:
+    """Expand ~/$VARS, collapse '..', and resolve parent symlinks without following a leaf symlink."""
     expanded = os.path.expandvars(raw.strip())
     p = Path(expanded).expanduser()
     if not p.is_absolute():
         raise ConfigError(f"path must be absolute after expansion: '{raw}'")
-    return p.resolve() if resolve_symlinks else p.absolute()
+    norm = Path(os.path.normpath(p))
+    if norm == Path("/"):
+        return norm
+    return norm.parent.resolve() / norm.name
 
 
 def _validate_uuid(field_name: str, value: object) -> str:
@@ -2404,13 +2720,10 @@ def parse_drive(name: str, data: object) -> Drive:
         raise ConfigError("symlinks must be a list of non-empty strings")
     if not isinstance(data["mountpoint"], str) or not data["mountpoint"]:
         raise ConfigError("mountpoint must be a non-empty string")
-    mountpoint = resolve_configured_path(data["mountpoint"], resolve_symlinks=dtype is not DriveType.FTP)
-    if dtype is DriveType.FTP:
-        mountpoint = Path(os.path.normpath(mountpoint))
-        mountpoint = mountpoint.parent.resolve() / mountpoint.name
-    if mountpoint == Path("/") or mountpoint == Path.home():
+    mountpoint = _normalize_configured_path(data["mountpoint"])
+    if mountpoint == Path("/") or mountpoint == Path.home().resolve():
         raise ConfigError("mountpoint may not be / or $HOME")
-    symlinks = tuple(resolve_configured_path(s, resolve_symlinks=False) for s in links)
+    symlinks = tuple(_normalize_configured_path(s) for s in links)
     if mountpoint in symlinks:
         raise ConfigError("a symlink cannot point to itself (symlink == mountpoint)")
 
@@ -2495,7 +2808,9 @@ def load_config(override: Path | None) -> dict[str, Drive]:
         mountpoints[d.mountpoint] = d.name
         for s in d.symlinks:
             for other in drives.values():
-                if other.mountpoint == s or other.mountpoint.is_relative_to(s):
+                if (other.mountpoint == s
+                        or other.mountpoint.is_relative_to(s)
+                        or s.is_relative_to(other.mountpoint)):
                     err(f"Config error: symlink '{s}' of drive '{d.name}' collides with the mountpoint of '{other.name}'")
                     sys.exit(EXIT_FAIL)
     return drives
@@ -2524,6 +2839,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    _cancel_event.clear()
     prevent_root_execution()
     args = build_parser().parse_args()
     drives = load_config(args.config)
@@ -2577,7 +2893,11 @@ def main() -> int:
                 if action == "unlock":
                     return unlock_pipeline(drives, targets)
                 return lock_pipeline(drives, targets)
+            except BaseException:
+                cancel_active_processes()
+                raise
             finally:
+                cpu_accel.force_restore()
                 Sudo.stop()
 
         case _:
