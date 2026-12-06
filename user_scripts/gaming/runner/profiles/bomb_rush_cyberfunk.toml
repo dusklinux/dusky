@@ -1,0 +1,48 @@
+extends = "base_wine_dxvk"
+
+[meta]
+id          = "bomb_rush_cyberfunk"
+name        = "Bomb Rush Cyberfunk"
+version     = "1.0"
+icon        = "applications-games"
+developer   = "Team Reptile"
+genre       = "Action / Sports"
+description = "Offline Unity street skating game running via Wine + DXVK."
+
+[paths]
+game_dir    = "/mnt/media/games/installed_games/bomb_rust_cyberfun/Bomb Rush Cyberfunk"
+executable  = "Bomb Rush Cyberfunk.exe"
+working_dir = ""
+arguments   = []
+
+[runtime]
+type = "wine"
+
+[runtime.wine]
+prefix_dir          = "$XDG_DATA_HOME/wineprefixes/bomb_rush_cyberfunk"
+arch                = "win64"
+sync_mode           = "auto"
+dxvk                = true
+vkd3d               = false
+dxvk_nvapi          = false
+disable_menubuilder = true
+redistributables    = []
+winetricks          = []
+
+[graphics]
+gpu          = "auto"
+shader_cache = true
+
+[graphics.gamescope]
+enabled = false
+
+[performance]
+gamemode  = true
+mangohud  = false
+fps_limit = 0
+
+[runner]
+auto_mount           = false
+auto_unmount_on_exit = false
+inhibit_idle         = true
+inhibit_sleep        = true
