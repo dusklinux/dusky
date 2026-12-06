@@ -1,54 +1,170 @@
 #!/usr/bin/env bash
-#d: Fetch fresh HTTPS pacman mirrors without benchmarking
+#d: Configure global CDN + fresh score-sorted HTTPS pacman mirrors
 
 set -euo pipefail
 
-readonly PACMAN_LOCK='/var/lib/pacman/db.lck'
 readonly TARGET_FILE='/etc/pacman.d/mirrorlist'
 readonly REFLECTOR_CONF='/etc/xdg/reflector/reflector.conf'
-readonly -a REFLECTOR_ARGS=(--protocol https --latest 50 --connection-timeout 5)
+readonly LOCK_TIMEOUT_RC=75
+readonly PACMAN_LOCK_WAIT=60
+readonly REFLECTOR_TIMEOUT=20
+readonly REFLECTOR_KILL_AFTER=5
 
-# Standard Arch repositories use x86_64, including on optimized x86_64 systems.
-# Keep pacman's $repo placeholders literal.
-# shellcheck disable=SC2016
-readonly FALLBACK_MIRRORS='## Global CDN fallback
-Server = https://geo.mirror.pkgbuild.com/$repo/os/x86_64
-Server = https://fastly.mirror.pkgbuild.com/$repo/os/x86_64'
+# Single source of truth for direct reflector runs and reflector.conf.
+# Zero benchmarking: fetch only mirrorstatus.json (~300 KiB) and take the top 20
+# score-sorted HTTPS backups behind the global Anycast/GeoDNS CDNs.
+readonly -a REFLECTOR_ARGS=(
+    --protocol https
+    --age 12
+    --score 20
+    --connection-timeout 5
+)
 
-CURRENT_TMP=''
+declare -A ACTIVE_TMPS=()
+
+register_tmp() { ACTIVE_TMPS[$1]=1; }
+
+release_tmp() {
+    local path=$1
+    [[ -n $path ]] || return 0
+    rm -f -- "$path" || true
+    unset 'ACTIVE_TMPS[$path]'
+}
+
+untrack_tmp() {
+    local path=$1
+    [[ -n $path ]] || return 0
+    unset 'ACTIVE_TMPS[$path]'
+}
+
 cleanup() {
-    if [[ -n $CURRENT_TMP ]]; then
-        rm -f -- "$CURRENT_TMP" || true
-    fi
+    local path
+    for path in "${!ACTIVE_TMPS[@]}"; do
+        rm -f -- "$path" || true
+    done
+    ACTIVE_TMPS=()
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [[ -t 1 ]]; then
-    readonly G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' B=$'\e[34m' NC=$'\e[0m'
+    readonly C_G=$'\e[32m' C_Y=$'\e[33m' C_B=$'\e[34m' C_NC=$'\e[0m'
 else
-    readonly G='' R='' Y='' B='' NC=''
+    readonly C_G='' C_Y='' C_B='' C_NC=''
 fi
 
-log_info() { printf '%s:: %s%s\n' "$B" "$1" "$NC"; }
-log_ok()   { printf '%s:: %s%s\n' "$G" "$1" "$NC"; }
-log_warn() { printf '%s:: %s%s\n' "$Y" "$1" "$NC"; }
-log_err()  { printf '%s!! %s%s\n' "$R" "$1" "$NC" >&2; }
+if [[ -t 2 ]]; then
+    readonly E_R=$'\e[31m' E_NC=$'\e[0m'
+else
+    readonly E_R='' E_NC=''
+fi
+
+log_info() { printf '%s:: %s%s\n' "$C_B" "$1" "$C_NC"; }
+log_ok()   { printf '%s:: %s%s\n' "$C_G" "$1" "$C_NC"; }
+log_warn() { printf '%s:: %s%s\n' "$C_Y" "$1" "$C_NC"; }
+log_err()  { printf '%s!! %s%s\n' "$E_R" "$1" "$E_NC" >&2; }
+
+discover_pacman_lock() {
+    local db_path='/var/lib/pacman' detected=''
+    if command -v pacman-conf &>/dev/null; then
+        detected=$(pacman-conf DBPath 2>/dev/null) || detected=''
+        if [[ -n $detected ]]; then
+            while [[ $detected == */ && $detected != / ]]; do
+                detected=${detected%/}
+            done
+            [[ $detected == / ]] && detected=''
+            db_path=$detected
+        fi
+    fi
+    printf '%s/db.lck\n' "$db_path"
+}
+
+discover_fallback_arch() {
+    local -a arches=()
+    local arch=''
+    if command -v pacman-conf &>/dev/null; then
+        mapfile -t arches < <(pacman-conf Architecture 2>/dev/null || true)
+    fi
+    if (( ${#arches[@]} == 0 )); then
+        arches=("$(uname -m)")
+    fi
+
+    for arch in "${arches[@]}"; do
+        if [[ $arch == auto ]]; then
+            arch=$(uname -m)
+        fi
+        # Official Arch mirrors serve x86_64 packages even on x86_64_v3/v4 systems.
+        if [[ $arch == x86_64 || $arch == x86_64_v* ]]; then
+            printf 'x86_64\n'
+            return 0
+        fi
+    done
+
+    # Preserve pacman's literal $arch placeholder on non-x86_64 architectures.
+    # shellcheck disable=SC2016
+    printf '$arch\n'
+}
+
+is_cancel_rc() { (( $1 == 130 || $1 == 143 )); }
+
+PACMAN_LOCK=$(discover_pacman_lock)
+readonly PACMAN_LOCK
+
+FALLBACK_ARCH=$(discover_fallback_arch)
+readonly FALLBACK_ARCH
+
+# Fastly Anycast CDN first, GeoDNS second, matching Arch Linux's upstream priority.
+# Keep pacman's $repo placeholder literal.
+readonly FALLBACK_MIRRORS="## Global CDN mirrors
+Server = https://fastly.mirror.pkgbuild.com/\$repo/os/${FALLBACK_ARCH}
+Server = https://geo.mirror.pkgbuild.com/\$repo/os/${FALLBACK_ARCH}"
+
+has_active_systemd() {
+    [[ -d /run/systemd/system ]] || return 1
+    # arch-chroot bind-mounts /run from the live host, so check chroot status too.
+    if command -v systemd-detect-virt &>/dev/null && systemd-detect-virt --chroot --quiet; then
+        return 1
+    fi
+    return 0
+}
+
+ensure_root() {
+    (( EUID == 0 )) && return 0
+
+    local self=$0
+    if command -v realpath &>/dev/null; then
+        self=$(realpath -e -- "$0" 2>/dev/null || printf '%s' "$0")
+    fi
+
+    if command -v sudo &>/dev/null; then
+        log_info 'Elevated privileges required.'
+        exec sudo -- "$self" "$@"
+    elif has_active_systemd && command -v run0 &>/dev/null; then
+        log_info 'Elevated privileges required.'
+        exec run0 --background= -- "$self" "$@"
+    else
+        log_err 'Root privileges are required, but neither sudo nor active run0 is available.'
+        return 1
+    fi
+}
 
 write_text_file_atomic() {
-    local target=$1 content=$2 rc
-    CURRENT_TMP=$(mktemp "${target}.tmp.XXXXXX") || return
-    if printf '%s\n' "$content" > "$CURRENT_TMP" &&
-       chmod 0644 "$CURRENT_TMP" &&
-       mv -fT -- "$CURRENT_TMP" "$target"; then
-        CURRENT_TMP=''
+    local target=$1 content=$2 tmp rc=0
+    mkdir -p -- "${target%/*}" || return
+    tmp=$(mktemp "${target}.tmp.XXXXXX") || return
+    register_tmp "$tmp"
+
+    if printf '%s\n' "$content" > "$tmp" &&
+       chmod 0644 "$tmp" &&
+       mv -fT -- "$tmp" "$target"; then
+        untrack_tmp "$tmp"
         return 0
     else
         rc=$?
     fi
-    cleanup
-    CURRENT_TMP=''
+
+    release_tmp "$tmp"
     return "$rc"
 }
 
@@ -57,161 +173,403 @@ apply_arch_fallback_mirrorlist() {
     write_text_file_atomic "$TARGET_FILE" "$FALLBACK_MIRRORS"
 }
 
-has_active_mirrors() {
-    grep -qE '^[[:space:]]*Server[[:space:]]*=[[:space:]]*https?://[^[:space:]]+' "$1" 2>/dev/null
+has_local_file_mirrors() {
+    local file=$1 line
+    [[ -r $file ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^[[:space:]]*Server[[:space:]]*=[[:space:]]*file://[^[:space:]]+ ]]; then
+            return 0
+        fi
+    done < "$file"
+    return 1
+}
+
+has_active_network_mirrors() {
+    local file=$1 line
+    [[ -r $file ]] || return 1
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        if [[ $line =~ ^[[:space:]]*Server[[:space:]]*=[[:space:]]*https?://[^[:space:]]+ ]]; then
+            return 0
+        fi
+    done < "$file"
+    return 1
+}
+
+# Prefix all internal locals with __ihm_ to avoid Bash nameref scope collisions.
+inspect_https_mirrors() {
+    local __ihm_file=$1
+    local -n __ihm_out_count=$2
+    local __ihm_has_host=0
+    if (( $# >= 3 )); then
+        local -n __ihm_out_host=$3
+        __ihm_out_host=''
+        __ihm_has_host=1
+    fi
+    local __ihm_line __ihm_count=0 __ihm_top_host=''
+
+    __ihm_out_count=0
+    [[ -r $__ihm_file ]] || return 1
+
+    while IFS= read -r __ihm_line || [[ -n $__ihm_line ]]; do
+        __ihm_line=${__ihm_line%$'\r'}
+        if [[ $__ihm_line =~ ^[[:space:]]*Server[[:space:]]*=[[:space:]]*https://(\[[^]]+\]|[^/:[:space:]]+) ]]; then
+            (( ++__ihm_count ))
+            if [[ -z $__ihm_top_host ]]; then
+                __ihm_top_host=${BASH_REMATCH[1]}
+            fi
+        fi
+    done < "$__ihm_file"
+
+    __ihm_out_count=$__ihm_count
+    if (( __ihm_has_host )); then
+        __ihm_out_host=$__ihm_top_host
+    fi
+    (( __ihm_count > 0 ))
+}
+
+# Prepend global CDNs and deduplicate any Fastly/GeoDNS lines returned by reflector.
+# Prefix all internal locals with __mcr_ to avoid Bash nameref scope collisions.
+merge_cdn_and_reflector_mirrors() {
+    local __mcr_src=$1 __mcr_dst=$2
+    local -n __mcr_out_backups=$3
+    local -n __mcr_out_top=$4
+    local __mcr_line __mcr_lower __mcr_backups=0 __mcr_top=''
+
+    __mcr_out_backups=0
+    __mcr_out_top=''
+
+    {
+        printf '%s\n\n' "$FALLBACK_MIRRORS"
+        while IFS= read -r __mcr_line || [[ -n $__mcr_line ]]; do
+            __mcr_line=${__mcr_line%$'\r'} __mcr_lower=${__mcr_line,,}
+            if [[ $__mcr_lower =~ ^[[:space:]]*server[[:space:]]*=[[:space:]]*https?://(fastly|geo)\.mirror\.pkgbuild\.com([/:[:space:]]|$) ]]; then
+                continue
+            fi
+            if [[ $__mcr_line =~ ^[[:space:]]*Server[[:space:]]*=[[:space:]]*https://(\[[^]]+\]|[^/:[:space:]]+) ]]; then
+                (( ++__mcr_backups ))
+                if [[ -z $__mcr_top ]]; then
+                    __mcr_top=${BASH_REMATCH[1]}
+                fi
+            fi
+            printf '%s\n' "$__mcr_line"
+        done < "$__mcr_src"
+    } > "$__mcr_dst"
+
+    __mcr_out_backups=$__mcr_backups
+    __mcr_out_top=$__mcr_top
+}
+
+is_cachyos() {
+    [[ -r /etc/os-release ]] || return 1
+    # Evaluate in a subshell so unrelated os-release keys do not leak globally.
+    (
+        ID=''
+        ID_LIKE=''
+        # shellcheck source=/dev/null
+        . /etc/os-release
+        [[ $ID == cachyos || " $ID_LIKE " == *' cachyos '* ]]
+    )
 }
 
 # Never remove pacman's lock: descriptor inspection cannot prove it is stale.
-# Use one shared wait budget, including races between our check and pacman.
+# Share one monotonic wait budget across pre-check waits and lock-acquisition races.
 run_pacman() {
-    local deadline=$((BASH_MONOSECONDS + 60)) announced=0 rc
-    CURRENT_TMP=$(mktemp) || return
+    local deadline=$(( BASH_MONOSECONDS + PACMAN_LOCK_WAIT ))
+    local announced=0 rc=0 err_tmp
+    err_tmp=$(mktemp) || return
+    register_tmp "$err_tmp"
+
     while :; do
         if [[ -e $PACMAN_LOCK ]]; then
             if (( BASH_MONOSECONDS >= deadline )); then
-                log_err "Pacman lock remains after 60 seconds: $PACMAN_LOCK."
-                cleanup
-                CURRENT_TMP=''
-                return 75
+                log_err "Pacman lock remains after ${PACMAN_LOCK_WAIT}s: $PACMAN_LOCK"
+                release_tmp "$err_tmp"
+                return "$LOCK_TIMEOUT_RC"
             fi
             if (( ! announced )); then
                 log_warn 'Waiting for the pacman database lock to clear...'
                 announced=1
             fi
-            sleep 2 || return
+            sleep 2 || { rc=$?; release_tmp "$err_tmp"; return "$rc"; }
             continue
         fi
 
-        if LC_ALL=C pacman "$@" 2> "$CURRENT_TMP"; then
+        if LC_ALL=C pacman "$@" 2>"$err_tmp"; then
             # Preserve warnings from successful transactions too.
-            cat -- "$CURRENT_TMP" >&2
-            cleanup
-            CURRENT_TMP=''
+            if [[ -s $err_tmp ]]; then
+                cat -- "$err_tmp" >&2
+            fi
+            release_tmp "$err_tmp"
             return 0
         else
             rc=$?
         fi
-        cat -- "$CURRENT_TMP" >&2
-        if grep -qE 'unable to lock database|could not lock database' "$CURRENT_TMP"; then
+
+        if grep -qE 'unable to lock database|could not lock database' "$err_tmp"; then
             if (( BASH_MONOSECONDS < deadline )); then
-                sleep 2 || return
+                if (( ! announced )); then
+                    log_warn 'Waiting for the pacman database lock to clear...'
+                    announced=1
+                fi
+                sleep 2 || { rc=$?; release_tmp "$err_tmp"; return "$rc"; }
                 continue
             fi
-            rc=75
+            if [[ -s $err_tmp ]]; then
+                cat -- "$err_tmp" >&2
+            fi
+            log_err "Pacman lock remains after ${PACMAN_LOCK_WAIT}s: $PACMAN_LOCK"
+            release_tmp "$err_tmp"
+            return "$LOCK_TIMEOUT_RC"
         fi
-        cleanup
-        CURRENT_TMP=''
+
+        if [[ -s $err_tmp ]]; then
+            cat -- "$err_tmp" >&2
+        fi
+        release_tmp "$err_tmp"
         return "$rc"
     done
 }
 
-is_cachyos() {
-    local ID='' ID_LIKE=''
-    [[ -r /etc/os-release ]] || return 1
-    # os-release is a system-provided shell-compatible assignment file.
-    # shellcheck source=/dev/null
-    . /etc/os-release
-    [[ $ID == cachyos || " $ID_LIKE " == *' cachyos '* ]]
+build_reflector_conf() {
+    local -a lines=(
+        '# Generated by 055_pacman_reflector.sh'
+        "--save ${TARGET_FILE}"
+    )
+    local i=0 argc=${#REFLECTOR_ARGS[@]}
+    while (( i < argc )); do
+        if (( i + 1 < argc )) && [[ ${REFLECTOR_ARGS[i + 1]} != -* ]]; then
+            lines+=("${REFLECTOR_ARGS[i]} ${REFLECTOR_ARGS[i + 1]}")
+            (( i += 2 ))
+        else
+            lines+=("${REFLECTOR_ARGS[i]}")
+            (( i += 1 ))
+        fi
+    done
+    printf '%s\n' "${lines[@]}"
 }
 
 configure_arch_timer() {
     local config
-    # Reflector's argument-file parser accepts one argument per line.
-    printf -v config '%s\n' --save "$TARGET_FILE" "${REFLECTOR_ARGS[@]}"
-    if ! mkdir -p -- "${REFLECTOR_CONF%/*}" ||
-       ! write_text_file_atomic "$REFLECTOR_CONF" "${config%$'\n'}"; then
-        log_warn 'Could not configure automatic mirror updates.'
+    if command -v reflector &>/dev/null; then
+        config=$(build_reflector_conf)
+        if ! write_text_file_atomic "$REFLECTOR_CONF" "$config"; then
+            log_warn 'Could not write reflector.conf.'
+        fi
+    fi
+
+    if [[ ! -f /usr/lib/systemd/system/reflector.timer &&
+          ! -f /etc/systemd/system/reflector.timer &&
+          ! -f /usr/local/lib/systemd/system/reflector.timer ]]; then
         return 0
     fi
-    if systemctl enable --now reflector.timer; then
-        log_ok 'Weekly reflector.timer enabled.'
+
+    if ! command -v systemctl &>/dev/null; then
+        return 0
+    fi
+
+    # Disable stock reflector.timer so weekly runs do not overwrite the global CDN
+    # entries at the top of mirrorlist.
+    if has_active_systemd; then
+        if systemctl is-enabled --quiet reflector.timer 2>/dev/null ||
+           systemctl is-active --quiet reflector.timer 2>/dev/null; then
+            if systemctl disable --now reflector.timer; then
+                log_info 'Disabled reflector.timer to preserve global CDN mirror priority.'
+            else
+                log_warn 'Could not disable reflector.timer; weekly runs may overwrite CDN priority.'
+            fi
+        fi
     else
-        log_warn 'Could not enable reflector.timer; mirrorlist was updated for this run.'
+        if systemctl is-enabled --quiet reflector.timer 2>/dev/null; then
+            if systemctl disable reflector.timer; then
+                log_info 'Disabled reflector.timer for next boot to preserve global CDN mirror priority.'
+            else
+                log_warn 'Could not disable reflector.timer in offline/chroot environment.'
+            fi
+        fi
     fi
 }
 
 sync_arch() {
-    local rc
-    if ! has_active_mirrors "$TARGET_FILE"; then
-        apply_arch_fallback_mirrorlist || return
+    local cdn_primary=0 reflector_updated=0 skip_sync=0 sync_ok=0 rc=0
+
+    if ! has_active_network_mirrors "$TARGET_FILE"; then
+        apply_arch_fallback_mirrorlist
+        cdn_primary=1
     fi
 
     if ! command -v reflector &>/dev/null; then
-        log_info 'Installing Reflector with a full system upgrade...'
+        log_info 'Installing reflector with a full system upgrade...'
         if run_pacman -Syu --needed --noconfirm reflector; then
             :
         else
             rc=$?
-            (( rc != 75 && rc < 128 )) || return "$rc"
-            apply_arch_fallback_mirrorlist || return
-            if run_pacman -Syu --needed --noconfirm reflector; then
-                :
+            is_cancel_rc "$rc" && return "$rc"
+            if (( rc == LOCK_TIMEOUT_RC )); then
+                log_warn "Pacman lock timed out (status $rc); continuing with current mirrorlist."
+                return 0
+            fi
+            if (( ! cdn_primary )); then
+                apply_arch_fallback_mirrorlist
+                cdn_primary=1
+                if run_pacman -Syu --needed --noconfirm reflector; then
+                    :
+                else
+                    rc=$?
+                    is_cancel_rc "$rc" && return "$rc"
+                    if (( rc == LOCK_TIMEOUT_RC )); then
+                        log_warn "Pacman lock timed out (status $rc); continuing with CDN fallback mirrors."
+                        return 0
+                    fi
+                    log_warn "Reflector installation failed (status $rc); keeping CDN fallback mirrors."
+                    skip_sync=1
+                fi
             else
-                rc=$?
-                (( rc != 75 && rc < 128 )) || return "$rc"
-                log_warn 'Reflector installation failed; continuing with CDN mirrors.'
+                log_warn "Reflector installation failed with CDN mirrors (status $rc); skipping redundant sync."
+                skip_sync=1
             fi
         fi
     fi
 
     if command -v reflector &>/dev/null; then
-        log_info 'Fetching 50 fresh HTTPS mirrors without benchmarking...'
-        CURRENT_TMP=$(mktemp "${TARGET_FILE}.tmp.XXXXXX") || return
-        if reflector "${REFLECTOR_ARGS[@]}" --save "$CURRENT_TMP" &&
-           has_active_mirrors "$CURRENT_TMP"; then
-            # Explicit checks are necessary even when callers test our status.
-            chmod 0644 "$CURRENT_TMP" || return
-            mv -fT -- "$CURRENT_TMP" "$TARGET_FILE" || return
-            CURRENT_TMP=''
-            log_ok 'Fresh HTTPS mirrorlist installed.'
-            configure_arch_timer
-        else
-            cleanup
-            CURRENT_TMP=''
-            log_warn 'Reflector failed or returned no active mirrors; keeping the current list.'
+        log_info 'Fetching up to 20 fresh score-sorted HTTPS backup mirrors...'
+        local reflector_tmp merged_tmp mirror_count=0 backup_count=0 top_backup=''
+        local -a reflector_cmd=(reflector "${REFLECTOR_ARGS[@]}")
+
+        reflector_tmp=$(mktemp)
+        register_tmp "$reflector_tmp"
+        reflector_cmd+=(--save "$reflector_tmp")
+
+        # Prevent sudo-preserved HOME/XDG_CACHE_HOME from leaving root-owned cache in user $HOME.
+        if (( EUID == 0 )); then
+            reflector_cmd=(env HOME=/root XDG_CACHE_HOME=/root/.cache "${reflector_cmd[@]}")
         fi
+
+        if command -v timeout &>/dev/null; then
+            reflector_cmd=(timeout -k "$REFLECTOR_KILL_AFTER" "$REFLECTOR_TIMEOUT" "${reflector_cmd[@]}")
+        fi
+
+        if "${reflector_cmd[@]}"; then
+            rc=0
+        else
+            rc=$?
+        fi
+
+        if (( rc == 0 )) && inspect_https_mirrors "$reflector_tmp" mirror_count; then
+            mkdir -p -- "${TARGET_FILE%/*}"
+            merged_tmp=$(mktemp "${TARGET_FILE}.tmp.XXXXXX")
+            register_tmp "$merged_tmp"
+
+            merge_cdn_and_reflector_mirrors "$reflector_tmp" "$merged_tmp" backup_count top_backup
+            chmod 0644 "$merged_tmp"
+            mv -fT -- "$merged_tmp" "$TARGET_FILE"
+            untrack_tmp "$merged_tmp"
+            release_tmp "$reflector_tmp"
+
+            cdn_primary=1
+            reflector_updated=1
+            if (( backup_count > 0 )); then
+                log_ok "Installed global CDN mirrors + ${backup_count} score-sorted HTTPS backups (top backup: ${top_backup})."
+            else
+                log_ok "Installed global CDN mirrors (${mirror_count} reflector entries matched CDN)."
+            fi
+        else
+            release_tmp "$reflector_tmp"
+            is_cancel_rc "$rc" && return "$rc"
+            if (( rc == 124 || rc == 137 )); then
+                log_warn "Reflector timed out after ${REFLECTOR_TIMEOUT}s; keeping current mirrorlist."
+            elif (( rc != 0 )); then
+                log_warn "Reflector failed (status $rc); keeping current mirrorlist."
+            else
+                log_warn 'Reflector returned 0 active HTTPS mirrors; keeping current mirrorlist.'
+            fi
+        fi
+    fi
+
+    if (( skip_sync )); then
+        log_warn 'Mirror setup incomplete; continuing with CDN fallback mirrors.'
+        return 0
     fi
 
     log_info 'Synchronizing pacman databases...'
     if run_pacman -Sy; then
-        return 0
+        sync_ok=1
     else
         rc=$?
+        is_cancel_rc "$rc" && return "$rc"
+        if (( rc == LOCK_TIMEOUT_RC )); then
+            log_warn "Pacman lock timed out (status $rc); mirrorlist updated without database refresh."
+        elif (( cdn_primary )); then
+            # Global CDNs are already primary; force-refresh without clobbering backup mirrors.
+            log_warn 'Database sync failed with global CDN primary; forcing full refresh...'
+            if run_pacman -Syy; then
+                sync_ok=1
+            else
+                rc=$?
+                is_cancel_rc "$rc" && return "$rc"
+                log_warn "Database synchronization failed even on forced refresh (status $rc)."
+            fi
+        else
+            apply_arch_fallback_mirrorlist
+            cdn_primary=1
+            # Force refresh only during recovery from a failed synchronization.
+            if run_pacman -Syy; then
+                sync_ok=1
+            else
+                rc=$?
+                is_cancel_rc "$rc" && return "$rc"
+                log_warn "Database synchronization failed even with fallback mirrors (status $rc)."
+            fi
+        fi
     fi
-    (( rc != 75 && rc < 128 )) || return "$rc"
-    apply_arch_fallback_mirrorlist || return
-    # Force refresh only during recovery from a failed synchronization.
-    if run_pacman -Syy; then
-        return 0
+
+    if (( reflector_updated || cdn_primary )); then
+        configure_arch_timer
+    fi
+
+    if (( sync_ok )); then
+        log_ok 'Mirror setup complete.'
+        if [[ -t 1 ]]; then
+            log_info 'Note: run "sudo pacman -Syu" before manually installing new packages.'
+        fi
     else
-        rc=$?
-        log_err 'Database synchronization failed even with fallback mirrors.'
-        return "$rc"
+        log_warn 'Mirror setup finished without a fresh database sync; a valid mirrorlist is active.'
     fi
 }
 
 main() {
-    local rc=0
-    if (( EUID != 0 )); then
-        log_info 'Elevated privileges required.'
-        exec sudo -- "$0" "$@"
-    fi
+    ensure_root "$@"
 
+    local rc=0
     if is_cachyos; then
-        log_info 'CachyOS detected; preserving its mirrors and skipping benchmarking.'
-        run_pacman -Sy || rc=$?
-    else
-        sync_arch || rc=$?
-    fi
-    if (( rc != 0 )); then
-        cleanup
-        CURRENT_TMP=''
-        # Mirror maintenance is best-effort; preserve deliberate cancellation.
-        (( rc < 128 )) || return "$rc"
-        log_warn "Mirror setup incomplete (status $rc); continuing without a successful database refresh."
+        log_info 'CachyOS detected; preserving its mirrors and skipping reflector.'
+        if run_pacman -Sy; then
+            log_ok 'Mirror setup complete.'
+            if [[ -t 1 ]]; then
+                log_info 'Note: run "sudo pacman -Syu" before manually installing new packages.'
+            fi
+        else
+            rc=$?
+            is_cancel_rc "$rc" && return "$rc"
+            log_warn "Database refresh incomplete (status $rc); preserving CachyOS mirrors."
+        fi
         return 0
     fi
-    log_ok 'Mirror setup complete.'
+
+    if has_local_file_mirrors "$TARGET_FILE"; then
+        log_info 'Local file repository mirrors detected; preserving mirrorlist.'
+        if run_pacman -Sy; then
+            log_ok 'Local repository databases synchronized.'
+        else
+            rc=$?
+            is_cancel_rc "$rc" && return "$rc"
+            log_warn "Local database refresh incomplete (status $rc); preserving local mirrorlist."
+        fi
+        return 0
+    fi
+
+    sync_arch
 }
 
 main "$@"
