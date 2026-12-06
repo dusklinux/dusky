@@ -163,7 +163,7 @@ CURSOR_THEMES = cursor_core.discover_themes()
 TERMINALS = [
     name for name in (
         "xdg-terminal-exec", "kitty", "alacritty", "wezterm", "foot", "ghostty",
-        "gnome-terminal", "konsole",
+        "gnome-terminal", "konsole", "xfce4-terminal", "terminator",
     ) if shutil.which(name)
 ]
 
