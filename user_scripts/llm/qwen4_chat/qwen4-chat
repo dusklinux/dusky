@@ -11,6 +11,17 @@ CLI_BIN="${QWEN4_CLI_BIN:-${DATA_DIR}/llama.cpp/build/bin/llama-cli}"
 DEFAULT_OT='(per_layer_token_embd|token_embd|output\.weight|blk\..*\.ffn_.*exps)=CPU'
 OT_EXPR="${QWEN4_OT:-$DEFAULT_OT}"
 CTX_SIZE="${QWEN4_CTX:-102400}"
+CHAT_DIR="${QWEN4_CHAT_DIR:-${DATA_DIR}/chats}"
+SAVE_CHAT="${QWEN4_SAVE:-auto}"
+
+PASS_ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    --save) SAVE_CHAT=1 ;;
+    --no-save) SAVE_CHAT=0 ;;
+    *) PASS_ARGS+=("$arg") ;;
+  esac
+done
 
 verify_gguf_file() {
   local path="$1"
@@ -172,4 +183,33 @@ ARGS+=(
   --temp 0.6 --top-p 0.95
 )
 
-exec "$CLI_BIN" "${ARGS[@]}" "$@"
+if [[ "$SAVE_CHAT" == "auto" ]]; then
+  if [[ -t 0 && -t 1 ]]; then
+    SAVE_CHAT=1
+  else
+    SAVE_CHAT=0
+  fi
+fi
+
+if [[ "$SAVE_CHAT" == "1" && -z "${QWEN4_IN_SCRIPT:-}" ]] && command -v script >/dev/null 2>&1; then
+  mkdir -p "$CHAT_DIR"
+  CHAT_LOG="${CHAT_DIR}/$(date +%Y%m%d_%H%M%S).log"
+
+  clean_chat_log() {
+    if [[ -f "$CHAT_LOG" ]]; then
+      sed -i -E 's/\r//g; s/\x1b\[[0-9;?]*[ -/]*[@-~]//g' "$CHAT_LOG"
+      printf '\nSaved chat to: %s\n' "$CHAT_LOG" >&2
+    fi
+  }
+  trap clean_chat_log EXIT
+
+  printf -v CMD_STR '%q ' "$CLI_BIN" "${ARGS[@]}" "${PASS_ARGS[@]}"
+  export QWEN4_IN_SCRIPT=1
+  set +e
+  script -q -f "$CHAT_LOG" -c "$CMD_STR"
+  rc=$?
+  set -e
+  exit "$rc"
+fi
+
+exec "$CLI_BIN" "${ARGS[@]}" "${PASS_ARGS[@]}"
