@@ -195,18 +195,19 @@ if [[ "$SAVE_CHAT" == "1" && -z "${QWEN4_IN_SCRIPT:-}" ]] && command -v script >
   mkdir -p "$CHAT_DIR"
   CHAT_LOG="${CHAT_DIR}/$(date +%Y%m%d_%H%M%S).log"
 
-  clean_chat_log() {
+  finish_chat_log() {
+    wait 2>/dev/null || true
     if [[ -f "$CHAT_LOG" ]]; then
-      sed -i -E 's/\r//g; s/\x1b\[[0-9;?]*[ -/]*[@-~]//g' "$CHAT_LOG"
       printf '\nSaved chat to: %s\n' "$CHAT_LOG" >&2
     fi
   }
-  trap clean_chat_log EXIT
+  trap finish_chat_log EXIT
+  trap ':' INT TERM
 
   printf -v CMD_STR '%q ' "$CLI_BIN" "${ARGS[@]}" "${PASS_ARGS[@]}"
   export QWEN4_IN_SCRIPT=1
   set +e
-  script -q -f "$CHAT_LOG" -c "$CMD_STR"
+  script -q -f >(LC_ALL=C sed -u -E $'s/\r//g; s/\x1b\\[[0-9;?]*[ -/]*[@-~]//g' > "$CHAT_LOG") -c "$CMD_STR"
   rc=$?
   set -e
   exit "$rc"
