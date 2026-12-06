@@ -7,18 +7,21 @@ umask 022
 
 # Configuration
 readonly THEME_NAME="Bibata-Modern-Classic"
-readonly CURSOR_SIZE=18
+readonly DEFAULT_CURSOR_SIZE=20
 readonly REPO_URL="https://github.com/ful1e5/Bibata_Cursor"
-# HOME is guaranteed by login/PAM/systemd on Arch (pam_env(8), systemd.exec(5)
-# SetLoginEnvironment). Fail fast instead of guessing a home directory.
+
 : "${HOME:?HOME must be set}"
-# XDG paths must be absolute; ignore relative values as the specification requires.
 if [[ ${XDG_DATA_HOME-} != /* ]]; then
     XDG_DATA_HOME="${HOME}/.local/share"
 fi
+if [[ ${XDG_CONFIG_HOME-} != /* ]]; then
+    XDG_CONFIG_HOME="${HOME}/.config"
+fi
 readonly XDG_DATA_HOME
+readonly XDG_CONFIG_HOME
 readonly ICON_DIR="${XDG_DATA_HOME}/icons"
 readonly THEME_PATH="${ICON_DIR}/${THEME_NAME}"
+readonly CURSOR_CONF="${XDG_CONFIG_HOME}/dusky/settings/cursor.conf"
 
 # Network settings (split: tiny version probe vs multi-MB download)
 readonly CURL_CONNECT_TIMEOUT=10
@@ -26,9 +29,6 @@ readonly CURL_VERSION_TIMEOUT=15
 readonly CURL_DOWNLOAD_TIMEOUT=120
 readonly CURL_RETRIES=3
 readonly CURL_RETRY_DELAY=2
-# Shared curl options. Each call starts with -q to ignore user curlrc settings.
-# --retry-all-errors is only safe with curl-managed
-# -o <file> (it truncates before retry); never use it with a pipe to tar.
 readonly -a CURL_COMMON=(
     --location
     --proto '=https'
@@ -61,9 +61,6 @@ log_error()   { printf -- "%s[ERROR]%s %s\n" "${RED}" "${RESET}" "$*" >&2; }
 
 die() { log_error "$*"; exit 1; }
 
-# Friendly diagnostics for unexpected failures (requires -E/errtrace above).
-# This never fires for handled errors (if-conditions, ||/&& lists, hyprctl
-# fallback), only for genuine bugs that errexit would otherwise kill silently.
 trap 'log_error "Unexpected failure (exit $?) at line ${LINENO}: ${BASH_COMMAND}"' ERR
 
 usage() {
@@ -78,6 +75,43 @@ check_dependencies() {
     done
 }
 
+read_configured_size() {
+    local val=""
+    if [[ -r "${CURSOR_CONF}" ]]; then
+        while IFS='=' read -r k v || [[ -n ${k:-} || -n ${v:-} ]]; do
+            k="${k//[[:space:]]/}"
+            if [[ $k == "SIZE" ]]; then
+                v="${v//[[:space:]\"\']/}"
+                if [[ $v =~ ^[0-9]+$ ]] && (( v >= 1 && v <= 256 )); then
+                    val="$v"
+                fi
+            fi
+        done < "${CURSOR_CONF}"
+    fi
+    printf -- '%s' "${val:-${DEFAULT_CURSOR_SIZE}}"
+}
+
+dusky_is_configured_or_installed() {
+    if [[ -d "${ICON_DIR}/Dusky-A/cursors" ]] \
+        || [[ -d "${ICON_DIR}/Dusky-B/cursors" ]] \
+        || [[ -d "${ICON_DIR}/Dusky/cursors" ]]; then
+        return 0
+    fi
+    if [[ -r "${CURSOR_CONF}" ]]; then
+        local k v
+        while IFS='=' read -r k v || [[ -n ${k:-} || -n ${v:-} ]]; do
+            k="${k//[[:space:]]/}"
+            if [[ $k == "THEME" ]]; then
+                v="${v//[[:space:]\"\']/}"
+                if [[ $v == "Dusky" || $v == "Dusky-A" || $v == "Dusky-B" ]]; then
+                    return 0
+                fi
+            fi
+        done < "${CURSOR_CONF}"
+    fi
+    return 1
+}
+
 get_latest_version() {
     local url
     url=$(curl -q -sS "${CURL_COMMON[@]}" --fail \
@@ -85,14 +119,12 @@ get_latest_version() {
         -o /dev/null -w '%{url_effective}' \
         "${REPO_URL}/releases/latest") || return 1
 
-    # Strip any query/fragment/trailing slash the redirect may carry.
     url="${url%%\?*}"
     url="${url%%\#*}"
     url="${url%/}"
 
     [[ $url == "${REPO_URL}/releases/tag/"* ]] || return 1
     local version="${url#"${REPO_URL}/releases/tag/"}"
-    # Accept release tags without assuming a particular versioning scheme.
     if [[ ! $version =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
         return 1
     fi
@@ -100,11 +132,8 @@ get_latest_version() {
 }
 
 update_default_index() {
-    # Xcursor consumers in the Wayland session can use this fallback.
     local default_dir="${ICON_DIR}/default"
     mkdir -p -- "$default_dir" || die "Cannot create ${default_dir}"
-    # Stage beside the destination: default/ may point to another filesystem.
-    # Register it for EXIT cleanup before writing or changing its permissions.
     INDEX_TEMP=$(mktemp -- "${default_dir}/.index.theme.XXXXXX") || die "Cannot create temp index.theme"
     printf -- '[Icon Theme]\nName=Default\nComment=Default Cursor Theme\nInherits=%s\n' \
         "${THEME_NAME}" > "$INDEX_TEMP" || die "Cannot write index.theme"
@@ -143,22 +172,24 @@ main() {
     log_info "Starting Bibata Cursor setup..."
     check_dependencies
 
+    local cursor_size
+    cursor_size=$(read_configured_size)
+
     # --- Version Detection ---
     log_info "Resolving latest version..."
     local latest_ver
     latest_ver=$(get_latest_version) || die "Could not detect latest version from GitHub."
 
-    log_info "Target: ${THEME_NAME} (${latest_ver}) @ ${CURSOR_SIZE}px"
+    log_info "Target: ${THEME_NAME} (${latest_ver}) @ ${cursor_size}px"
 
     # --- Preparation ---
     local dl_url="${REPO_URL}/releases/download/${latest_ver}/${THEME_NAME}.tar.xz"
     mkdir -p -- "${ICON_DIR}" || die "Cannot create ${ICON_DIR}"
 
-    # Staging lives inside ICON_DIR on purpose: same filesystem, so the final
-    # mv -T below is a true atomic rename (never a cross-device copy).
     STAGING_DIR=$(mktemp -d -- "${ICON_DIR}/.bibata-staging.XXXXXX") || die "Cannot create staging dir"
     local tmpfile="${STAGING_DIR}/dl.tar.xz"
-    # --- Atomic download to file (curl-managed -o, so retries are safe) ---
+
+    # --- Atomic download to file ---
     log_info "Downloading..."
     if ! curl -q -fS "${CURL_COMMON[@]}" \
             --speed-limit 1024 --speed-time 30 \
@@ -177,9 +208,7 @@ main() {
     [[ -f "${staged_theme}/index.theme" && -s "${staged_theme}/cursors/left_ptr" ]] \
         || die "Archive has unexpected layout (missing index.theme or usable cursors/left_ptr)."
 
-    # GNU coreutils >= 9.5: exchange atomically, including files and symlinks.
-    # The old installation stays available until the exchange succeeds, then
-    # lives inside staging for EXIT cleanup. No shared backup slot is needed.
+    # Atomic exchange into place.
     if [[ -e ${THEME_PATH} || -L ${THEME_PATH} ]]; then
         mv -T --exchange --no-copy -- "$staged_theme" "${THEME_PATH}" \
             || die "Atomic exchange failed (existing theme untouched)."
@@ -192,15 +221,12 @@ main() {
     log_success "Installed to ${THEME_PATH}"
 
     # --- Configuration ---
-    # Dusky owns every layer (including the default/index.theme
-    # fallback) once installed: hand off to it first, so a rerun of this
-    # installer can never clobber Dusky state. Fully optional: skipped when
-    # Dusky is absent. A failed reconciliation must not overwrite its settings.
+    # When Dusky is installed or configured, delegate reconciliation so a rerun
+    # rebuilds the active Dusky A/B slot from the refreshed Bibata bitmaps.
     local dusky_script="${HOME}/user_scripts/cursor/color/dusky_cursor.py"
-    if [[ -d "${ICON_DIR}/Dusky/cursors" ]] \
-        && [[ -f "${dusky_script}" ]]; then
+    if [[ -f "${dusky_script}" ]] && dusky_is_configured_or_installed; then
         command -v python3 &>/dev/null || die "Bibata installed; python3 is required to reconcile Dusky."
-        log_info "Dusky theme detected; reconciling via dusky_cursor.py..."
+        log_info "Dusky cursor setup detected; reconciling via dusky_cursor.py..."
         if python3 "${dusky_script}" --apply --quiet; then
             log_success "Cursor settings reconciled via Dusky."
             return 0
@@ -209,25 +235,16 @@ main() {
         fi
     fi
 
-    # Standalone Bibata path (no Dusky installed).
-    # 1. Update Xcursor fallback
+    # Standalone Bibata path (no Dusky configured/installed).
     update_default_index
 
-    # 2. Apply to Hyprland (Live). Persistence across reboots is owned by the
-    # Hyprland env config (XCURSOR_THEME/XCURSOR_SIZE), not this installer.
     if command -v hyprctl &>/dev/null && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
         log_info "Applying to Hyprland..."
-        # Xcursor loading skips unchanged name+size. Nudge first so updates
-        # reload the installed files, then always attempt the requested size.
-        local size response applied=true
-        for size in "$((CURSOR_SIZE + 2))" "${CURSOR_SIZE}"; do
-            if ! response=$(hyprctl setcursor "${THEME_NAME}" "$size") || [[ $response != ok ]]; then
-                applied=false
-                log_warn "hyprctl setcursor failed at ${size}px: ${response:-no response}"
-            fi
-        done
-        if [[ $applied == true ]]; then
-            log_success "Cursor active."
+        local response
+        if response=$(hyprctl setcursor "${THEME_NAME}" "${cursor_size}") && [[ $response == "ok" ]]; then
+            log_success "Cursor active (${THEME_NAME} @ ${cursor_size}px)."
+        else
+            log_warn "hyprctl setcursor failed at ${cursor_size}px: ${response:-no response}"
         fi
     else
         log_warn "Hyprland not running/detected. Cursor installed but not active."
