@@ -2,23 +2,28 @@
 # UNIVERSAL DRIVE MANAGER — FLEET CONFIGURATION (schema enforced by drive_manager.py)
 # ==============================================================================
 # [drives.<name>]      name: [A-Za-z0-9][A-Za-z0-9_.-]{0,63}
-#   type          = "PROTECTED" | "SIMPLE" | "FTP"          REQUIRED
-#   mountpoint    = "/mnt/x" | "~/.config/x"        REQUIRED  (~, $VARS, legacy /home/<olduser> rebased)
-#   outer_uuid    = "<blkid UUID>"                  REQUIRED for local drives; forbidden for FTP. Raw partition, seen while LOCKED  (lsblk -f)
-#   inner_uuid    = "<blkid UUID>"                  REQUIRED for PROTECTED, FORBIDDEN for SIMPLE
+#   type          = "PROTECTED" | "SIMPLE" | "FTP"  REQUIRED
+#   mountpoint    = "/mnt/x" | "~/.config/x"        REQUIRED  (~ and $VARS expanded; must be absolute, not / or $HOME)
+#   outer_uuid    = "<blkid UUID or GPT PARTUUID>"  REQUIRED for local drives; forbidden for FTP (raw partition while LOCKED)
+#   inner_uuid    = "<blkid UUID>"                  REQUIRED for PROTECTED; forbidden for SIMPLE and FTP
 #   hint          = "<string>"                      OPTIONAL  shown before manual prompts (never a secret)
-#   fstype        = "ext4"|"btrfs"|"ntfs"|"exfat".. OPTIONAL  always the 7.1+ 'ntfs' driver (legacy ntfs3 rejected)
+#   fstype        = "ext4"|"btrfs"|"ntfs"|"exfat".. OPTIONAL  always Linux 7.1+ in-kernel 'ntfs' driver ('ntfs3' rejected)
 #   mount_options = ["opt", ...]                    OPTIONAL  one option per element; "force" is rejected
-#   symlinks      = ["~/.link", ...]                OPTIONAL  healed on every unlock (existing dirs are renamed, never deleted)
-#   post_unlock   = ["cmd", ...]                    OPTIONAL  commands run unprivileged after mount & symlinks ready
-#   pre_lock      = ["cmd", ...]                    OPTIONAL  commands run before lock & unmount (e.g. stop services)
-#   post_lock     = ["cmd", ...]                    OPTIONAL  commands run after lock & container closure
+#   symlinks      = ["~/.link", ...]                OPTIONAL  healed atomically on unlock (existing paths renamed, never deleted)
+#   post_unlock   = ["cmd", ...]                    OPTIONAL  unprivileged commands run after mount & symlinks are ready
+#   pre_lock      = ["cmd", ...]                    OPTIONAL  unprivileged commands run before unmount (only when mounted)
+#   post_lock     = ["cmd", ...]                    OPTIONAL  unprivileged commands run after unmount & container closure
+#   host          = "<hostname|IP>"                 REQUIRED for FTP; forbidden for local drives
+#   port          = 21                              OPTIONAL for FTP (default 21; 1..65535); forbidden for local drives
+#   remote        = "<name>"                        OPTIONAL for FTP (unique rclone cache identity; defaults to drive name)
 #
-# UUID CASE IS SIGNIFICANT (/dev/disk/by-uuid is case-sensitive):
-#   ext4/btrfs/xfs/LUKS -> lowercase 8-4-4-4-12      NTFS -> UPPERCASE 16 hex      FAT/exFAT -> UPPERCASE XXXX-XXXX
-# uid=/gid= values are rewritten to the invoking user at runtime, so 1000 is only a placeholder.
-# TRIM policy is automatic: non-rotational + supported fs -> transient fstrim unit, unless a discard option is set.
-# Any unknown key, duplicate UUID/mountpoint/symlink or malformed UUID aborts with exit 1 before touching sudo.
+# UUID CASE IS SIGNIFICANT (/dev/disk/by-uuid and /dev/disk/by-partuuid are case-sensitive):
+#   ext4/btrfs/xfs/LUKS/PARTUUID -> lowercase 8-4-4-4-12   NTFS -> UPPERCASE 16 hex   FAT/exFAT -> UPPERCASE XXXX-XXXX
+# Non-POSIX filesystems (ntfs, vfat, exfat, msdos) automatically receive the invoking user's uid/gid at runtime;
+# explicit uid=/gid= values are rewritten to the invoking user. dmask=022,fmask=133 is added only if mount_options is empty.
+# TRIM policy is automatic: non-rotational + discard-capable (queue/discard_max_bytes > 0) + supported fs -> transient
+# fstrim unit, unless a discard mount option is already active.
+# Any unknown key, duplicate UUID/mountpoint/symlink/remote, or malformed UUID aborts with exit 1 before touching sudo.
 # ==============================================================================
 
 # ---------------------------------------------------------------- SSD / NVMe --
@@ -28,7 +33,7 @@ type          = "SIMPLE"
 mountpoint    = "/mnt/windows"
 outer_uuid    = "848A215E8A214E4C"
 fstype        = "ntfs"
-mount_options = ["noatime", "uid=1000", "gid=1000", "umask=002", "windows_names", "iocharset=utf8"]
+mount_options = ["noatime", "umask=002", "windows_names", "iocharset=utf8"]
 
 [drives.browser]
 type          = "PROTECTED"
@@ -63,14 +68,13 @@ fstype        = "ext4"
 mount_options = ["noatime", "lazytime", "delalloc", "commit=20"]
 
 [drives.slow]
-# Inner filesystem is NTFS (16-hex UUID confirms it); the old "btrfs nodatacow" fstab note was stale.
 type          = "PROTECTED"
 mountpoint    = "/mnt/slow"
 outer_uuid    = "e15929e5-417f-4761-b478-55c9a7c24220"
 inner_uuid    = "5A921A119219F26D"
 hint          = "game_simple"
 fstype        = "ntfs"
-mount_options = ["noatime", "uid=1000", "gid=1000", "umask=002", "windows_names", "iocharset=utf8"]
+mount_options = ["noatime", "umask=002", "windows_names", "iocharset=utf8"]
 
 [drives.wdfast]
 type          = "PROTECTED"
@@ -99,7 +103,7 @@ outer_uuid    = "bde4bde0-19f7-4ba9-a0f0-541fec19beb6"
 inner_uuid    = "5A428B8A428B6A19"
 hint          = "pass_p"
 fstype        = "ntfs"
-mount_options = ["noatime", "uid=1000", "gid=1000", "umask=002", "windows_names", "iocharset=utf8"]
+mount_options = ["noatime", "umask=002", "windows_names", "iocharset=utf8"]
 
 # ---------------------------------------------------------------- iPhone FTP --
 # FTP accepts host/port/remote plus mountpoint, hint and lifecycle hooks.

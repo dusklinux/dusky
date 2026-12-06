@@ -1,9 +1,9 @@
 ================================================================================
- UNIVERSAL DRIVE MANAGER & MOUNT ARCHITECTURE CHEAT SHEET (ARCH LINUX 2026.09)
+ UNIVERSAL DRIVE MANAGER & MOUNT ARCHITECTURE CHEAT SHEET (ARCH LINUX 2026.12)
 ================================================================================
-Runtime reference for Linux 7.3+, util-linux 2.42+, cryptsetup 2.8+, systemd 262.
-Python floor: 3.15; current launcher: /usr/local/bin/python3 3.15.0rc3.
-Verify the final ISO interpreter and dependencies; /usr/bin/python3 here is 3.14.8.
+Runtime reference for Arch Linux (rolling), Wayland/Hyprland:
+  Linux 7.3+ (7.4 tested) | Python 3.15+ (3.15.1 tested) | util-linux 2.42+
+  cryptsetup 2.8+ | systemd 262+ | rclone 1.76+ | fusermount3 3.18+ | lsof 4.99+
 
 --------------------------------------------------------------------------------
  1. CLI USAGE & RUNTIME BEHAVIOUR
@@ -22,17 +22,36 @@ Verify the final ISO interpreter and dependencies; /usr/bin/python3 here is 3.14
   -> safe chaining:   unlock browser && unlock media && firefox
 
   Engine guarantees:
-  * Never runs as root; every privileged step is an individual 'sudo -n <cmd>'. The only
-    interactive sudo call is 'sudo -v' for local-drive operations; a daemon thread refreshes it every 60 s.
-  * All prompts (passphrase, busy-process resolver) happen on the main thread. Parallel
-    workers report NEEDS_PASSPHRASE and are finished sequentially afterwards.
+  * Never runs as root; every privileged step is an individual 'sudo -n <cmd>' (timed
+    privileged calls run under coreutils 'timeout --kill-after=5'). The only interactive
+    sudo call is 'sudo -v' for local-drive operations, acquired after the instance flock,
+    refreshed every 60 s by a daemon thread, and re-verified before parallel phases.
+  * All interactive prompts (passphrase, FTP credentials, busy-process resolver) run ONLY
+    on the main thread. Parallel workers return NEEDS_PASSPHRASE or NEEDS_INTERACTION and
+    are finished sequentially on the main thread (busy lock retries resume at unmount
+    without re-running pre_lock or stop_trim).
   * One mutating instance at a time: flock on $XDG_RUNTIME_DIR/drive_manager/drive_manager.lock.
-  * Mount truth comes from /proc/self/mountinfo (maj:min match, btrfs-aware); crypt truth from
-    /sys/class/block/<part>/holders and /sys/block/dm-N/dm/uuid (CRYPT-LUKS2-..., CRYPT-BITLK-...).
+  * Mount truth comes from /proc/self/mountinfo (parent_id stack, maj:min match, btrfs-aware,
+    memoized /dev/ source resolution); crypt truth from /sys/class/block/<part>/holders and
+    /sys/class/block/dm-N/dm/uuid (distinguishing live mappings, dead ghosts including
+    unplug+replug, and live foreign clones).
   * The configured mountpoint is canonical: divergent mounts are unmounted and relocated,
-    empty stale directories under /mnt, /media, /run/media, /home/<olduser> are pruned.
-  * TRIM only on non-rotational media and only when no discard option is present, dispatched as
-    'systemd-run --collect --no-block -p IOSchedulingClass=idle fstrim'  (journalctl -u drive-manager-trim-*).
+    and empty stale directories under /mnt, /media, /run/media, /home are pruned (never
+    climbing inside $HOME). A non-blocking warning is emitted if a local mountpoint is
+    already non-empty before mounting.
+  * TRIM runs only when non-rotational, discard-capable (queue/discard_max_bytes > 0),
+    supported FS, and no discard* mount option is active. Dispatched as:
+    'systemd-run --quiet --collect --no-block -p Nice=19 -p IOSchedulingClass=idle fstrim'
+    (inspect via 'journalctl -u drive-manager-trim-<name>.service').
+  * CPU Accelerator: ref-counted KDF-only helper that temporarily onlines offlined
+    performance cores in a single batched privileged call only during 'cryptsetup open'
+    KDF execution (never during lock, SIMPLE unlocks, or idle passphrase prompts), and
+    restores them cleanly on exit, atexit, SIGTERM, or SIGHUP. Override P-core discovery
+    via DRIVE_MANAGER_PCORES (e.g. '0-11').
+  * Status table states:
+      Local : Mounted | Unmounted | Divergent | Stale | Conflict
+              (CRYPT: open | closed | absent | ghost | stale)
+      FTP   : Mounted | Unmounted | Stale (crashed service) | Service (active without mount) | Conflict
 
 --------------------------------------------------------------------------------
  2. DRIVES.TOML SPECIFICATION
@@ -41,20 +60,33 @@ Search order: 1. $XDG_CONFIG_HOME/drive_manager/drives.toml (default ~/.config/.
               2. <script_dir>/drives.toml            (-c PATH overrides both)
 
   [drives.<name>]
-  type          = "PROTECTED" | "SIMPLE" | "FTP" REQUIRED
-  mountpoint    = "/mnt/x" | "~/x"         REQUIRED, absolute after ~/$VAR expansion, not / or $HOME
-  outer_uuid    = "<UUID>"                 REQUIRED for local drives, forbidden for FTP; blkid UUID (case-sensitive)
-  inner_uuid    = "<UUID>"                 REQUIRED for PROTECTED, forbidden for SIMPLE
-  hint          = "<string>"               OPTIONAL, displayed before manual prompts
-  fstype        = "ext4"|"btrfs"|"ntfs"..  OPTIONAL, in-kernel ntfs driver
-  mount_options = ["a", "b=c"]             OPTIONAL, one option per element, "force" rejected
-  symlinks      = ["~/.link"]              OPTIONAL, must not equal any mountpoint
+  type          = "PROTECTED" | "SIMPLE" | "FTP"  REQUIRED
+  mountpoint    = "/mnt/x" | "~/x"                REQUIRED, absolute after ~/$VAR expansion, not / or $HOME
+  outer_uuid    = "<UUID or GPT PARTUUID>"        REQUIRED for local drives, forbidden for FTP (case-sensitive)
+  inner_uuid    = "<UUID>"                        REQUIRED for PROTECTED, forbidden for SIMPLE and FTP
+  hint          = "<string>"                      OPTIONAL, displayed before manual prompts
+  fstype        = "ext4"|"btrfs"|"ntfs"|"exfat".. OPTIONAL, in-kernel ntfs driver ('ntfs3' rejected)
+  mount_options = ["a", "b=c"]                    OPTIONAL, one option per element, "force" rejected
+  symlinks      = ["~/.link"]                     OPTIONAL, must not collide with any mountpoint
+  post_unlock   = ["cmd", ...]                    OPTIONAL, string or list of unprivileged commands
+  pre_lock      = ["cmd", ...]                    OPTIONAL, string or list of unprivileged commands
+  post_lock     = ["cmd", ...]                    OPTIONAL, string or list of unprivileged commands
+  host          = "<hostname|IP>"                 REQUIRED for FTP, forbidden for local drives
+  port          = 21                              OPTIONAL for FTP (default 21, 1..65535)
+  remote        = "<name>"                        OPTIONAL for FTP (unique rclone cache identity; defaults to name)
 
 Rejected at load time (exit 1, before sudo): unknown keys, malformed/incorrect-case UUIDs,
-duplicate UUIDs / mountpoints / symlinks across drives, inner_uuid on SIMPLE, empty tables.
+duplicate UUIDs / mountpoints / symlinks / FTP remotes across drives, inner_uuid on SIMPLE,
+retired fstype "ntfs3", "force" mount option, empty tables.
 
-BitLocker note: libblkid exposes TYPE=BitLocker on the raw partition; the container is opened
-with 'cryptsetup open --type bitlk --key-file -' (passphrase or recovery key on stdin).
+Non-POSIX ownership: ntfs, vfat, exfat, and msdos automatically receive the invoking user's
+uid and gid at mount time even when custom mount_options omit them (explicit uid=/gid= values
+are rewritten to the invoking user). dmask=022,fmask=133 is added only when mount_options is empty.
+
+BitLocker note: libblkid exposes TYPE=BitLocker on the raw partition without a filesystem UUID;
+use the GPT PARTUUID in outer_uuid (resolved via /dev/disk/by-partuuid/ fallback). Opened with
+'cryptsetup open --type bitlk --tries 1 --key-file -' (--allow-discards on non-rotational media;
+passphrase or recovery key on stdin).
 
 --------------------------------------------------------------------------------
  3. TEMPLATES (valid against the strict schema)
@@ -85,66 +117,73 @@ inner_uuid = "46798d3b-cda7-4031-818f-37a06abbeb37"
 fstype = "btrfs"
 mount_options = ["noatime", "compress=zstd:3", "space_cache=v2", "autodefrag"]
 
-[drives.windows_ntfs]                    # dual-boot NTFS, in-kernel ntfs (UUID MUST be uppercase)
+[drives.windows_ntfs]                    # dual-boot NTFS, in-kernel ntfs (UUID MUST be uppercase; uid/gid auto-added)
 type = "SIMPLE"
 mountpoint = "/mnt/windows"
 outer_uuid = "848A215E8A214E4C"
 fstype = "ntfs"
-mount_options = ["noatime", "uid=1000", "gid=1000", "umask=002", "windows_names", "iocharset=utf8"]
+mount_options = ["noatime", "umask=002", "windows_names", "iocharset=utf8"]
 
-[drives.usb_flash]                       # exFAT stick (UUID format XXXX-XXXX, uppercase)
+[drives.usb_flash]                       # exFAT stick (UUID format XXXX-XXXX, uppercase; uid/gid auto-added)
 type = "SIMPLE"
 mountpoint = "/mnt/usb"
 outer_uuid = "C4A2-B1D3"
 fstype = "exfat"
-mount_options = ["uid=1000", "gid=1000", "dmask=022", "fmask=133", "errors=remount-ro", "iocharset=utf8"]
+mount_options = ["dmask=022", "fmask=133", "errors=remount-ro", "iocharset=utf8"]
 
 --------------------------------------------------------------------------------
  4. FILESYSTEM DECISION & OPTIMISATION MATRIX
 --------------------------------------------------------------------------------
-FS      | MEDIUM        | MOUNT OPTIONS                                    | NOTES
---------+---------------+--------------------------------------------------+------------------------------------------
-ext4    | SSD/NVMe      | noatime,lazytime,delalloc,commit=20              | no 'discard' (sync unlink stalls); tool runs fstrim
-ext4    | HDD           | noatime,lazytime,delalloc,commit=20              | delalloc limits fragmentation; TRIM skipped
+FS      | MEDIUM        | MOUNT OPTIONS                                        | NOTES
+--------+---------------+------------------------------------------------------+------------------------------------------
+ext4    | SSD/NVMe      | noatime,lazytime,delalloc,commit=20                  | no 'discard' (sync unlink stalls); tool runs fstrim
+ext4    | HDD           | noatime,lazytime,delalloc,commit=20                  | delalloc limits fragmentation; TRIM skipped
 btrfs   | SSD/NVMe      | noatime,compress=zstd:3,space_cache=v2,discard=async | tool skips fstrim when discard=async present
-btrfs   | HDD           | noatime,compress=zstd:3,space_cache=v2,autodefrag| autodefrag NEVER on SSD (write amplification)
-ntfs    | dual-boot/USB | noatime,uid,gid,umask=002,windows_names,         | mount -t ntfs (in-kernel); NEVER 'force'
-        |               | iocharset=utf8                                   | (clears Windows dirty bit -> chkdsk data loss)
-exfat   | flash >32 GB  | uid,gid,dmask=022,fmask=133,errors=remount-ro,   | in-kernel exfat; TRIM supported
-        |               | iocharset=utf8                                   |
-vfat    | EFI/tiny USB  | fmask=0137,dmask=0027,shortname=mixed,utf8,      | NEVER 'flush' (kills flash endurance)
-        |               | errors=remount-ro                                |
-f2fs    | flash only    | atgc,gc_merge,lazytime,compress_algorithm=zstd:6 | needs mkfs -O compression; never on HDD
+btrfs   | HDD           | noatime,compress=zstd:3,space_cache=v2,autodefrag    | autodefrag NEVER on SSD (write amplification)
+ntfs    | dual-boot/USB | noatime,umask=002,windows_names,iocharset=utf8       | mount -i -t ntfs (in-kernel); uid/gid auto-added;
+        |               |                                                      | NEVER 'force', 'prealloc', 'delalloc', or 'nls='
+exfat   | flash >32 GB  | dmask=022,fmask=133,errors=remount-ro,iocharset=utf8 | in-kernel exfat; uid/gid auto-added; TRIM if capable
+vfat    | EFI/tiny USB  | fmask=0137,dmask=0027,shortname=mixed,utf8,          | uid/gid auto-added; NEVER 'flush' (kills flash)
+        |               | errors=remount-ro                                    |
+f2fs    | flash only    | atgc,gc_merge,lazytime,compress_algorithm=zstd:6     | needs mkfs -O compression; never on HDD
 
 --------------------------------------------------------------------------------
- 5. KERNEL / CRYPTSETUP BEST PRACTICES (7.2+ / 2.8+)
+ 5. KERNEL / CRYPTSETUP BEST PRACTICES (7.3+ / 2.8+)
 --------------------------------------------------------------------------------
 * The tool activates containers with:
-    SSD/NVMe : cryptsetup open --type luks --tries 1 --key-file - --allow-discards
-               --perf-no_read_workqueue --perf-no_write_workqueue <dev> luks-<outer_uuid>
-    HDD      : cryptsetup open --type luks --tries 1 --key-file - <dev> luks-<outer_uuid>
-  (identical semantics to the crypttab flags discard,no-read-workqueue,no-write-workqueue)
+    LUKS SSD/NVMe  : cryptsetup open --type luks --tries 1 --key-file - --allow-discards
+                     --perf-no_read_workqueue --perf-no_write_workqueue <dev> luks-<outer_uuid>
+    BitLocker SSD  : cryptsetup open --type bitlk --tries 1 --key-file - --allow-discards
+                     <dev> luks-<outer_uuid>
+    HDD (either)   : cryptsetup open --type luks|bitlk --tries 1 --key-file - <dev> luks-<outer_uuid>
+  (LUKS SSD flags match crypttab discard,no-read-workqueue,no-write-workqueue)
+* Local mounts pass the resolved block source directly (--source /dev/mapper/luks-<outer_uuid>
+  for PROTECTED; resolved block device for SIMPLE), avoiding redundant libblkid rescans and
+  duplicate-UUID ambiguity.
 * Format new containers 4K-aligned:  cryptsetup luksFormat --type luks2 --sector-size 4096 <dev>
-* Make the workqueue/discard flags persistent in the LUKS2 header (then the tool's flags are a no-op):
+* Make LUKS2 workqueue/discard flags persistent in the header:
     sudo cryptsetup --persistent --allow-discards --perf-no_read_workqueue --perf-no_write_workqueue refresh luks-<outer_uuid>
-* NTFS: always mounted '-i -t ntfs' — the modern 7.1+ in-kernel driver (iomap/folio,
-  full read/write, high performance; docs: https://docs.kernel.org/7.1/filesystems/ntfs.html).
-  Legacy 'ntfs3' and FUSE 'ntfs-3g' are never used. Options: windows_names, iocharset=utf8,
-  preallocated_size= (not 'prealloc').
+* NTFS: always mounted '-i -t ntfs' — the Linux 7.1+ in-kernel driver (iomap/folio,
+  full read/write, high performance; docs: https://docs.kernel.org/filesystems/ntfs.html).
+  Legacy 'ntfs3' and FUSE 'ntfs-3g' are never used. Supported: windows_names, iocharset=utf8,
+  preallocated_size=. Unsupported/deprecated: force (rejected), prealloc, delalloc, nls=.
 * Lifecycle Hooks: drives.toml supports 'post_unlock', 'pre_lock', and 'post_lock' commands
-  (strings or lists of strings, executed unprivileged with $DRIVE_NAME and $DRIVE_MOUNTPOINT).
-  Any hook failure returns failure; failed pre_lock aborts before unmount.
-  Close Firefox before locking browser; --force no longer bypasses its profile lock.
+  (strings or lists of strings, executed unprivileged with $DRIVE_NAME, $DRIVE_MOUNTPOINT,
+  $DRIVE_TYPE, and $DRIVE_FSTYPE). Any hook failure returns failure; failed pre_lock aborts
+  before unmount. Lock is idempotent: already-unmounted/closed drives short-circuit cleanly
+  without running pre_lock against an unmounted directory.
+  Close Firefox before locking browser; --force does not bypass its profile lock.
   The Firefox service uses --disk-fallback: insufficient RAM/disk headroom or an active
   disk profile keeps Firefox on disk without failing unlock. The resync timer skips
   these disk profiles. Changed checkpoint files use atomic replacement, requiring
   temporary space; a failed checkpoint retains RAM data and the previous disk files.
-* Teardown ladder: cancel queued TRIM unit (best-effort) -> pre_lock hooks -> umount -i (5x,
-  busy resolver, foreign mounts refused) -> blockdev --flushbufs -> cryptsetup close
-  -> 5x retry -> cryptsetup close --deferred (reported as FAILURE until gone) -> post_lock hooks
+* Teardown ladder: check state (short-circuit if already locked) -> pre_lock hooks (when
+  mounted) -> cancel queued TRIM unit (best-effort) -> umount -i deepest-first (up to 5x,
+  busy resolver, aborts immediately if user declines kill, detaches dead unplugged SIMPLE
+  mounts, refuses foreign mounts) -> blockdev --flushbufs -> cryptsetup close -> 5x retry
+  -> cryptsetup close --deferred (reported as FAILURE until gone) -> post_lock hooks
   -> forensics (lsof, sysfs holders, cryptsetup status).
 * Verify a mapping any time:  sudo cryptsetup status luks-<outer_uuid> ; lsblk --tree /dev/disk/by-uuid/<outer_uuid>
-================================================================================
 
 --------------------------------------------------------------------------------
  6. DUSKIE FTP (unprivileged, session-only mount)
@@ -152,7 +191,7 @@ f2fs    | flash only    | atgc,gc_merge,lazytime,compress_algorithm=zstd:6 | nee
 Repository: /mnt/zram1/git/duskie (including .git, ignored build and recovery files).
 FTP root:   /mnt/zram1/duskie (read/write; no nested iphone/ repository mount).
 The server root / maps to the folder selected in Duskie Settings; do not append its
-iOS path. The current default is Files → On My iPhone → duskie_ftp, with the Files
+iOS path. The current default is Files -> On My iPhone -> duskie_ftp, with the Files
 AppGroup container discovered dynamically on each phone.
 
   unlock duskie
@@ -164,21 +203,19 @@ set-password prompts privately for BOTH FTP username and password, saved togethe
 as JSON in Secret Service service "drive_manager", account "ftp:duskie". Enter
 for username selects anonymous; an empty anonymous password is supported.
 Usernames cannot have surrounding whitespace; CR/LF/NUL are refused in either
-field. Password spaces and punctuation are preserved. Optional
-authenticated login uses the username/password YOU provide; no phone settings are
-changed and the SSH password is never assumed to be the FTP password. Unlock
-retrieves the saved credentials; if unavailable it prompts on the main thread and
-tries saving after a successful mount. FTP has no plaintext failed-attempt history.
-Changing saved credentials takes effect on the next mount.
+field. Password spaces and punctuation are preserved. Optional authenticated login
+uses the username/password YOU provide; no phone settings are changed and the SSH
+password is never assumed to be the FTP password. Unlock retrieves the saved
+credentials; if unavailable it prompts on the main thread and saves them after a
+successful mount. FTP has no plaintext failed-attempt history. Changing saved
+credentials takes effect on the next mount.
 
 Dependencies: rclone, fuse3, systemd user manager, a Secret Service provider,
-python-keyring, python-secretstorage, python-rich installed for the actual shebang
-interpreter. This host's separately installed Python 3.15 needed keyring and its
-dependencies installed with `python3 -m pip install --user keyring secretstorage rich`;
-the ISO should package these for its Python 3.15 interpreter.
+python-rich, python-keyring, python-secretstorage installed for the shebang Python
+3.15 interpreter (the offline ISO packages these directly for Python 3.15).
 
-Active config is the script-adjacent drives.toml; no XDG override or ~/.local/bin
-copy/link exists on this host. XDG precedence described above still applies.
+Active config is the script-adjacent drives.toml; XDG precedence ($XDG_CONFIG_HOME
+over script directory, -c overriding both) still applies.
 
   [drives.duskie]
   type = "FTP"
@@ -190,7 +227,7 @@ copy/link exists on this host. XDG precedence described above still applies.
 FTP requires host; port defaults to 21, remote defaults to the entry name.
 remote must be unique across FTP entries. FTP accepts hint and lifecycle hooks;
 outer_uuid, inner_uuid, fstype, mount_options and symlinks are forbidden. Local
-entries reject FTP-only fields. Existing mountpoint overlap checks apply to both.
+entries reject FTP-only fields. Mountpoint overlap checks apply across all drives.
 Lock before editing the endpoint or mountpoint. Retain remote while cache data
 exists: this stable identity reuses ~/.cache/rclone/vfs/duskie-iphone and vfsMeta
 (or the equivalent under XDG_CACHE_HOME). Cache is never deleted during lock.
@@ -200,75 +237,64 @@ Mount service: drive-manager-ftp-duskie.service (transient USER unit).
   systemctl --user status drive-manager-ftp-duskie.service
 No boot automount is installed. The service survives the short-lived CLI; session
 shutdown still ends it. Use lock to drain writes before logout or disconnection.
-The previous duskie-iphone-mount.service and persistent ftp-mount.conf are retired.
 
 Username and rclone-obscured password are supplied only through a mode-0600 file
 $XDG_RUNTIME_DIR/drive_manager/ftp-duskie.conf, retained while the service needs it
 and removed after successful lock. A matching ftp-duskie.json records the kernel
-mount ID/device number atomically for crash recovery; it contains no credentials and is also
-removed on lock. Obscuring is reversible, not keyring storage.
-Control uses a Unix socket in the user's mode-0700 runtime directory. No secrets
-are passed in argv, URLs or unit environment properties. Status uses mountinfo
-plus live service/config identity; it uses neither keyring nor sudo, and Mounted
-means locally mounted, not a promise that the phone is currently reachable.
+mount ID/device number atomically for crash recovery; it contains no credentials and
+is also removed on lock. Obscuring is reversible, not keyring storage. Control uses
+a Unix socket in the user's mode-0700 runtime directory. No secrets are passed in
+argv, URLs, or unit environment properties. Status uses mountinfo plus live
+service/config identity (reporting Mounted, Unmounted, Stale, Service, or Conflict);
+it uses neither keyring nor sudo, and Mounted means locally mounted, not a promise
+that the phone is currently reachable.
 
-FTP-only unlock/lock uses no sudo, CPU changes, UUID probing, cryptsetup or TRIM.
-Mixed FTP/local requests keep normal parallel local behavior. On lock, pending or
-failed uploads are given up to 30 seconds; failure retains the mount and cache.
-Dirty cache metadata is checked too: some failures in older 0s-writeback sessions
-are absent from rclone's upload queue. Clean cache files/directories disappearing
-during rclone eviction do not abort the scan; remaining entries are still checked.
-Unreadable or malformed metadata still fails lock. Unknown service state never
-counts as stopped.
-Normal fusermount3 -u runs before service stop: busy open files cause failure and
-keep the service alive. Close files/editors and retry. No normal lazy/force detach
-or editor killing. Any unsent metadata discovered after teardown returns failure;
-unlock with the same endpoint/remote to resume. Do not run a second mount using
-the same remote/cache concurrently or stop the service directly for routine lock.
+FTP-only unlock/lock uses no sudo, CPU changes, UUID probing, cryptsetup, or TRIM.
+Mixed FTP/local requests keep normal parallel local behavior. On lock, already
+unmounted/stopped entries still verify no dirty cache remains before succeeding.
+For active mounts, pending or failed uploads are given up to 30 seconds; failure
+retains the mount and cache. Dirty cache metadata is checked too; clean cache
+files/directories disappearing during rclone eviction do not abort the scan, while
+unreadable or malformed metadata still fails lock. Unknown service state never
+counts as stopped. Normal 'fusermount3 -u' runs before service stop: busy open
+files cause failure and keep the service alive. Close files/editors and retry;
+never force/lazily detach or kill editors. Any unsent metadata discovered after
+teardown returns failure; unlock with the same endpoint/remote to resume. Do not
+run a second mount using the same remote/cache concurrently or stop the service
+directly for routine lock.
+
 If rclone crashes, unlock/lock can recover a recorded mount using a normal unmount
 when it is no longer busy. Recovery checks the exact kernel mount identity, FUSE
-owner, remote source and endpoint; unrelated/unverified mounts remain untouched.
-Unlock resumes pending writes from the same cache. A busy disconnected mount
-still requires its holders to close; recovery never silently force/lazily detaches.
-A rejected login/service exit is detected promptly with the journal command shown;
-use set-password to correct saved credentials before retrying. A verified service
-stuck in login before mounting can be cancelled with lock without a VFS socket;
-any unsent cache bytes are retained and reported as incomplete.
+owner, remote source, and endpoint; unrelated/unverified mounts remain untouched.
+Unlock resumes pending writes from the same cache. A rejected login/service exit
+is detected promptly with the journal command shown; use set-password to correct
+saved credentials before retrying. A verified service stuck before mounting can be
+cancelled with lock without a VFS socket; any unsent cache bytes are retained and
+reported as incomplete.
 
 Settings: direct I/O, writes-only VFS cache, write-back 1ms, directory cache 1s.
-Write-back changed from 0s after failure injection showed synchronous uploads could
-leave dirty bytes outside the retry queue. A positive 1ms delay selects rclone's
-asynchronous queue and automatic retry path while keeping upload scheduling fast.
-Closing a file therefore confirms local caching, not completed remote upload;
-lock verifies uploads before releasing the mount. This is not an offline filesystem:
-new opens or metadata queries may fail while the server is unreachable.
-Direct I/O bypasses the kernel data cache. Closed, clean VFS data is evicted on
-the 1s cache sweep (max-age 0s, handle-caching 0s); dirty/pending writes are retained.
-Both are needed: the server lacks modification-time setting, so rclone's FTP
-fingerprints cannot reliably detect same-size external edits. Keeping clean data
-would return stale bytes even after reopening. This preserves write caching/retries
-without a separate watcher or network polling. Repeated reads use the connection
-rather than the kernel data cache. Applications requiring file mmap may be incompatible.
-Other settings retained: chunked reads disabled (server has no REST), kernel attribute timeout default 1s.
-Save/close/flush files before expecting upload. Refresh/list the containing
+A positive 1ms write-back delay selects rclone's asynchronous upload queue and
+automatic retry path (verified against rclone 1.76+) while keeping scheduling fast.
+Closing a file confirms local caching, not completed remote upload; lock verifies
+uploads before releasing the mount. This is not an offline filesystem: new opens or
+metadata queries may fail while the server is unreachable. Direct I/O bypasses the
+kernel data cache, and closed, clean VFS data is evicted on the 1s cache sweep
+(max-age 0s, handle-caching 0s) while dirty/pending writes are retained. Both are
+needed because the FTP server lacks mtime setting, so rclone fingerprints cannot
+detect same-size external edits. Repeated reads use the connection rather than the
+kernel data cache; applications requiring file mmap may be incompatible. Chunked
+reads are disabled (no REST), and kernel attribute timeout remains default 1s.
+Save/close/flush files before expecting upload; refresh/list the containing
 directory after cache expiry to discover external edits, then reload/reopen the
-file. A repeated read of a known filename alone can keep showing cached data. FTP has
-no push notifications, automatic buffer synchronization or conflict merging;
-avoid simultaneous edits to the same file. The server's atomic replacement fix
-remains intact. Never delete user .partial files or recovery copies as cleanup.
+file. FTP has no push notifications or conflict merging; avoid simultaneous edits
+to the same file, and never delete user .partial files or recovery copies.
 
 Regression tests (Python 3.15):
   cd ~/user_scripts/drives/drive_manager
   python3 test_ftp.py -v
-The default suite uses fixtures and does not mount anything or access credentials.
-Opt-in integration uses temporary localhost FTP servers, disposable files, isolated
-caches and temporary keyring accounts, with real rclone/FUSE/user-service lifecycles:
+Default suite uses fixtures (no mounting, no credentials). Opt-in integration uses
+temporary localhost FTP servers, isolated caches, and temporary keyring accounts:
   DRIVE_MANAGER_FTP_INTEGRATION=1 python3 test_ftp.py -v
-Install pyftpdlib only for this optional test suite (or expose a test-only install
-through PYTHONPATH). It is not a drive-manager runtime dependency. Integration
-exercises anonymous empty/nonempty passwords, authenticated Unicode/punctuation
-credentials, concurrent repeated saves, rapid cycles, rejected login, blocked
-uploads, busy writers, server reconnection, crash recovery, instance locking,
-same-size/same-mtime external edits and concurrent cache eviction during lock.
-Protocol/cache references: https://rclone.org/commands/rclone_mount/#vfs-file-caching
-Synchronous-versus-queued behavior verified against rclone v1.75.2 vfscache/item.go.
+(Requires optional pyftpdlib for integration testing only; not a runtime dependency.)
+Protocol/cache reference: https://rclone.org/commands/rclone_mount/#vfs-file-caching
+================================================================================
