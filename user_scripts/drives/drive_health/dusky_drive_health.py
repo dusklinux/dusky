@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
 """Read SMART telemetry, map partition gaps, sample content, and discard gaps.
 
-Linux 7.3+, Python 3.15+, util-linux 2.42+, nvme-cli 3.1+.
+Targets Arch Linux (rolling), Linux 7.3+, Python 3.15+, util-linux 2.42+,
+nvme-cli 3.3+, and smartmontools 7.5+.
 Sector samples describe readable bytes, not controller FTL allocation or lifespan.
-Live discard is explicit and limited to verified partition-table free ranges.
+Live discard is explicit, confirmed, and limited to verified free ranges.
 """
 
 import argparse
-lazy import json
 import os
 import re
+import sys
+from contextlib import suppress
+from dataclasses import asdict, dataclass
+from math.integer import lcm
+from typing import Any, Final
+
+lazy import json
 lazy import shlex
 lazy import shutil
 lazy import stat
 lazy import subprocess
-import sys
 lazy from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
-from dataclasses import dataclass
-from math.integer import lcm
-from typing import Any, Final, TypedDict
 
 # --- Rich console (hard dependency) -------------------------------------------
 try:
@@ -37,79 +39,26 @@ except ImportError:
     )
     sys.exit(1)
 
-VERSION: Final[str] = "2.7.1"
+VERSION: Final[str] = "3.0.0"
 console: Final[Console] = Console()
-PANEL_WIDTH: Final[int] = min(console.width if console.is_terminal else 132, 132)
+err_console: Final[Console] = Console(stderr=True)
 
 # --- PEP 695 type statements --------------------------------------------------
 type SectorRange = tuple[int, int]
 type DeviceTree = dict[str, dict[str, Any]]
 
-
-class SmartData(TypedDict, total=False, closed=True):
-    device: str
-    model: str
-    serial: str
-    firmware: str
-    temp: float
-    percentage_used: int
-    tbw_written: float
-    power_on_hours: int
-    unsafe_shutdowns: int
-    media_errors: int
-    flash_type: str
-    interface: str
-    health_passed: bool
-    critical_warning: int
-    smartctl_status: int
-
-
-@dataclass(frozen=True, slots=True)
-class PartitionInfo:
-    name: str
-    start_sector: int
-    end_sector: int
-    size_sectors: int
-    fs_type: str
-    mountpoint: str
-    is_luks: bool = False
-    allow_discards: bool = False
-    discard_mounted: bool = False
-    crypto_type: str = ""
-
-    @property
-    def is_encrypted(self) -> bool:
-        return self.is_luks or bool(self.crypto_type)
-
-    @property
-    def resolved_crypto_type(self) -> str:
-        if self.crypto_type:
-            return self.crypto_type
-        return "LUKS" if self.is_luks else ""
-
-
-@dataclass(frozen=True, slots=True)
-class DiskLayout:
-    device: str
-    model: str
-    total_sectors: int
-    sector_size: int
-    label: str
-    partitions: list[PartitionInfo]
-    unallocated_gaps: list[SectorRange]
-    discard_granularity: int = 0
-    discard_max_bytes: int = 0
-
-
 # =============================================================================
-# Constants & Reference Tables
+# Constants & Immutable Reference Tables
 # =============================================================================
-DISCARD_ALIGNMENT_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MiB inward-alignment policy
+DISCARD_ALIGNMENT_BYTES: Final[int] = 4 * 1024 * 1024  # 4 MiB inward policy margin
 DEFAULT_MAX_DISCARD_CHUNK: Final[int] = 2 * 1024 * 1024 * 1024  # 2 GiB step ceiling
 
-QLC_PATTERNS: Final[tuple[str, ...]] = (
-    "QLC", "QVO", "660P", "670P",
+DISK_NAME_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?:nvme\d+(?:c\d+)?n\d+|sd[a-z]+|mmcblk\d+|vd[a-z]+|xvd[a-z]+|hd[a-z]+)$"
 )
+NVME_NS_RE: Final[re.Pattern[str]] = re.compile(r"^nvme\d+(?:c\d+)?n\d+$")
+EXTENDED_MBR_TYPES: Final[frozenset[str]] = frozenset({"5", "05", "f", "0f", "85"})
+QLC_PATTERNS: Final[tuple[str, ...]] = ("QLC", "QVO", "660P", "670P")
 
 FS_COLORS: Final = frozendict({
     "btrfs": "green", "ext4": "cyan", "ext3": "cyan", "ext2": "cyan",
@@ -119,80 +68,231 @@ FS_COLORS: Final = frozendict({
     "BitLocker": "bright_magenta", "bitlk": "bright_magenta", "zfs": "bright_cyan",
 })
 
-# =============================================================================
-# Mock profiles (for --mock demonstration mode)
-# =============================================================================
-MOCK_INTEL_SMART: SmartData = {
-    "device": "/dev/nvme0n1", "model": "INTEL SSDPEKNU512GZ (670p QLC)",
-    "serial": "PHPN12345678512D", "firmware": "CO20100F", "temp": 36.0,
-    "percentage_used": 30, "tbw_written": 67.51,
-    "power_on_hours": 21348, "unsafe_shutdowns": 1678, "media_errors": 0,
-    "flash_type": "QLC", "interface": "NVMe",
-}
-MOCK_INTEL_LAYOUT = DiskLayout(
-    device="/dev/nvme0n1", model="INTEL SSDPEKNU512GZ (670p QLC)",
-    total_sectors=1000215216, sector_size=512, label="gpt",
-    partitions=[
-        PartitionInfo("nvme0n1p1", 2048, 6293503, 6291456, "ext4", "/home/example", True, True, False),
-        PartitionInfo("nvme0n1p2", 6293504, 9089023, 2795520, "vfat", "/boot", False, False, False),
-        PartitionInfo("nvme0n1p3", 9089024, 260747263, 251658240, "btrfs", "/", False, False, True),
-    ],
-    unallocated_gaps=[(260747264, 1000215182)],
-    discard_granularity=512, discard_max_bytes=2 * (1 << 40),
-)
+NVME_CRIT_BITS: Final = frozendict({
+    0x01: "Available spare fell below threshold",
+    0x02: "Temperature exceeded warning/critical threshold",
+    0x04: "NVM subsystem reliability degraded",
+    0x08: "Media placed in read-only mode",
+    0x10: "Volatile memory backup device failed",
+    0x20: "Persistent memory region became read-only",
+})
 
-MOCK_SAMSUNG_SMART: SmartData = {
-    "device": "/dev/nvme1n1", "model": "Samsung SSD 980 1TB (TLC)",
-    "serial": "S64DNL0R123456F", "firmware": "1B4QFXO7", "temp": 40.0,
-    "percentage_used": 10, "tbw_written": 81.72,
-    "power_on_hours": 5539, "unsafe_shutdowns": 1478, "media_errors": 0,
-    "flash_type": "TLC", "interface": "NVMe",
-}
-MOCK_SAMSUNG_LAYOUT = DiskLayout(
-    device="/dev/nvme1n1", model="Samsung SSD 980 1TB (TLC)",
-    total_sectors=1953525168, sector_size=512, label="gpt",
-    partitions=[
-        PartitionInfo("nvme1n1p1", 2048, 1048578047, 1048576000, "ext4", "/mnt/media", True, True, False),
-    ],
-    unallocated_gaps=[(1048578048, 1953525134)],
-    discard_granularity=4096, discard_max_bytes=2 * (1 << 40),
-)
-
-MOCK_SATA_SMART: SmartData = {
-    "device": "/dev/sda", "model": "Samsung SSD 870 QVO 2TB (QLC)",
-    "serial": "S5XANGB1234567W", "firmware": "1B6QJX7", "temp": 38.0,
-    "percentage_used": 15, "tbw_written": 108.5,
-    "power_on_hours": 8760, "unsafe_shutdowns": 42, "media_errors": 0,
-    "flash_type": "QLC", "interface": "SATA",
-}
-MOCK_SATA_LAYOUT = DiskLayout(
-    device="/dev/sda", model="Samsung SSD 870 QVO 2TB (QLC)",
-    total_sectors=3907029168, sector_size=512, label="gpt",
-    partitions=[
-        PartitionInfo("sda1", 2048, 1050623, 1048576, "vfat", "/boot", False, False, True),
-        PartitionInfo("sda2", 1050624, 2095103, 1044480, "swap", "[SWAP]", False, False, False),
-        PartitionInfo("sda3", 2095104, 3906961407, 3904866304, "ext4", "/mnt/data", True, True, True),
-    ],
-    unallocated_gaps=[(3906961408, 3907029134)],
-    discard_granularity=512, discard_max_bytes=2 * (1 << 30),
-)
+ATA_WEAR_REMAIN_NAMES: Final[frozenset[str]] = frozenset({
+    "percent_lifetime_remain", "ssd_life_left", "media_wearout_indicator",
+    "wear_leveling_count", "remaining_lifetime_perc",
+})
+ATA_WEAR_USED_NAMES: Final[frozenset[str]] = frozenset({
+    "percent_lifetime_used", "percentage_used_endurance_indicator",
+})
+ATA_TBW_UNITS: Final = frozendict({
+    "TOTAL_LBAS_WRITTEN": 0,  # 0 signals logical_block_size multiplier
+    "HOST_WRITES_32MIB": 1 << 25,
+    "HOST_WRITES_32MB": 1 << 25,
+    "HOST_WRITES_GIB": 1 << 30,
+    "LIFETIME_WRITES_GIB": 1 << 30,
+    "TOTAL_WRITES_GIB": 1 << 30,
+    "HOST_WRITES_MIB": 1 << 20,
+})
+ATA_UNSAFE_SHUTDOWN_NAMES: Final[frozenset[str]] = frozenset({
+    "unexpected_power_loss", "power-off_retract_count",
+    "unsafe_shutdown_count", "por_recovery_count",
+})
+EMMC_EOL_LABELS: Final = frozendict({
+    1: "Normal (<80% reserved blocks consumed)",
+    2: "Warning (~80% reserved blocks consumed)",
+    3: "Urgent (90%+ reserved blocks consumed)",
+})
+PCIE_SPEED_TO_GEN: Final = frozendict({
+    "2.5": ("1.0", 2.5), "5.0": ("2.0", 5.0), "8.0": ("3.0", 8.0),
+    "16.0": ("4.0", 16.0), "32.0": ("5.0", 32.0), "64.0": ("6.0", 64.0),
+})
+VERDICT_STYLE: Final = frozendict({
+    "HEALTHY": ("bold green", "green"),
+    "ATTENTION": ("bold cyan", "cyan"),
+    "WARNING": ("bold yellow", "yellow"),
+    "CRITICAL": ("bold red", "red"),
+    "UNAVAILABLE": ("bold yellow", "yellow"),
+    "VIRTUAL": ("bold blue", "blue"),
+})
 
 
 # =============================================================================
-# Subprocess & IO Helpers
+# Data Models
 # =============================================================================
+@dataclass(frozen=True, slots=True)
+class HostTelemetry:
+    kernel: str
+    fstrim_timer: str
+    fstrim_active: bool
+    mount_discards: dict[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class DriveInfo:
+    device: str
+    name: str
+    model: str
+    serial: str
+    size_bytes: int
+    rotational: bool
+    transport: str
+    removable: bool
+    sector_size: int
+    discard_granularity: int
+    discard_max_bytes: int
+    storage_driver: str
+    pcie_link: str | None = None
+    pcie_degraded: bool = False
+    mount_summary: str = ""
+
+    @property
+    def media_label(self) -> str:
+        if self.transport == "VirtIO":
+            return "Virtual Disk"
+        if self.transport == "eMMC":
+            return "eMMC Flash"
+        kind = "HDD" if self.rotational else "SSD"
+        return f"{self.transport} {kind}" if self.transport != "Unknown" else kind
+
+
+@dataclass(frozen=True, slots=True)
+class PartitionInfo:
+    name: str
+    start_sector: int
+    end_sector: int
+    size_sectors: int
+    fs_type: str
+    inner_fs_type: str = ""
+    mountpoints: tuple[str, ...] = ()
+    crypto_type: str = ""
+    crypt_mapped: bool = False
+    allow_discards: bool = False
+    leaf_disc_gran: int = 0
+    discard_option: str = ""
+    is_extended_container: bool = False
+    trim_status: str = ""
+    trim_state: str = "neutral"
+
+    @property
+    def is_encrypted(self) -> bool:
+        return bool(self.crypto_type)
+
+    @property
+    def display_fs(self) -> str:
+        if self.crypto_type and self.inner_fs_type:
+            return f"{self.crypto_type} -> {self.inner_fs_type}"
+        return self.fs_type
+
+    @property
+    def color_key(self) -> str:
+        if self.inner_fs_type and self.inner_fs_type in FS_COLORS:
+            return self.inner_fs_type
+        return self.fs_type
+
+    @property
+    def display_mountpoint(self) -> str:
+        if not self.mountpoints:
+            return "[SWAP]" if self.fs_type == "swap" or self.inner_fs_type == "swap" else "unmounted"
+        if len(self.mountpoints) <= 2:
+            return ", ".join(self.mountpoints)
+        return f"{self.mountpoints[0]}, {self.mountpoints[1]} (+{len(self.mountpoints) - 2} more)"
+
+
+@dataclass(frozen=True, slots=True)
+class DiskLayout:
+    device: str
+    total_sectors: int
+    sector_size: int
+    label: str
+    partitions: tuple[PartitionInfo, ...]
+    unallocated_gaps: tuple[SectorRange, ...]
+    discard_granularity: int = 0
+    discard_max_bytes: int = 0
+
+    def geometry_key(self) -> tuple[Any, ...]:
+        """Return immutable physical geometry for safe pre-discard revalidation."""
+        return (
+            self.device, self.label, self.total_sectors, self.sector_size,
+            tuple((p.start_sector, p.end_sector) for p in self.partitions),
+            self.unallocated_gaps, self.discard_granularity, self.discard_max_bytes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SmartReport:
+    device: str
+    interface: str
+    model: str
+    serial: str = "N/A"
+    firmware: str = "N/A"
+    flash_type: str = "Unknown"
+    available: bool = True
+    unavailable_reason: str = ""
+    health_passed: bool | None = None
+    smartctl_status: int | None = None
+    critical_warning: int | None = None
+    critical_warning_flags: tuple[str, ...] = ()
+    temp_c: int | None = None
+    temp_warn_c: int | None = None
+    temp_crit_c: int | None = None
+    percentage_used: int | None = None
+    available_spare: int | None = None
+    available_spare_thresh: int | None = None
+    tb_written: float | None = None
+    tb_read: float | None = None
+    power_on_hours: int | None = None
+    power_cycles: int | None = None
+    unsafe_shutdowns: int | None = None
+    reallocated_sectors: int | None = None
+    pending_sectors: int | None = None
+    uncorrectable_sectors: int | None = None
+    crc_errors: int | None = None
+    media_errors: int | None = None
+    error_log_entries: int | None = None
+    pre_fail_active: bool = False
+    emmc_eol: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    severity: str  # "critical" | "warning" | "info" | "ok"
+    message: str
+    action: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DriveReport:
+    drive: DriveInfo
+    layout: DiskLayout | None
+    smart: SmartReport
+    scan_ratio: float | None
+    discard_executed: bool
+    discard_commands: tuple[str, ...]
+    findings: tuple[Finding, ...]
+    verdict: str
+
+
+# =============================================================================
+# Subprocess, Sysfs & Formatting Helpers
+# =============================================================================
+def _panel_width() -> int:
+    return min(console.width, 132) if console.is_terminal else 132
+
+
 def _run(args: list[str], timeout: float | None = 5.0) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout,
-                              env={**os.environ, "LC_ALL": "C", "LIBSMARTCOLS_JSON": "compact",
-                                   "LIBSMARTCOLS_DEBUG_PADDING": "off"})
+        return subprocess.run(
+            args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout,
+            env={**os.environ, "LC_ALL": "C", "LIBSMARTCOLS_JSON": "compact",
+                 "LIBSMARTCOLS_DEBUG_PADDING": "off"},
+        )
     except (subprocess.TimeoutExpired, OSError):
         return None
 
 
 def _run_json(args: list[str], timeout: float = 5.0, *, smartctl: bool = False) -> dict[str, Any] | None:
-    """SMART health bits may be nonzero; invocation/open failures are rejected."""
+    """Reject invocation/open failures while allowing smartctl health status bits."""
     res = _run(args, timeout=timeout)
     if res is None or res.returncode < 0 or (res.returncode & 3 if smartctl else res.returncode != 0):
         return None
@@ -205,214 +305,497 @@ def _run_json(args: list[str], timeout: float = 5.0, *, smartctl: bool = False) 
 
 def _read_text(path: str) -> str | None:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read()
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read().strip()
     except OSError:
         return None
 
 
-# =============================================================================
-# Hardware Helper Calculations
-# =============================================================================
-def is_rotational(device: str, is_mock: bool = False) -> bool:
-    if is_mock:
-        return False
-    content = _read_text(f"/sys/class/block/{os.path.basename(os.path.realpath(device))}/queue/rotational")
-    # Unknown capability must not enable a destructive flash operation.
-    return content is None or content.strip() != "0"
+def _read_int(path: str, base: int = 10) -> int | None:
+    content = _read_text(path)
+    if not content:
+        return None
+    with suppress(ValueError):
+        return int(content, base)
+    return None
 
 
-def detect_flash_type(model: str, is_hdd: bool = False) -> str:
-    if is_hdd:
+def _format_bytes(value: int) -> str:
+    if value <= 0:
+        return "0 B"
+    for unit, threshold in (("TiB", 1 << 40), ("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if value >= threshold:
+            return f"{value / threshold:.1f} {unit}"
+    return f"{value} B"
+
+
+def _format_hours(hours: int) -> str:
+    if hours < 48:
+        return f"{hours:,} h"
+    days = hours / 24
+    if days >= 365:
+        return f"{hours:,} h ({days / 365.25:.1f} yr)"
+    return f"{hours:,} h ({int(days):,} d)"
+
+
+def _format_endurance_bar(used: int) -> str:
+    clamped = max(0, min(100, used))
+    filled = round(clamped / 10)
+    bar = "█" * filled + "░" * (10 - filled)
+    remaining = max(0, 100 - used)
+    if used > 100:
+        return f"[bold red]{bar} {used}% used (rated endurance exceeded)[/]"
+    color = "red" if used > 80 else "yellow" if used > 50 else "green"
+    return f"[{color}]{bar} {used}% used ({remaining}% remaining)[/]"
+
+
+def _detect_flash_type(model: str, rotational: bool, transport: str) -> str:
+    if transport == "VirtIO":
+        return "Virtual Block Device"
+    if transport == "eMMC":
+        return "eMMC Embedded Flash"
+    if rotational:
         return "Magnetic Platter (HDD)"
-    model = model.upper()
-    if any(pattern in model for pattern in QLC_PATTERNS):
+    upper = model.upper()
+    if any(pattern in upper for pattern in QLC_PATTERNS):
         return "QLC (model inference)"
-    if "TLC" in model:
+    if "TLC" in upper:
         return "TLC (model inference)"
-    return "Unknown"
-
-
-def _get_device_sector_size(device: str) -> int:
-    if content := _read_text(f"/sys/class/block/{os.path.basename(device)}/queue/logical_block_size"):
-        with suppress(ValueError):
-            return int(content.strip())
-    return 0
-
-
-def _get_device_discard_granularity(device: str) -> int:
-    if content := _read_text(f"/sys/class/block/{os.path.basename(device)}/queue/discard_granularity"):
-        with suppress(ValueError):
-            return int(content.strip())
-    return 0
-
-
-def _get_device_discard_max_bytes(device: str) -> int:
-    if content := _read_text(f"/sys/class/block/{os.path.basename(device)}/queue/discard_max_bytes"):
-        with suppress(ValueError):
-            return int(content.strip())
-    return 0
-
-
-def _get_device_model(device: str) -> str:
-    if content := _read_text(f"/sys/class/block/{os.path.basename(device)}/device/model"):
-        if model_str := content.strip():
-            return model_str
-
-    if res := _run(["lsblk", "-d", "-o", "MODEL", device, "--noheadings"], timeout=3.0):
-        if res.returncode == 0 and res.stdout:
-            return res.stdout.strip()
-    return "Unknown Device"
+    return "Solid-State Flash"
 
 
 # =============================================================================
-# Device Topology & Partition Parsing
+# Host Telemetry, Multipath Sysfs & Unified Device Discovery
 # =============================================================================
-def detect_ssd_devices() -> list[str]:
-    devices: list[str] = []
-    data = _run_json(["lsblk", "-d", "-J", "-o", "NAME,ROTA,TYPE"])
-    if data is None:
-        return devices
-    entries = data.get("blockdevices")
-    if not isinstance(entries, list):
-        return devices
-
-    for d in entries:
-        if not isinstance(d, dict):
-            continue
-        name = d.get("name")
-        if not isinstance(name, str) or d.get("type") != "disk" or not name.startswith(("nvme", "sd")):
-            continue
-        rota = str(d.get("rota", 1)).lower()
-        if rota not in ("0", "false"):
-            continue
-        if content := _read_text(f"/sys/class/block/{name}/queue/rotational"):
-            if content.strip() != "0":
-                continue
-        devices.append(f"/dev/{name}")
-    return sorted(devices)
-
-
-def get_mount_discards() -> dict[str, bool]:
-    """Match mounts by device number and source, including Btrfs pseudo devices."""
-    discards: dict[str, bool] = {}
+def _get_mount_discards() -> dict[str, str]:
+    """Map device numbers and paths to active discard mount options."""
+    discards: dict[str, str] = {}
     content = _read_text("/proc/self/mountinfo")
-    if content is None:
+    if not content:
         return discards
     for line in content.splitlines():
         fields = line.split()
         try:
-            separator = fields.index("-")
+            sep = fields.index("-")
         except ValueError:
             continue
-        if separator < 6 or len(fields) <= separator + 3:
+        if sep < 6 or len(fields) <= sep + 3:
             continue
-        source = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), fields[separator + 2])
-        options = fields[5].split(",") + fields[separator + 3].split(",")
-        enabled = any(option == "discard" or option.startswith("discard=") and option != "discard=none"
-                      for option in options)
+        source = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[sep + 2])
+        options = fields[5].split(",") + fields[sep + 3].split(",")
+        found = ""
+        for opt in options:
+            if opt == "discard" or (opt.startswith("discard=") and opt != "discard=none"):
+                found = opt
+                break
+        if not found:
+            continue
         keys = [fields[2], source]
         if source.startswith("/dev/"):
             keys.append(os.path.realpath(source))
         for key in keys:
-            discards[key] = discards.get(key, False) or enabled
+            # Prefer specific value (e.g. discard=async) over generic discard.
+            if key not in discards or len(found) > len(discards[key]):
+                discards[key] = found
     return discards
 
 
-def build_device_tree(device: str) -> DeviceTree:
+def collect_host_telemetry() -> HostTelemetry:
+    kernel = os.uname().release
+    timer_state = "unknown"
+    if res := _run(["systemctl", "is-active", "fstrim.timer"], timeout=3.0):
+        timer_state = res.stdout.strip().lower() or ("active" if res.returncode == 0 else "inactive")
+    return HostTelemetry(
+        kernel=kernel,
+        fstrim_timer=timer_state,
+        fstrim_active=(timer_state == "active"),
+        mount_discards=_get_mount_discards(),
+    )
+
+
+def _parse_pcie_speed(raw: str | None) -> tuple[str, float] | None:
+    if not raw:
+        return None
+    if match := re.search(r"(\d+(?:\.\d+)?)\s*GT/s", raw):
+        token = match[1]
+        if token in PCIE_SPEED_TO_GEN:
+            return PCIE_SPEED_TO_GEN[token]
+        with suppress(ValueError):
+            val = float(token)
+            return (f"{token} GT/s", val)
+    return None
+
+
+def _resolve_nvme_sysfs(dev_name: str) -> tuple[str | None, str | None]:
+    """Return (controller_dir, pci_dir), handling Linux NVMe multipath subsystems."""
+    dev_link = f"/sys/class/block/{dev_name}/device"
+    if not os.path.exists(dev_link):
+        return None, None
+    target = os.path.realpath(dev_link)
+    ctrl_dir = target
+    if os.path.basename(target).startswith("nvme-subsys"):
+        # Under nvme_core.multipath=Y, block/<dev>/device points to nvme-subsysN.
+        with suppress(OSError):
+            ctrls = sorted(
+                e.path for e in os.scandir(target)
+                if re.fullmatch(r"nvme\d+", e.name)
+            )
+            if ctrls:
+                ctrl_dir = os.path.realpath(ctrls[0])
+    pci_link = os.path.join(ctrl_dir, "device")
+    pci_dir = os.path.realpath(pci_link) if os.path.exists(pci_link) else None
+    return ctrl_dir, pci_dir
+
+
+def _query_driver_and_pcie(dev_name: str) -> tuple[str, str | None, bool]:
+    start_dir: str | None
+    pci_dir: str | None = None
+    if NVME_NS_RE.fullmatch(dev_name):
+        ctrl_dir, pci_dir = _resolve_nvme_sysfs(dev_name)
+        start_dir = pci_dir or ctrl_dir
+    else:
+        dev_link = f"/sys/class/block/{dev_name}/device"
+        start_dir = os.path.realpath(dev_link) if os.path.exists(dev_link) else None
+
+    driver = "Unknown"
+    if start_dir:
+        cursor = start_dir
+        for _ in range(8):
+            drv_link = os.path.join(cursor, "driver")
+            if os.path.islink(drv_link):
+                with suppress(OSError):
+                    name = os.path.basename(os.readlink(drv_link))
+                    if name not in ("sd", "sr", "scsi", "mmcblk", "nvme-subsys"):
+                        driver = name
+                        break
+            parent = os.path.dirname(cursor)
+            if parent == cursor or parent == "/":
+                break
+            cursor = parent
+
+    pcie_link: str | None = None
+    pcie_degraded = False
+    if pci_dir:
+        cur_spd = _parse_pcie_speed(_read_text(os.path.join(pci_dir, "current_link_speed")))
+        max_spd = _parse_pcie_speed(_read_text(os.path.join(pci_dir, "max_link_speed")))
+        cur_w = _read_int(os.path.join(pci_dir, "current_link_width"))
+        max_w = _read_int(os.path.join(pci_dir, "max_link_width"))
+        if cur_spd and cur_w:
+            gen = f"PCIe {cur_spd[0]}" if not cur_spd[0].endswith("GT/s") else cur_spd[0]
+            pcie_link = f"{gen} x{cur_w}"
+            if max_spd and max_w and (cur_spd[1] < max_spd[1] or cur_w < max_w):
+                pcie_degraded = True
+                mgen = f"PCIe {max_spd[0]}" if not max_spd[0].endswith("GT/s") else max_spd[0]
+                pcie_link = f"{pcie_link} (max {mgen} x{max_w})"
+    return driver, pcie_link, pcie_degraded
+
+
+def _normalize_transport(name: str, raw_tran: Any, driver: str) -> str:
+    tran = str(raw_tran or "").strip().lower()
+    if NVME_NS_RE.fullmatch(name) or tran == "nvme":
+        return "NVMe"
+    if name.startswith("mmcblk") or tran == "mmc":
+        return "eMMC"
+    if name.startswith(("vd", "xvd")) or driver == "virtio_blk":
+        return "VirtIO"
+    if tran == "usb" or driver in ("uas", "usb-storage"):
+        return "USB"
+    if tran == "sata":
+        return "SATA"
+    if tran == "sas":
+        return "SAS"
+    if tran in ("scsi", "fc", "iscsi"):
+        return tran.upper()
+    if tran == "ata" or driver == "ahci":
+        return "SATA"
+    return "Unknown"
+
+
+def _collect_mount_summary(node: dict[str, Any]) -> str:
+    seen: list[str] = []
+
+    def walk(item: dict[str, Any]) -> None:
+        for mp in item.get("mountpoints") or ():
+            if mp and mp not in seen:
+                seen.append(str(mp))
+        for child in item.get("children") or ():
+            walk(child)
+
+    walk(node)
+    if not seen:
+        return "unmounted"
+    if len(seen) <= 2:
+        return ", ".join(seen)
+    return f"{seen[0]}, {seen[1]} (+{len(seen) - 2})"
+
+
+def _build_drive_info(entry: dict[str, Any]) -> DriveInfo | None:
+    name = str(entry.get("name") or "")
+    if not DISK_NAME_RE.fullmatch(name):
+        return None
+    size_bytes = int(entry.get("size") or 0)
+    if size_bytes <= 0:
+        return None
+
+    # Sysfs queue/rotational is the authoritative tie-breaker; fail safe to True.
+    rota_sys = _read_text(f"/sys/class/block/{name}/queue/rotational")
+    if rota_sys is not None:
+        rotational = rota_sys != "0"
+    else:
+        rotational = str(entry.get("rota", 1)).lower() not in ("0", "false")
+
+    driver, pcie_link, pcie_degraded = _query_driver_and_pcie(name)
+    transport = _normalize_transport(name, entry.get("tran"), driver)
+    if transport in ("NVMe", "eMMC"):
+        rotational = False
+
+    rm_flag = str(entry.get("rm", 0)).lower() in ("1", "true")
+    removable = rm_flag or transport == "USB"
+
+    sector_size = _read_int(f"/sys/class/block/{name}/queue/logical_block_size") or int(entry.get("log-sec") or 0)
+    disc_gran = _read_int(f"/sys/class/block/{name}/queue/discard_granularity")
+    if disc_gran is None:
+        disc_gran = int(entry.get("disc-gran") or 0)
+    disc_max = _read_int(f"/sys/class/block/{name}/queue/discard_max_bytes")
+    if disc_max is None:
+        disc_max = int(entry.get("disc-max") or 0)
+
+    model = str(entry.get("model") or "").strip()
+    serial = str(entry.get("serial") or "").strip()
+    if NVME_NS_RE.fullmatch(name):
+        ctrl_dir, _ = _resolve_nvme_sysfs(name)
+        if ctrl_dir:
+            model = model or (_read_text(os.path.join(ctrl_dir, "model")) or "")
+            serial = serial or (_read_text(os.path.join(ctrl_dir, "serial")) or "")
+    model = model or _read_text(f"/sys/class/block/{name}/device/model") or "Unknown Device"
+    serial = serial or "N/A"
+
+    return DriveInfo(
+        device=f"/dev/{name}",
+        name=name,
+        model=model,
+        serial=serial,
+        size_bytes=size_bytes,
+        rotational=rotational,
+        transport=transport,
+        removable=removable,
+        sector_size=sector_size,
+        discard_granularity=disc_gran,
+        discard_max_bytes=disc_max,
+        storage_driver=driver,
+        pcie_link=pcie_link,
+        pcie_degraded=pcie_degraded,
+        mount_summary=_collect_mount_summary(entry),
+    )
+
+
+def discover_drives(*, include_removable: bool = False) -> list[DriveInfo]:
+    data = _run_json([
+        "lsblk", "-J", "-b", "-o",
+        "NAME,TYPE,ROTA,TRAN,RM,SIZE,MODEL,SERIAL,LOG-SEC,DISC-GRAN,DISC-MAX,MOUNTPOINTS",
+    ])
+    if not data or not isinstance(data.get("blockdevices"), list):
+        return []
+    drives: list[DriveInfo] = []
+    for entry in data["blockdevices"]:
+        if not isinstance(entry, dict) or entry.get("type") != "disk":
+            continue
+        info = _build_drive_info(entry)
+        if info is None:
+            continue
+        if info.removable and not include_removable:
+            continue
+        drives.append(info)
+    return sorted(drives, key=lambda d: d.device)
+
+
+def resolve_explicit_device(path: str) -> DriveInfo | None:
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        err_console.print(f"[bold red][!] Device path does not exist: {escape(path)}[/]")
+        return None
+    if not stat.S_ISBLK(mode):
+        err_console.print(f"[bold red][!] Not a block device node: {escape(path)}[/]")
+        return None
+    real_path = os.path.realpath(path)
+    dev_name = os.path.basename(real_path)
+    if not os.path.isdir(f"/sys/block/{dev_name}"):
+        err_console.print(f"[bold red][!] Target must be a whole disk, not a partition: {escape(path)}[/]")
+        return None
+    data = _run_json([
+        "lsblk", "-J", "-b", "-o",
+        "NAME,TYPE,ROTA,TRAN,RM,SIZE,MODEL,SERIAL,LOG-SEC,DISC-GRAN,DISC-MAX,MOUNTPOINTS",
+        real_path,
+    ])
+    if data and isinstance(data.get("blockdevices"), list) and data["blockdevices"]:
+        entry = data["blockdevices"][0]
+        if isinstance(entry, dict):
+            # Allow explicitly targeted disks even with unusual kernel names.
+            size_bytes = int(entry.get("size") or 0)
+            if size_bytes > 0:
+                if info := _build_drive_info(entry):
+                    return info
+                driver, pcie_link, pcie_degraded = _query_driver_and_pcie(dev_name)
+                rota_sys = _read_text(f"/sys/class/block/{dev_name}/queue/rotational")
+                return DriveInfo(
+                    device=real_path,
+                    name=dev_name,
+                    model=str(entry.get("model") or "Unknown Device").strip(),
+                    serial=str(entry.get("serial") or "N/A").strip(),
+                    size_bytes=size_bytes,
+                    rotational=(rota_sys != "0") if rota_sys is not None else True,
+                    transport=_normalize_transport(dev_name, entry.get("tran"), driver),
+                    removable=str(entry.get("rm", 0)).lower() in ("1", "true"),
+                    sector_size=_read_int(f"/sys/class/block/{dev_name}/queue/logical_block_size") or 512,
+                    discard_granularity=_read_int(f"/sys/class/block/{dev_name}/queue/discard_granularity") or 0,
+                    discard_max_bytes=_read_int(f"/sys/class/block/{dev_name}/queue/discard_max_bytes") or 0,
+                    storage_driver=driver,
+                    pcie_link=pcie_link,
+                    pcie_degraded=pcie_degraded,
+                    mount_summary=_collect_mount_summary(entry),
+                )
+    err_console.print(f"[bold red][!] Could not inspect block device metadata for {escape(real_path)}[/]")
+    return None
+
+
+# =============================================================================
+# Partition Table, Gap Parsing & TRIM Pipeline Analysis
+# =============================================================================
+def _build_device_tree(device: str) -> DeviceTree:
     result: DeviceTree = {}
-    data = _run_json(["lsblk", "-J", "-b", "-o", "NAME,TYPE,FSTYPE,MOUNTPOINTS,MAJ:MIN,PKNAME,DISC-GRAN", device])
-    if data is None or not isinstance(data, dict):
+    data = _run_json(["lsblk", "-J", "-b", "-o", "NAME,PATH,TYPE,FSTYPE,MOUNTPOINTS,MAJ:MIN,DISC-GRAN", device])
+    if not data:
         return result
 
     def walk(node: dict[str, Any]) -> None:
-        name = node.get("name", "")
+        name = str(node.get("name") or "")
         if name:
             result[name] = {
-                "type": node.get("type", ""),
-                "fstype": node.get("fstype") or "",
-                "mountpoints": [mp for mp in (node.get("mountpoints") or []) if mp],
-                "maj_min": node.get("maj:min", ""),
-                "pkname": node.get("pkname") or "",
+                "path": str(node.get("path") or ""),
+                "type": str(node.get("type") or ""),
+                "fstype": str(node.get("fstype") or ""),
+                "mountpoints": [str(mp) for mp in (node.get("mountpoints") or ()) if mp],
+                "maj_min": str(node.get("maj:min") or ""),
                 "disc_gran": int(node.get("disc-gran") or 0),
-                "children": [c.get("name", "") for c in (node.get("children") or [])],
+                "children": [str(c.get("name") or "") for c in (node.get("children") or ()) if c.get("name")],
             }
-        for child in node.get("children") or []:
+        for child in node.get("children") or ():
             walk(child)
 
-    for dev in data.get("blockdevices", []):
+    for dev in data.get("blockdevices") or ():
         walk(dev)
     return result
 
 
-def resolve_mountpoints(part_name: str, tree: DeviceTree) -> list[str]:
-    seen: dict[str, None] = {}
-    visited: set[str] = set()
-
-    def walk(name: str) -> None:
-        if name in visited:
-            return
-        visited.add(name)
-        node = tree.get(name, {})
-        for mp in node.get("mountpoints", []):
-            if mp:
-                seen[mp] = None
-        for child in node.get("children", []):
-            walk(child)
-
-    walk(part_name)
-    return list(seen)
-
-
-def analyze_partition_discard(part_name: str, tree: DeviceTree, mount_discards: dict[str, bool]) -> tuple[bool, bool, str]:
+def _analyze_partition_stack(
+    part_name: str,
+    tree: DeviceTree,
+    drive: DriveInfo,
+    host: HostTelemetry,
+) -> tuple[str, tuple[str, ...], str, bool, bool, int, str, str, str]:
+    """Traverse partition descendants to resolve inner FS, crypto, and TRIM state."""
+    root = tree.get(part_name, {})
+    top_fs = str(root.get("fstype") or "")
+    inner_fs = ""
+    mountpoints: list[str] = []
     crypto_types: set[str] = set()
-    crypt_support: list[bool] = []
-    discard_mounted = False
+    crypt_discards: list[bool] = []
+    leaf_grans: list[int] = []
+    discard_opt = ""
     visited: set[str] = set()
 
-    def walk(name: str) -> None:
-        nonlocal discard_mounted
+    def walk(name: str, depth: int) -> None:
+        nonlocal inner_fs, discard_opt
         if name in visited:
             return
         visited.add(name)
         node = tree.get(name, {})
-        fstype = str(node.get("fstype") or "").lower()
-        if fstype == "crypto_luks":
+        fstype = str(node.get("fstype") or "")
+        low_fs = fstype.lower()
+        if low_fs == "crypto_luks":
             crypto_types.add("LUKS")
-        elif fstype in {"bitlocker", "bitlk"}:
+        elif low_fs in {"bitlocker", "bitlk"}:
             crypto_types.add("BitLocker")
         if node.get("type") == "crypt":
-            crypt_support.append(node.get("disc_gran", 0) > 0)
+            crypt_discards.append(int(node.get("disc_gran") or 0) > 0)
             if not crypto_types:
                 crypto_types.add("Crypt")
-        keys = (node.get("maj_min", ""), f"/dev/mapper/{name}", f"/dev/{name}")
-        discard_mounted |= any(mount_discards.get(key, False) for key in keys)
-        for child in node.get("children", []):
-            walk(child)
+        if depth > 0 and fstype and low_fs not in {"crypto_luks", "bitlocker", "bitlk", "lvm2_member", "linux_raid_member"}:
+            if not inner_fs:
+                inner_fs = fstype
+        for mp in node.get("mountpoints") or ():
+            if mp not in mountpoints:
+                mountpoints.append(mp)
+        node_path = str(node.get("path") or "")
+        keys = [node.get("maj_min", ""), f"/dev/mapper/{name}", f"/dev/{name}"]
+        if node_path:
+            keys.append(node_path)
+            with suppress(OSError):
+                keys.append(os.path.realpath(node_path))
+        for key in keys:
+            opt = host.mount_discards.get(key, "")
+            if opt and len(opt) > len(discard_opt):
+                discard_opt = opt
+        children = node.get("children") or []
+        if not children:
+            leaf_grans.append(int(node.get("disc_gran") or 0))
+        for child in children:
+            walk(child, depth + 1)
 
-    walk(part_name)
+    walk(part_name, 0)
     crypto_type = "/".join(sorted(crypto_types))
-    return bool(crypt_support) and all(crypt_support), discard_mounted, crypto_type
+    crypt_mapped = bool(crypt_discards)
+    allow_discards = crypt_mapped and all(crypt_discards)
+    leaf_disc_gran = min(leaf_grans) if leaf_grans else int(root.get("disc_gran") or 0)
+    is_swap = top_fs == "swap" or inner_fs == "swap" or mountpoints == ["[SWAP]"]
+
+    # Determine holistic end-to-end TRIM pipeline status.
+    if drive.rotational:
+        trim_status, trim_state = "N/A (HDD)", "neutral"
+    elif drive.discard_max_bytes <= 0:
+        trim_status, trim_state = "Unsupported by hardware", "neutral"
+    elif is_swap:
+        trim_status, trim_state = "N/A (Swap)", "neutral"
+    elif crypto_type and not crypt_mapped:
+        trim_status, trim_state = "Locked (unmapped)", "neutral"
+    elif crypto_type and not allow_discards:
+        trim_status, trim_state = f"Blocked at {crypto_type} layer", "warn"
+    elif not mountpoints:
+        trim_status, trim_state = "Unmounted", "neutral"
+    elif leaf_disc_gran <= 0:
+        trim_status, trim_state = "Blocked by intermediate layer", "warn"
+    elif discard_opt:
+        trim_status, trim_state = f"Active ({discard_opt})", "ok"
+    elif host.fstrim_active:
+        trim_status, trim_state = "Active (fstrim.timer)", "ok"
+    else:
+        trim_status, trim_state = "Inactive (enable fstrim.timer)", "warn"
+
+    return (
+        inner_fs, tuple(mountpoints), crypto_type, crypt_mapped,
+        allow_discards, leaf_disc_gran, discard_opt, trim_status, trim_state,
+    )
 
 
-def _compute_gaps_from_json(pt_json: dict[str, Any], total_sectors: int, sector_size: int = 512) -> list[SectorRange]:
-    """GPT usable LBAs exclude primary/backup headers and partition arrays."""
+def _compute_gpt_gaps(pt_json: dict[str, Any], total_sectors: int, sector_size: int) -> list[SectorRange]:
+    """Compute GPT free extents strictly within usable LBAs (excluding headers)."""
     pt = pt_json["partitiontable"]
     if pt.get("label") != "gpt" or pt.get("unit") != "sectors":
-        raise ValueError("GPT with sector units is required for JSON gap computation")
+        raise ValueError("GPT with sector units required")
     if int(pt.get("sectorsize", 0)) != sector_size:
         raise ValueError("Partition table and device sector sizes differ")
     first, last = int(pt["firstlba"]), int(pt["lastlba"])
     if not 0 < first <= last < total_sectors:
-        raise ValueError("Invalid usable LBA bounds")
+        raise ValueError("Invalid GPT usable LBA bounds")
     minimum = (1024 * 1024 + sector_size - 1) // sector_size
     gaps: list[SectorRange] = []
     cursor = first
-    for part in sorted(pt.get("partitions", []), key=lambda part: int(part["start"])):
+    for part in sorted(pt.get("partitions", []), key=lambda p: int(p["start"])):
         start, size = int(part["start"]), int(part["size"])
         end = start + size - 1
         if size <= 0 or start < cursor or end > last:
-            raise ValueError("Overlapping or out-of-bounds partition")
+            raise ValueError("Overlapping or out-of-bounds GPT partition")
         if start - cursor >= minimum:
             gaps.append((cursor, start - 1))
         cursor = end + 1
@@ -421,292 +804,451 @@ def _compute_gaps_from_json(pt_json: dict[str, Any], total_sectors: int, sector_
     return gaps
 
 
-def parse_partition_table(device: str) -> DiskLayout | None:
-    """Treat malformed command metadata as an unavailable layout, not a crash."""
+def _compute_mbr_gaps(device: str, total_sectors: int, sector_size: int) -> list[SectorRange]:
+    """Delegate MBR free-extent discovery to libfdisk for EBR reservation safety."""
+    res = _run(["sfdisk", "--list-free", "--color=never", device])
+    if res is None or res.returncode != 0:
+        raise ValueError("Cannot read MBR free extents")
+    minimum = (1024 * 1024 + sector_size - 1) // sector_size
+    gaps: list[SectorRange] = []
+    for line in res.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and all(f.isdecimal() for f in fields[:3]):
+            start, end, count = map(int, fields[:3])
+            if not 0 < start <= end < total_sectors or count != end - start + 1:
+                raise ValueError("Invalid MBR free extent")
+            if count >= minimum:
+                gaps.append((start, end))
+    return gaps
+
+
+def parse_partition_table(drive: DriveInfo, host: HostTelemetry) -> DiskLayout | None:
+    """Parse partition layout and verified free ranges; malformed metadata returns None."""
     try:
-        return _parse_partition_table(device)
-    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
-        console.print(Text(f"Cannot parse device layout for {device}: {error}"))
+        return _parse_partition_table(drive, host)
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as err:
+        err_console.print(f"[red]Cannot parse partition layout for {escape(drive.device)}: {escape(str(err))}[/]")
         return None
 
 
-def _parse_partition_table(device: str) -> DiskLayout | None:
+def _parse_partition_table(drive: DriveInfo, host: HostTelemetry) -> DiskLayout | None:
     if not shutil.which("sfdisk"):
-        console.print("[red]sfdisk not found. Please install util-linux.[/]")
+        err_console.print("[red]sfdisk not found. Install util-linux.[/]")
         return None
-
-    dev_name = os.path.basename(device)
-    sector_size = _get_device_sector_size(device)
-    total_sectors = 0
+    sector_size = drive.sector_size
     if sector_size <= 0:
-        console.print(f"[red]Could not determine logical sector size for {device}[/]")
         return None
-
-    if content := _read_text(f"/sys/class/block/{dev_name}/size"):
-        with suppress(ValueError):
-            total_sectors = (int(content.strip()) * 512) // sector_size
-
+    raw_sectors = _read_int(f"/sys/class/block/{drive.name}/size")
+    total_sectors = (raw_sectors * 512) // sector_size if raw_sectors else drive.size_bytes // sector_size
     if total_sectors <= 0:
-        console.print(f"[red]Could not determine sector count for {device}[/]")
         return None
 
-    model = _get_device_model(device)
-    disc_gran = _get_device_discard_granularity(device)
-    disc_max = _get_device_discard_max_bytes(device)
+    pt_data = _run_json(["sfdisk", "--json", drive.device])
+    tree = _build_device_tree(drive.device)
 
-    pt_data = _run_json(["sfdisk", "--json", device])
-
-    if pt_data is None or not pt_data.get("partitiontable"):
-        console.print(f"[yellow]No readable partition table on {device}; no free extents will be assumed.[/]")
-        tree = build_device_tree(device)
-        root = tree.get(dev_name, {})
-        fstype = root.get("fstype", "")
+    if not pt_data or not pt_data.get("partitiontable"):
+        root = tree.get(drive.name, {})
+        fstype = str(root.get("fstype") or "")
+        parts: list[PartitionInfo] = []
         if fstype:
-            mps = list(dict.fromkeys(root.get("mountpoints", [])))
-            allow_d, disc_m, crypto_type = analyze_partition_discard(dev_name, tree, get_mount_discards())
-            partitions = [
-                PartitionInfo(
-                    name=dev_name, start_sector=0, end_sector=total_sectors - 1,
-                    size_sectors=total_sectors, fs_type=fstype,
-                    mountpoint=", ".join(mps) if mps else "unmounted",
-                    is_luks=(crypto_type == "LUKS"), crypto_type=crypto_type,
-                    allow_discards=allow_d, discard_mounted=disc_m,
-                )
-            ]
-            return DiskLayout(
-                device=device, model=model, total_sectors=total_sectors,
-                sector_size=sector_size, label="none", partitions=partitions,
-                unallocated_gaps=[], discard_granularity=disc_gran, discard_max_bytes=disc_max,
+            inner_fs, mps, crypto, mapped, allow_d, leaf_g, d_opt, t_stat, t_state = _analyze_partition_stack(
+                drive.name, tree, drive, host
             )
+            parts.append(PartitionInfo(
+                name=drive.name, start_sector=0, end_sector=total_sectors - 1,
+                size_sectors=total_sectors, fs_type=fstype, inner_fs_type=inner_fs,
+                mountpoints=mps, crypto_type=crypto, crypt_mapped=mapped,
+                allow_discards=allow_d, leaf_disc_gran=leaf_g, discard_option=d_opt,
+                trim_status=t_stat, trim_state=t_state,
+            ))
         return DiskLayout(
-            device=device, model=model, total_sectors=total_sectors,
-            sector_size=sector_size, label="none", partitions=[],
-            unallocated_gaps=[], discard_granularity=disc_gran, discard_max_bytes=disc_max,
+            device=drive.device, total_sectors=total_sectors, sector_size=sector_size,
+            label="none", partitions=tuple(parts), unallocated_gaps=(),
+            discard_granularity=drive.discard_granularity, discard_max_bytes=drive.discard_max_bytes,
         )
 
     pt = pt_data["partitiontable"]
-    try:
-        if pt.get("label") == "gpt":
-            gaps = _compute_gaps_from_json(pt_data, total_sectors, sector_size)
-        elif pt.get("label") == "dos" and pt.get("unit") == "sectors" and int(pt.get("sectorsize", 0)) == sector_size:
-            # libfdisk knows EBR reservations; subtracting MBR entries does not.
-            res = _run(["sfdisk", "--list-free", "--color=never", device])
-            if res is None or res.returncode != 0:
-                raise ValueError("Cannot read MBR free extents")
-            gaps = []
-            minimum = (1024 * 1024 + sector_size - 1) // sector_size
-            for line in res.stdout.splitlines():
-                fields = line.split()
-                if len(fields) >= 3 and all(field.isdecimal() for field in fields[:3]):
-                    start, end, count = map(int, fields[:3])
-                    if not 0 < start <= end < total_sectors or count != end - start + 1:
-                        raise ValueError("Invalid MBR free extent")
-                    if count >= minimum:
-                        gaps.append((start, end))
-        else:
-            raise ValueError("Unsupported partition-table format")
-    except (KeyError, TypeError, ValueError) as error:
-        console.print(f"[red]Cannot establish free ranges for {device}: {error}[/]")
-        return None
+    label = str(pt.get("label") or "unknown")
+    if label == "gpt":
+        gaps = _compute_gpt_gaps(pt_data, total_sectors, sector_size)
+    elif label == "dos" and pt.get("unit") == "sectors" and int(pt.get("sectorsize", 0)) == sector_size:
+        gaps = _compute_mbr_gaps(drive.device, total_sectors, sector_size)
+    else:
+        raise ValueError(f"Unsupported partition table format: {label}")
 
-    tree = build_device_tree(device)
-    mount_discards = get_mount_discards()
     partitions: list[PartitionInfo] = []
-
     for part in pt.get("partitions", []):
-        name = part.get("node", "").split("/")[-1]
+        node_str = str(part.get("node") or "")
+        name = node_str.rsplit("/", 1)[-1] if node_str else ""
         start, size = int(part["start"]), int(part["size"])
-
         if start < 0 or size <= 0 or start + size > total_sectors:
-            console.print(f"[red]Invalid partition extent on {device}[/]")
-            return None
+            raise ValueError("Invalid partition sector extent")
 
-        node = tree.get(name, {})
-        fs_type = node.get("fstype") or "unknown"
-        mps = resolve_mountpoints(name, tree)
-        mp = "[SWAP]" if not mps and fs_type == "swap" else (", ".join(mps) if mps else "unmounted")
-        allow_discards, discard_mounted, crypto_type = analyze_partition_discard(name, tree, mount_discards)
+        part_type = str(part.get("type") or "").strip().lower()
+        is_ext = label == "dos" and part_type in EXTENDED_MBR_TYPES
+        node = tree.get(name, {}) if name else {}
+        fs_type = "extended" if is_ext else (str(node.get("fstype") or "") or "unknown")
+        if is_ext or not name:
+            inner_fs, mps, crypto, mapped, allow_d, leaf_g, d_opt, t_stat, t_state = (
+                "", (), "", False, False, 0, "", "N/A", "neutral"
+            )
+        else:
+            inner_fs, mps, crypto, mapped, allow_d, leaf_g, d_opt, t_stat, t_state = _analyze_partition_stack(
+                name, tree, drive, host
+            )
 
         partitions.append(PartitionInfo(
-            name=name, start_sector=start, end_sector=start + size - 1, size_sectors=size,
-            fs_type=fs_type, mountpoint=mp, is_luks=(crypto_type == "LUKS"),
-            crypto_type=crypto_type,
-            allow_discards=allow_discards, discard_mounted=discard_mounted,
+            name=name or f"part@{start}", start_sector=start, end_sector=start + size - 1,
+            size_sectors=size, fs_type=fs_type, inner_fs_type=inner_fs, mountpoints=mps,
+            crypto_type=crypto, crypt_mapped=mapped, allow_discards=allow_d,
+            leaf_disc_gran=leaf_g, discard_option=d_opt, is_extended_container=is_ext,
+            trim_status=t_stat, trim_state=t_state,
         ))
 
-    # Reserve extended containers too: their free areas can contain EBR metadata,
-    # and the kernel exposes the whole container as an occupied partition range.
-    if pt.get("label") == "dos":
-        external_gaps = [(start, end) for start, end in gaps
-                         if not any(start <= part.end_sector and end >= part.start_sector
-                                    for part in partitions)]
-        if len(external_gaps) != len(gaps):
-            console.print("[dim]Free areas inside MBR extended containers are reserved; omitted from sampling and discard.[/]")
-        gaps = external_gaps
+    # Exclude free extents inside MBR extended containers (EBR metadata lives there).
+    if label == "dos":
+        gaps = [
+            (s, e) for s, e in gaps
+            if not any(s <= p.end_sector and e >= p.start_sector for p in partitions)
+        ]
 
     return DiskLayout(
-        device=device, model=model, total_sectors=total_sectors,
-        sector_size=sector_size, label=pt.get("label", "unknown"),
-        partitions=partitions, unallocated_gaps=gaps,
-        discard_granularity=disc_gran, discard_max_bytes=disc_max,
+        device=drive.device, total_sectors=total_sectors, sector_size=sector_size,
+        label=label, partitions=tuple(partitions), unallocated_gaps=tuple(gaps),
+        discard_granularity=drive.discard_granularity, discard_max_bytes=drive.discard_max_bytes,
     )
 
 
 # =============================================================================
-# SMART Telemetry
+# SMART & Hardware Health Telemetry (NVMe, SATA/ATA, SCSI/SAS, eMMC, VirtIO)
 # =============================================================================
-def _nvme_smart_log(ctrl: str) -> dict[str, Any] | None:
-    """Read controller-wide SMART counters, even when opened via a namespace."""
-    return _run_json(["nvme", "log", "smart", ctrl, "-o", "json", "--output-format-version=2"], timeout=10.0)
-
-
-def _nvme_id_ctrl(ctrl: str) -> dict[str, Any] | None:
-    return _run_json(["nvme", "id", "ctrl", ctrl, "-o", "json", "--output-format-version=2"], timeout=10.0)
-
-
-def _query_nvme_smart(device: str) -> SmartData | None:
-    ctrl = device if re.fullmatch(r"nvme\d+(?:c\d+)?n\d+", os.path.basename(device)) else None
-    if not ctrl or not shutil.which("nvme"):
-        return None
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        log_future = pool.submit(_nvme_smart_log, ctrl)
-        id_future = pool.submit(_nvme_id_ctrl, ctrl)
-        log = log_future.result()
-        ident = id_future.result()
-
-    if not log or not isinstance(log, dict):
-        return None
-
-    smart: SmartData = {"device": device, "interface": "NVMe"}
-
-    if log.get("temperature") is not None:
-        kelvin = int(log["temperature"])
-        if kelvin > 0:
-            smart["temp"] = round(kelvin - 273.15, 2)
-
-    if "percent_used" in log:
-        smart["percentage_used"] = int(log["percent_used"])
-    for key in ("critical_warning", "power_on_hours", "unsafe_shutdowns", "media_errors"):
-        if key in log:
-            smart[key] = int(log[key])
-    if "data_units_written" in log:
-        smart["tbw_written"] = round(int(log["data_units_written"]) * 512_000 / 1e12, 2)
-
-    if ident and isinstance(ident, dict):
-        smart["model"] = str(ident.get("mn") or "Unknown NVMe").strip()
-        smart["serial"] = str(ident.get("sn") or "N/A").strip()
-        smart["firmware"] = str(ident.get("fr") or "N/A").strip()
-    else:
-        smart["model"] = _get_device_model(device)
-        smart["serial"], smart["firmware"] = "N/A", "N/A"
-
-    smart["flash_type"] = detect_flash_type(smart["model"])
-    return smart
-
-
-def _extract_sata_wear_percentage(attrs: dict[int, dict[str, Any]]) -> int | None:
-    # Only use names explicitly decoded by the smartmontools drive database.
-    for attr in attrs.values():
-        name = str(attr.get("name", "")).lower()
-        if name in {"percent_lifetime_remain", "ssd_life_left", "media_wearout_indicator"}:
-            value = attr.get("value")
-            if isinstance(value, int) and 0 <= value <= 100:
-                return 100 - value
-        if name == "percent_lifetime_used":
-            value = (attr.get("raw") or {}).get("value")
-            if isinstance(value, int) and value >= 0:
-                return value
+def _nvme_int(val: Any) -> int | None:
+    if isinstance(val, bool):
+        return int(val)
+    if isinstance(val, int):
+        return val
+    if isinstance(val, dict) and "value" in val:
+        return _nvme_int(val["value"])
+    if isinstance(val, str):
+        with suppress(ValueError):
+            return int(val, 0)
     return None
 
 
-def _extract_sata_tbw(attrs: dict[int, dict[str, Any]]) -> float | None:
-    for attr in attrs.values():
-        name = str(attr.get("name", "")).upper()
-        unit = {"TOTAL_LBAS_WRITTEN": 512, "HOST_WRITES_32MIB": 1 << 25,
-                "HOST_WRITES_32MB": 1 << 25, "HOST_WRITES_GIB": 1 << 30}.get(name)
-        value = (attr.get("raw") or {}).get("value")
-        if unit is not None and isinstance(value, int) and value >= 0:
-            return round(value * unit / 1e12, 2)
-    return None
+def _decode_nvme_crit_flags(mask: int | None) -> tuple[str, ...]:
+    if not mask:
+        return ()
+    return tuple(desc for bit, desc in NVME_CRIT_BITS.items() if mask & bit)
 
 
-def _query_block_smart(device: str) -> SmartData | None:
-    if not shutil.which("smartctl"):
-        console.print("[red]smartctl not found. Please install smartmontools.[/]")
+def _query_nvme_smart(drive: DriveInfo) -> SmartReport | None:
+    if not NVME_NS_RE.fullmatch(drive.name) or not shutil.which("nvme"):
         return None
-    for args in (["smartctl", "-x", "--json", device], ["smartctl", "-x", "--json", "-d", "sat", device]):
-        data = _run_json(args, timeout=10.0, smartctl=True)
-        if not data or not any(key in data for key in ("ata_smart_attributes", "nvme_smart_health_information_log", "smart_status")):
+    log = _run_json(["nvme", "log", "smart", drive.device, "-o", "json", "--output-format-version=2"], timeout=10.0)
+    if not log:
+        return None
+
+    ctrl_dir, _ = _resolve_nvme_sysfs(drive.name)
+    model = (_read_text(os.path.join(ctrl_dir, "model")) if ctrl_dir else None) or drive.model
+    serial = (_read_text(os.path.join(ctrl_dir, "serial")) if ctrl_dir else None) or drive.serial
+    firmware = (_read_text(os.path.join(ctrl_dir, "firmware_rev")) if ctrl_dir else None) or "N/A"
+    if firmware == "N/A" or serial == "N/A":
+        if ident := _run_json(["nvme", "id", "ctrl", drive.device, "-o", "json", "--output-format-version=2"], timeout=8.0):
+            model = str(ident.get("mn") or model).strip()
+            serial = str(ident.get("sn") or serial).strip()
+            firmware = str(ident.get("fr") or firmware).strip()
+
+    kelvin = _nvme_int(log.get("temperature"))
+    temp_c = round(kelvin - 273.15) if kelvin and kelvin > 0 else None
+    crit = _nvme_int(log.get("critical_warning"))
+    duw = _nvme_int(log.get("data_units_written"))
+    dur = _nvme_int(log.get("data_units_read"))
+
+    return SmartReport(
+        device=drive.device,
+        interface="NVMe",
+        model=model,
+        serial=serial,
+        firmware=firmware,
+        flash_type=_detect_flash_type(model, False, "NVMe"),
+        health_passed=(crit == 0) if crit is not None else None,
+        critical_warning=crit,
+        critical_warning_flags=_decode_nvme_crit_flags(crit),
+        temp_c=temp_c,
+        percentage_used=_nvme_int(log.get("percent_used")),
+        available_spare=_nvme_int(log.get("avail_spare")),
+        available_spare_thresh=_nvme_int(log.get("spare_thresh")),
+        tb_written=round(duw * 512_000 / 1e12, 2) if duw is not None and duw >= 0 else None,
+        tb_read=round(dur * 512_000 / 1e12, 2) if dur is not None and dur >= 0 else None,
+        power_on_hours=_nvme_int(log.get("power_on_hours")),
+        power_cycles=_nvme_int(log.get("power_cycles")),
+        unsafe_shutdowns=_nvme_int(log.get("unsafe_shutdowns")),
+        media_errors=_nvme_int(log.get("media_errors")),
+        error_log_entries=_nvme_int(log.get("num_err_log_entries")),
+    )
+
+
+def _query_emmc_health(drive: DriveInfo) -> SmartReport:
+    dev_dir = f"/sys/class/block/{drive.name}/device"
+    fw = _read_text(os.path.join(dev_dir, "fwrev")) or "N/A"
+    serial = _read_text(os.path.join(dev_dir, "serial")) or drive.serial
+    pre_eol = _read_int(os.path.join(dev_dir, "pre_eol_info"), base=0)
+    life_raw = _read_text(os.path.join(dev_dir, "life_time"))
+
+    pct_used: int | None = None
+    if life_raw:
+        # eMMC EXT_CSD[268..269]: 0x01=0-10% .. 0x0a=90-100%, 0x0b=>100%.
+        vals: list[int] = []
+        for tok in life_raw.split():
+            with suppress(ValueError):
+                v = int(tok, 0)
+                if 1 <= v <= 11:
+                    vals.append(min(105, v * 10))
+        if vals:
+            pct_used = max(vals)
+
+    eol_str = EMMC_EOL_LABELS.get(pre_eol or 0, "")
+    available = pct_used is not None or bool(eol_str)
+    return SmartReport(
+        device=drive.device,
+        interface="eMMC",
+        model=drive.model,
+        serial=serial,
+        firmware=fw,
+        flash_type="eMMC Embedded Flash",
+        available=available,
+        unavailable_reason="" if available else "eMMC sysfs life_time/pre_eol_info unavailable",
+        health_passed=(pre_eol != 3) if pre_eol in (1, 2, 3) else None,
+        percentage_used=pct_used,
+        emmc_eol=eol_str,
+    )
+
+
+def _extract_ata_dev_stats(data: dict[str, Any], sector_size: int, rotational: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    stats = data.get("ata_device_statistics")
+    if not isinstance(stats, dict):
+        return out
+    lba_bytes = sector_size if sector_size > 0 else 512
+    for page in stats.get("pages") or ():
+        for entry in page.get("table") or ():
+            if not isinstance(entry, dict):
+                continue
+            flags = entry.get("flags") or {}
+            if isinstance(flags, dict) and not flags.get("valid", True):
+                continue
+            name = str(entry.get("name") or "").strip().lower()
+            val = entry.get("value")
+            if not isinstance(val, int) or val < 0:
+                continue
+            if not rotational and name == "percentage used endurance indicator":
+                out["percentage_used"] = val
+            elif name == "logical sectors written":
+                out["tb_written"] = round(val * lba_bytes / 1e12, 2)
+            elif name == "logical sectors read":
+                out["tb_read"] = round(val * lba_bytes / 1e12, 2)
+    return out
+
+
+def _extract_ata_attrs(ata: dict[str, Any], sector_size: int, rotational: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    lba_bytes = sector_size if sector_size > 0 else 512
+    uncorr_sum = 0
+    uncorr_seen = False
+
+    for attr in ata.get("table") or ():
+        if not isinstance(attr, dict):
             continue
-        protocol = str((data.get("device") or {}).get("protocol", "Unknown"))
-        hdd = is_rotational(device)
-        smart: SmartData = {
-            "device": device, "interface": f"{protocol} (Rotational HDD)" if hdd else protocol,
-            "model": str(data.get("model_name") or data.get("scsi_model_name") or _get_device_model(device)),
-            "serial": str(data.get("serial_number") or "Unknown"),
-            "firmware": str(data.get("firmware_version") or "Unknown"),
-        }
-        smart["smartctl_status"] = int((data.get("smartctl") or {}).get("exit_status", 0))
-        passed = (data.get("smart_status") or {}).get("passed")
-        if isinstance(passed, bool):
-            smart["health_passed"] = passed
-        temp = (data.get("temperature") or {}).get("current")
-        if temp is not None:
-            smart["temp"] = float(temp)
-        hours = (data.get("power_on_time") or {}).get("hours")
-        if hours is not None:
-            smart["power_on_hours"] = int(hours)
-        if nvme := data.get("nvme_smart_health_information_log"):
-            for key in ("percentage_used", "power_on_hours", "unsafe_shutdowns", "media_errors", "critical_warning"):
-                if key in nvme:
-                    smart[key] = int(nvme[key])
-            if "data_units_written" in nvme:
-                smart["tbw_written"] = round(int(nvme["data_units_written"]) * 512_000 / 1e12, 2)
-        elif ata := data.get("ata_smart_attributes"):
-            attrs = {attr["id"]: attr for attr in ata.get("table", []) if "id" in attr}
-            wear = None if hdd else _extract_sata_wear_percentage(attrs)
-            if wear is not None:
-                smart["percentage_used"] = wear
-            writes = _extract_sata_tbw(attrs)
-            if writes is not None:
-                smart["tbw_written"] = writes
-            for attr in attrs.values():
-                if attr.get("name") == "Unexpected_Power_Loss":
-                    raw = (attr.get("raw") or {}).get("value")
-                    if raw is not None:
-                        smart["unsafe_shutdowns"] = int(raw)
-            error_names = {"Reallocated_Sector_Ct", "Reported_Uncorrect", "Current_Pending_Sector", "Offline_Uncorrectable"}
-            errors = [(attr.get("raw") or {}).get("value") for attr in attrs.values() if attr.get("name") in error_names]
-            if errors and all(isinstance(value, int) for value in errors):
-                smart["media_errors"] = sum(errors)
-        elif "scsi_grown_defect_list" in data:
-            smart["media_errors"] = int(data["scsi_grown_defect_list"])
-        smart["flash_type"] = detect_flash_type(smart["model"], is_hdd=hdd)
-        return smart
-    return None
+        if str(attr.get("when_failed") or "").lower() == "now":
+            out["pre_fail_active"] = True
+        name = str(attr.get("name") or "")
+        low = name.lower()
+        upper = name.upper()
+        norm_val = attr.get("value")
+        raw_val = (attr.get("raw") or {}).get("value")
+
+        if not rotational and "percentage_used" not in out:
+            if low in ATA_WEAR_REMAIN_NAMES and isinstance(norm_val, int) and 0 <= norm_val <= 100:
+                out["percentage_used"] = 100 - norm_val
+            elif low in ATA_WEAR_USED_NAMES and isinstance(raw_val, int) and raw_val >= 0:
+                out["percentage_used"] = raw_val
+
+        if "tb_written" not in out and upper in ATA_TBW_UNITS and isinstance(raw_val, int) and raw_val >= 0:
+            unit = ATA_TBW_UNITS[upper] or lba_bytes
+            out["tb_written"] = round(raw_val * unit / 1e12, 2)
+
+        if "unsafe_shutdowns" not in out and low in ATA_UNSAFE_SHUTDOWN_NAMES and isinstance(raw_val, int) and raw_val >= 0:
+            out["unsafe_shutdowns"] = raw_val
+
+        if isinstance(raw_val, int) and raw_val >= 0:
+            if low == "reallocated_sector_ct":
+                out["reallocated_sectors"] = raw_val
+            elif low == "current_pending_sector":
+                out["pending_sectors"] = raw_val
+            elif low in {"offline_uncorrectable", "reported_uncorrect"}:
+                uncorr_sum += raw_val
+                uncorr_seen = True
+            elif low == "udma_crc_error_count":
+                out["crc_errors"] = raw_val
+
+    if uncorr_seen:
+        out["uncorrectable_sectors"] = uncorr_sum
+    return out
 
 
-def query_live_smart_data(device: str) -> SmartData | None:
-    if re.fullmatch(r"nvme\d+(?:c\d+)?n\d+", os.path.basename(device)):
+def _query_smartctl(drive: DriveInfo) -> SmartReport | None:
+    if not shutil.which("smartctl"):
+        return None
+    attempts = [["smartctl", "-x", "--json", drive.device]]
+    if drive.name.startswith("sd"):
+        attempts.append(["smartctl", "-x", "--json", "-d", "sat", drive.device])
+
+    payload_keys = (
+        "ata_smart_attributes", "ata_device_statistics", "nvme_smart_health_information_log",
+        "scsi_grown_defect_list", "scsi_error_counter_log", "smart_status",
+    )
+    data: dict[str, Any] | None = None
+    for cmd in attempts:
+        cand = _run_json(cmd, timeout=10.0, smartctl=True)
+        if cand and any(k in cand for k in payload_keys):
+            data = cand
+            break
+    if not data:
+        return None
+
+    protocol = str((data.get("device") or {}).get("protocol") or drive.transport)
+    interface = f"{protocol} (HDD)" if drive.rotational else protocol
+    model = str(data.get("model_name") or data.get("scsi_model_name") or drive.model).strip()
+    serial = str(data.get("serial_number") or drive.serial).strip()
+    firmware = str(data.get("firmware_version") or "N/A").strip()
+
+    temp_obj = data.get("temperature") or {}
+    temp_cur = temp_obj.get("current")
+    temp_c = round(float(temp_cur)) if isinstance(temp_cur, (int, float)) else None
+    temp_warn = temp_obj.get("op_limit_max")
+    temp_warn_c = int(temp_warn) if isinstance(temp_warn, int) else None
+
+    hours = (data.get("power_on_time") or {}).get("hours")
+    cycles = data.get("power_cycle_count")
+    passed = (data.get("smart_status") or {}).get("passed")
+    exit_status = int((data.get("smartctl") or {}).get("exit_status", 0))
+
+    fields: dict[str, Any] = {
+        "health_passed": passed if isinstance(passed, bool) else None,
+        "smartctl_status": exit_status,
+        "temp_c": temp_c,
+        "temp_warn_c": temp_warn_c,
+        "power_on_hours": int(hours) if isinstance(hours, int) else None,
+        "power_cycles": int(cycles) if isinstance(cycles, int) else None,
+    }
+
+    if nvme := data.get("nvme_smart_health_information_log"):
+        crit = _nvme_int(nvme.get("critical_warning"))
+        fields["critical_warning"] = crit
+        fields["critical_warning_flags"] = _decode_nvme_crit_flags(crit)
+        fields["percentage_used"] = _nvme_int(nvme.get("percentage_used"))
+        fields["available_spare"] = _nvme_int(nvme.get("available_spare"))
+        fields["available_spare_thresh"] = _nvme_int(nvme.get("available_spare_threshold"))
+        fields["unsafe_shutdowns"] = _nvme_int(nvme.get("unsafe_shutdowns"))
+        fields["media_errors"] = _nvme_int(nvme.get("media_errors"))
+        fields["error_log_entries"] = _nvme_int(nvme.get("num_err_log_entries"))
+        if (poh := _nvme_int(nvme.get("power_on_hours"))) is not None:
+            fields["power_on_hours"] = poh
+        if (pc := _nvme_int(nvme.get("power_cycles"))) is not None:
+            fields["power_cycles"] = pc
+        if (duw := _nvme_int(nvme.get("data_units_written"))) is not None and duw >= 0:
+            fields["tb_written"] = round(duw * 512_000 / 1e12, 2)
+        if (dur := _nvme_int(nvme.get("data_units_read"))) is not None and dur >= 0:
+            fields["tb_read"] = round(dur * 512_000 / 1e12, 2)
+    else:
+        lba_size = int(data.get("logical_block_size") or drive.sector_size or 512)
+        if "ata_device_statistics" in data:
+            fields.update(_extract_ata_dev_stats(data, lba_size, drive.rotational))
+        if isinstance(data.get("endurance_used"), int) and not drive.rotational and "percentage_used" not in fields:
+            fields["percentage_used"] = data["endurance_used"]
+        if isinstance(data.get("spare_available"), int):
+            fields["available_spare"] = data["spare_available"]
+        if ata := data.get("ata_smart_attributes"):
+            for k, v in _extract_ata_attrs(ata, lba_size, drive.rotational).items():
+                fields.setdefault(k, v)
+        if isinstance(data.get("scsi_percentage_used_endurance_indicator"), int) and not drive.rotational:
+            fields.setdefault("percentage_used", data["scsi_percentage_used_endurance_indicator"])
+        if isinstance(data.get("scsi_grown_defect_list"), int):
+            fields["media_errors"] = data["scsi_grown_defect_list"]
+        if scsi_err := data.get("scsi_error_counter_log"):
+            uncorr = sum(
+                int((scsi_err.get(sec) or {}).get("total_uncorrected_errors") or 0)
+                for sec in ("read", "write", "verify")
+                if isinstance(scsi_err.get(sec), dict)
+            )
+            if uncorr > 0:
+                fields["uncorrectable_sectors"] = uncorr
+
+    return SmartReport(
+        device=drive.device,
+        interface=interface,
+        model=model,
+        serial=serial,
+        firmware=firmware,
+        flash_type=_detect_flash_type(model, drive.rotational, drive.transport),
+        **fields,
+    )
+
+
+def query_smart_telemetry(drive: DriveInfo) -> SmartReport:
+    if drive.transport == "VirtIO":
+        return SmartReport(
+            device=drive.device, interface="VirtIO", model=drive.model, serial=drive.serial,
+            flash_type="Virtual Block Device", available=False,
+            unavailable_reason="Virtual disk (SMART telemetry not exposed by hypervisor)",
+        )
+    if drive.transport == "eMMC":
+        return _query_emmc_health(drive)
+
+    if NVME_NS_RE.fullmatch(drive.name):
         try:
-            if smart := _query_nvme_smart(device):
-                return smart
-        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
-            console.print(Text(f"NVMe telemetry parsing failed for {device}: {error}; trying smartctl."))
-        return _query_block_smart(device)
-    return _query_block_smart(device)
+            if report := _query_nvme_smart(drive):
+                return report
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as err:
+            err_console.print(f"[yellow]NVMe JSON parse fallback for {escape(drive.device)}: {escape(str(err))}[/]")
+
+    try:
+        if report := _query_smartctl(drive):
+            return report
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as err:
+        err_console.print(f"[yellow]smartctl parse failed for {escape(drive.device)}: {escape(str(err))}[/]")
+
+    if not shutil.which("smartctl") and not (NVME_NS_RE.fullmatch(drive.name) and shutil.which("nvme")):
+        reason = "Neither smartctl nor nvme-cli is installed"
+    elif drive.transport == "USB":
+        reason = "USB bridge does not support standard SAT/NVMe SMART passthrough"
+    else:
+        reason = "Device did not respond with readable SMART data"
+    return SmartReport(
+        device=drive.device,
+        interface=drive.media_label,
+        model=drive.model,
+        serial=drive.serial,
+        flash_type=_detect_flash_type(drive.model, drive.rotational, drive.transport),
+        available=False,
+        unavailable_reason=reason,
+    )
 
 
 # =============================================================================
-# Sector Content Sampling
+# Sector Content Sampling & Discard Engine
 # =============================================================================
-def scan_unallocated_regions(dev_path: str, gaps: list[SectorRange], sector_size: int = 512, total_samples: int = 500) -> float | None:
-    """Return the sampled nonzero/non-FF fraction; I/O failures mean unknown."""
+def scan_unallocated_regions(
+    dev_path: str,
+    gaps: tuple[SectorRange, ...],
+    sector_size: int = 512,
+    total_samples: int = 500,
+) -> float | None:
+    """Return the sampled nonzero/non-FF fraction; I/O failure returns None."""
     if sector_size <= 0 or total_samples <= 0:
         raise ValueError("Sector size and sample budget must be positive")
-    valid = [(start, end) for start, end in gaps if 0 <= start <= end]
-    total = sum(end - start + 1 for start, end in valid)
+    valid = [(s, e) for s, e in gaps if 0 <= s <= e]
+    total = sum(e - s + 1 for s, e in valid)
     if not total:
         return None
     samples = min(total_samples, total)
@@ -715,17 +1257,17 @@ def scan_unallocated_regions(dev_path: str, gaps: list[SectorRange], sector_size
     try:
         fd = os.open(dev_path, os.O_RDONLY | os.O_CLOEXEC)
         try:
-            gap_index = 0
+            gap_idx = 0
             base = 0
-            for index in range(samples):
-                # Stratified midpoint samples over the union, weighted by gap size.
-                position = (2 * index + 1) * total // (2 * samples)
-                start, end = valid[gap_index]
-                while position >= base + end - start + 1:
+            for idx in range(samples):
+                # Stratified midpoint sampling weighted across the union of gaps.
+                pos = (2 * idx + 1) * total // (2 * samples)
+                start, end = valid[gap_idx]
+                while pos >= base + end - start + 1:
                     base += end - start + 1
-                    gap_index += 1
-                    start, end = valid[gap_index]
-                sector = start + position - base
+                    gap_idx += 1
+                    start, end = valid[gap_idx]
+                sector = start + pos - base
                 length = min(4096, (end - sector + 1) * sector_size)
                 block = os.pread(fd, length, sector * sector_size)
                 if len(block) != length:
@@ -733,575 +1275,991 @@ def scan_unallocated_regions(dev_path: str, gaps: list[SectorRange], sector_size
                 dirty += not (zero_block.startswith(block) or ff_block.startswith(block))
         finally:
             os.close(fd)
-    except OSError as error:
-        console.print(f"[red]Sector scan failed for {dev_path}: {error}[/]")
+    except OSError as err:
+        err_console.print(f"[red]Sector scan failed for {escape(dev_path)}: {escape(str(err))}[/]")
         return None
-    console.print(f"Sampled {samples} blocks: {dirty} contain bytes other than all zero/all FF.")
     return dirty / samples
 
 
-# =============================================================================
-# Host System & Queue Telemetry
-# =============================================================================
-def _format_bytes(bytes_val: int) -> str:
-    if bytes_val <= 0:
-        return "[dim]0 B (No hardware support)[/]"
-    for unit, threshold in (("TiB", 1 << 40), ("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
-        if bytes_val >= threshold:
-            return f"[bold bright_cyan]{bytes_val / threshold:.1f} {unit}[/]"
-    return f"[bold bright_cyan]{bytes_val} B[/]"
+def _discard_alignments(sector_size: int, disc_granularity: int) -> tuple[int, int]:
+    """Return (hardware_align, policy_align >= 4 MiB) without non-power-of-2 LCM blowup."""
+    hw_align = lcm(sector_size, max(1, disc_granularity))
+    if DISCARD_ALIGNMENT_BYTES % hw_align == 0:
+        policy_align = DISCARD_ALIGNMENT_BYTES
+    else:
+        policy_align = ((DISCARD_ALIGNMENT_BYTES + hw_align - 1) // hw_align) * hw_align
+    return hw_align, policy_align
 
 
-def _query_storage_driver(device: str) -> str:
-    try:
-        device_path = os.path.realpath(f"/sys/class/block/{os.path.basename(device)}/device")
-        for _ in range(8):
-            driver_link = os.path.join(device_path, "driver")
-            if os.path.islink(driver_link):
-                driver_name = os.path.basename(os.readlink(driver_link))
-                if driver_name not in ("sd", "sr", "scsi"):
-                    return f"Active ({driver_name} controller driver)"
-            parent = os.path.dirname(device_path)
-            if parent == device_path or parent == "/":
-                break
-            device_path = parent
-    except OSError:
-        pass
-    return "Unknown (no controller driver resolved)"
-
-
-def query_system_telemetry(device: str, is_mock: bool = False, is_nvme: bool = True) -> dict[str, str]:
-    telemetry: dict[str, str] = {
-        "kernel": "7.3.0 (mock)" if is_mock else "Unknown",
-        "fstrim_timer": "Active (Weekly)" if is_mock else "Unknown",
-        "discard_granularity": "[bold bright_cyan]512 B[/]" if is_mock else "N/A",
-        "discard_max_bytes": "[bold bright_cyan]2.0 TiB[/]" if is_mock else "N/A",
-        "storage_driver": "Active (nvme controller driver, mock)" if is_mock and is_nvme else "Active (ahci SATA HBA driver)" if is_mock else "Unknown"
-    }
-
-    if is_mock:
-        if is_nvme and "nvme1n1" in device:
-            telemetry["discard_granularity"] = "[bold bright_cyan]4.0 KiB[/]"
-        if not is_nvme:
-            telemetry["discard_max_bytes"] = "[bold bright_cyan]2.0 GiB[/]"
-        return telemetry
-
-    telemetry["kernel"] = os.uname().release
-
-    if res := _run(["systemctl", "is-active", "fstrim.timer"], timeout=3.0):
-        telemetry["fstrim_timer"] = "Active (System Timer)" if res.returncode == 0 else res.stdout.strip().capitalize() or "Unknown"
-
-    dev_name = os.path.basename(device)
-    for key, path_suffix in (("discard_granularity", "queue/discard_granularity"), ("discard_max_bytes", "queue/discard_max_bytes")):
-        if content := _read_text(f"/sys/class/block/{dev_name}/{path_suffix}"):
-            with suppress(ValueError):
-                val = int(content.strip())
-                telemetry[key] = _format_bytes(val) if key == "discard_max_bytes" or val > 0 else "0 (No discard support)"
-
-    telemetry["storage_driver"] = _query_storage_driver(device)
-
-    return telemetry
-
-
-# =============================================================================
-# Dashboard Rendering & Discard Alignment Logic
-# =============================================================================
-def draw_layout_bar(layout: DiskLayout, dirty_ratio: float | None) -> str:
-    width = 64
-    bar = ["[dim grey]─[/]"] * width
-    total = layout.total_sectors
-
-    def scale(start: int, end: int) -> tuple[int, int]:
-        return max(0, min(width - 1, int((start / total) * width))), max(0, min(width - 1, int((end / total) * width)))
-
-    for gap in layout.unallocated_gaps:
-        s, e = scale(gap[0], gap[1])
-        if dirty_ratio is None:
-            for index in range(s, e + 1):
-                bar[index] = "[dim]░[/]"
-            continue
-        dirty_chars = int((e - s + 1) * dirty_ratio)
-        for idx in range(s, s + dirty_chars):
-            if 0 <= idx < width:
-                bar[idx] = "[bold yellow]░[/]"
-        for idx in range(s + dirty_chars, e + 1):
-            if 0 <= idx < width:
-                bar[idx] = "[bold green]▒[/]"
-
-    for part in layout.partitions:
-        s, e = scale(part.start_sector, part.end_sector)
-        color = FS_COLORS.get(part.fs_type, "cyan")
-        for idx in range(s, e + 1):
-            if 0 <= idx < width:
-                bar[idx] = f"[bold {color}]█[/]"
-
-    return "".join(bar)
-
-
-def align_gap_to_erase_blocks(gap: SectorRange, sector_size: int = 512, disc_granularity: int = 0) -> SectorRange | None:
-    """Inward alignment; 4 MiB is a policy margin, not a known erase size."""
+def align_gap_inward(gap: SectorRange, sector_size: int, disc_granularity: int) -> SectorRange | None:
     if sector_size <= 0 or gap[0] < 0 or gap[1] < gap[0]:
         return None
-    alignment = lcm(sector_size, max(1, disc_granularity), DISCARD_ALIGNMENT_BYTES)
-    start = (gap[0] * sector_size + alignment - 1) // alignment * alignment
-    end = (gap[1] + 1) * sector_size // alignment * alignment
-    return (start // sector_size, end // sector_size - 1) if end > start else None
+    _, align = _discard_alignments(sector_size, disc_granularity)
+    start_b = ((gap[0] * sector_size + align - 1) // align) * align
+    end_b = ((gap[1] + 1) * sector_size // align) * align
+    return (start_b // sector_size, end_b // sector_size - 1) if end_b > start_b else None
 
 
-def _discard_plan(layout: DiskLayout, force: bool = False, is_mock: bool = False) -> list[list[str]]:
+def plan_discards(layout: DiskLayout, drive: DriveInfo, *, force: bool = True) -> list[list[str]]:
     if layout.sector_size <= 0 or layout.total_sectors <= 0:
         raise ValueError("Disk capacity and sector size must be positive")
-    if is_rotational(layout.device, is_mock=is_mock) or layout.discard_max_bytes <= 0:
+    if drive.rotational or layout.discard_max_bytes <= 0 or not layout.unallocated_gaps:
         return []
-    # A bounded --step keeps a single process per extent; the kernel also splits I/O.
-    step = min(layout.discard_max_bytes, DEFAULT_MAX_DISCARD_CHUNK)
-    step = step // layout.sector_size * layout.sector_size
+    hw_align, _ = _discard_alignments(layout.sector_size, layout.discard_granularity)
+    if hw_align > DEFAULT_MAX_DISCARD_CHUNK or hw_align > layout.discard_max_bytes:
+        return []
+    # Align --step to hardware discard granularity so intermediate chunk bounds stay aligned.
+    step = (min(layout.discard_max_bytes, DEFAULT_MAX_DISCARD_CHUNK) // hw_align) * hw_align
     if step <= 0:
         return []
-    commands = []
-    previous_end = -1
+
+    commands: list[list[str]] = []
+    prev_end = -1
     for gap in sorted(layout.unallocated_gaps):
-        if not previous_end < gap[0] <= gap[1] < layout.total_sectors:
-            raise ValueError("Invalid, overlapping or out-of-bounds free extents")
-        previous_end = gap[1]
-        aligned = align_gap_to_erase_blocks(gap, layout.sector_size, layout.discard_granularity)
+        if not prev_end < gap[0] <= gap[1] < layout.total_sectors:
+            raise ValueError("Invalid, overlapping, or out-of-bounds free extents")
+        prev_end = gap[1]
+        aligned = align_gap_inward(gap, layout.sector_size, layout.discard_granularity)
         if aligned is None:
             continue
         start, end = aligned
-        if end >= layout.total_sectors or any(start <= part.end_sector and end >= part.start_sector for part in layout.partitions):
-            raise ValueError("Discard extent overlaps a partition or exceeds the disk")
+        if end >= layout.total_sectors or any(
+            start <= p.end_sector and end >= p.start_sector for p in layout.partitions
+        ):
+            raise ValueError("Planned discard extent overlaps a partition or exceeds disk")
         args = ["blkdiscard"]
         if force:
             args.append("--force")
-        args.extend(["--offset", str(start * layout.sector_size), "--length", str((end - start + 1) * layout.sector_size),
-                     "--step", str(step), layout.device])
+        args.extend([
+            "--offset", str(start * layout.sector_size),
+            "--length", str((end - start + 1) * layout.sector_size),
+            "--step", str(step),
+            layout.device,
+        ])
         commands.append(args)
     return commands
 
 
-def _build_discard_commands(layout: DiskLayout, force: bool = False, is_mock: bool = False) -> list[str]:
-    return [shlex.join(["sudo", *args]) for args in _discard_plan(layout, force, is_mock)]
+def format_discard_commands(commands: list[list[str]], *, include_sudo: bool) -> tuple[str, ...]:
+    prefix = ["sudo"] if include_sudo else []
+    return tuple(shlex.join([*prefix, *cmd]) for cmd in commands)
 
 
-def execute_discards(layout: DiskLayout) -> bool:
-    """Report success only after every planned extent succeeds."""
-    current = parse_partition_table(layout.device)
-    if current != layout:
-        console.print("[red]Device layout changed or could not be revalidated; discard stopped.[/]")
-        return False
+def _verify_kernel_partitions(dev_name: str, commands: list[list[str]]) -> None:
+    """Confirm no planned byte range overlaps any kernel-active partition table entry."""
+    sys_disk = f"/sys/class/block/{dev_name}"
+    with os.scandir(sys_disk) as entries:
+        part_paths = [e.path for e in entries if os.path.isfile(f"{e.path}/partition")]
+    for path in part_paths:
+        raw_start = _read_int(f"{path}/start")
+        raw_size = _read_int(f"{path}/size")
+        if raw_start is None or raw_start < 0 or raw_size is None or raw_size <= 0:
+            raise ValueError(f"Cannot read kernel partition bounds under {path}")
+        start, size = raw_start * 512, raw_size * 512
+        for args in commands:
+            offset = int(args[args.index("--offset") + 1])
+            length = int(args[args.index("--length") + 1])
+            if offset < start + size and offset + length > start:
+                raise ValueError("Planned discard overlaps a kernel-exposed partition")
+
+
+def confirm_and_execute_discards(
+    drive: DriveInfo,
+    layout: DiskLayout,
+    host: HostTelemetry,
+    scan_ratio: float | None,
+    *,
+    assume_yes: bool,
+) -> tuple[bool, bool]:
+    """Return (executed_ok, hard_failure). Prompts before destructive blkdiscard."""
+    if not shutil.which("blkdiscard"):
+        err_console.print("[red]blkdiscard not found. Install util-linux.[/]")
+        return False, True
     try:
-        commands = _discard_plan(layout, force=True)
-    except ValueError as error:
-        console.print(Text(f"Discard plan rejected: {error}"))
-        return False
-    # The kernel can retain old partition bounds after an on-disk table change.
-    sys_disk = f"/sys/class/block/{os.path.basename(layout.device)}"
-    try:
-        with os.scandir(sys_disk) as entries:
-            partition_paths = [entry.path for entry in entries if os.path.isfile(f"{entry.path}/partition")]
-        for path in partition_paths:
-            start = int(_read_text(f"{path}/start") or "-1") * 512
-            size = int(_read_text(f"{path}/size") or "0") * 512
-            if start < 0 or size <= 0:
-                raise ValueError("Cannot read kernel partition bounds")
-            for args in commands:
-                offset = int(args[args.index("--offset") + 1])
-                length = int(args[args.index("--length") + 1])
-                if offset < start + size and offset + length > start:
-                    raise ValueError("Planned discard overlaps a kernel partition")
-    except (OSError, ValueError) as error:
-        console.print(Text(f"Discard plan rejected: {error}"))
-        return False
+        commands = plan_discards(layout, drive, force=True)
+    except ValueError as err:
+        err_console.print(f"[red]Discard plan rejected for {escape(drive.device)}: {escape(str(err))}[/]")
+        return False, True
     if not commands:
-        console.print("[yellow]No supported, aligned free extents to discard.[/]")
-        return False
+        err_console.print(f"[dim]{escape(drive.device)}: no aligned free extents (>= 4 MiB margin) to discard.[/]")
+        return False, False
+
+    total_bytes = sum(int(c[c.index("--length") + 1]) for c in commands)
+    if not assume_yes:
+        if not sys.stdin.isatty():
+            err_console.print(
+                f"[bold red][x] Refusing live discard on {escape(drive.device)} in non-interactive session without --yes.[/]"
+            )
+            return False, True
+        lines = [
+            f"[bold]Target:[/]  {escape(drive.device)} ({escape(drive.model)} | S/N: {escape(drive.serial)})",
+            f"[bold]Action:[/]  Discard [bold yellow]{_format_bytes(total_bytes)}[/] across {len(commands)} aligned unallocated extent(s).",
+            "[dim]Note: --force is required by blkdiscard whenever a disk has mounted partitions; ranges are strictly outside all partitions with a 4 MiB margin.[/]",
+        ]
+        if scan_ratio == 0.0:
+            lines.append("[yellow]Note: Sampled blocks were all zero/0xFF (may already be trimmed, though FTL deallocation is not guaranteed).[/]")
+        for cmd in commands:
+            lines.append(f"  [cyan]{escape(shlex.join(cmd))}[/]")
+        err_console.print(Panel("\n".join(lines), title="[bold yellow]Confirm Live Discard[/]", border_style="yellow", width=_panel_width()))
+        try:
+            answer = err_console.input("[bold yellow]Proceed with discard on this drive? [y/N]: [/]").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            err_console.print("[yellow]Discard cancelled.[/]")
+            return False, False
+        if answer not in ("y", "yes"):
+            err_console.print(f"[dim]Skipped live discard on {escape(drive.device)}.[/]")
+            return False, False
+
+    # Revalidate physical disk geometry right before executing.
+    current = parse_partition_table(drive, host)
+    if current is None or current.geometry_key() != layout.geometry_key():
+        err_console.print(f"[red]Partition geometry changed on {escape(drive.device)}; discard aborted.[/]")
+        return False, True
+    try:
+        commands = plan_discards(current, drive, force=True)
+        _verify_kernel_partitions(drive.name, commands)
+    except (OSError, ValueError) as err:
+        err_console.print(f"[red]Discard safety check failed for {escape(drive.device)}: {escape(str(err))}[/]")
+        return False, True
+
     for args in commands:
-        console.print(Text(shlex.join(args)))
-        # Whole extents on large/slow drives can legitimately take minutes.
+        err_console.print(f"[dim]Running: {escape(shlex.join(args))}[/]")
         result = _run(args, timeout=None)
         if result is None or result.returncode != 0:
-            detail = "command could not start" if result is None else result.stderr.strip() or f"exit status {result.returncode}"
-            console.print(Text(f"Discard failed: {detail}. Earlier extents may have completed."))
-            return False
-    console.print("[green]All planned discard extents completed successfully; alignment margins remain untouched.[/]")
-    return True
+            if result is not None and result.returncode == 2:
+                detail = "device reported discard unsupported (exit status 2)"
+            elif result is None:
+                detail = "command failed to start"
+            else:
+                detail = result.stderr.strip() or f"exit status {result.returncode}"
+            err_console.print(f"[red]Discard failed on {escape(drive.device)}: {escape(detail)}[/]")
+            return False, True
+
+    err_console.print(f"[green]Discard completed on {escape(drive.device)} ({_format_bytes(total_bytes)} across {len(commands)} extent(s)).[/]")
+    return True, False
 
 
-def _health_text(smart: SmartData) -> str:
-    if smart.get("health_passed") is False or smart.get("critical_warning", 0) or smart.get("smartctl_status", 0) & 24:
-        return "[bold red]SMART warning/failure[/]"
-    if smart.get("smartctl_status", 0) & 4:
-        return "[yellow]SMART command/checksum error (partial telemetry)[/]"
-    if smart.get("smartctl_status", 0) & 224:
-        return "[yellow]SMART history / error / self-test log warning[/]"
-    if smart.get("media_errors", 0) > 0:
-        return "[yellow]Media error counters nonzero (warning)[/]"
-    wear = smart.get("percentage_used")
-    if wear is not None:
-        remaining = max(0, min(100, 100 - wear))
-        color = "red" if remaining < 25 else "yellow" if remaining < 90 else "green"
-        return f"[{color}]{remaining}% endurance remaining[/]"
-    return "[green]SMART passed[/]" if smart.get("health_passed") is True else "[yellow]Unknown[/]"
+# =============================================================================
+# Actionable Evaluation & Plain-Language Findings Engine
+# =============================================================================
+def evaluate_drive(
+    drive: DriveInfo,
+    layout: DiskLayout | None,
+    smart: SmartReport,
+    host: HostTelemetry,
+    scan_ratio: float | None,
+    discard_executed: bool,
+) -> tuple[str, tuple[Finding, ...]]:
+    findings: list[Finding] = []
+    severity_rank = {"ok": 0, "info": 1, "warning": 2, "critical": 3}
+    worst = "ok"
+
+    def add(sev: str, msg: str, action: str = "") -> None:
+        nonlocal worst
+        findings.append(Finding(sev, msg, action))
+        if severity_rank[sev] > severity_rank[worst]:
+            worst = sev
+
+    # 1. SMART availability & critical hardware signals
+    if not smart.available:
+        if drive.transport == "VirtIO":
+            return "VIRTUAL", (Finding("info", smart.unavailable_reason, "Monitor underlying host storage from the hypervisor."),)
+        add(
+            "warning",
+            f"SMART telemetry unavailable: {smart.unavailable_reason}.",
+            "Check enclosure SMART support or run `smartctl -x` with an explicit `-d` device type."
+            if drive.transport == "USB" else "Verify `smartmontools` / `nvme-cli` installation and drive health.",
+        )
+    else:
+        if smart.health_passed is False or smart.pre_fail_active or (smart.smartctl_status or 0) & 24:
+            add("critical", "Drive reported SMART health failure or failing pre-fail attribute.", "Back up critical data immediately and plan drive replacement.")
+        for flag in smart.critical_warning_flags:
+            add("critical", f"NVMe critical warning active: {flag}.", "Back up data immediately and inspect `nvme log smart` / `nvme log error`.")
+        if smart.emmc_eol.startswith("Urgent"):
+            add("critical", f"eMMC end-of-life status: {smart.emmc_eol}.", "Back up data and plan hardware replacement.")
+        elif smart.emmc_eol.startswith("Warning"):
+            add("warning", f"eMMC reserved block consumption elevated: {smart.emmc_eol}.", "Monitor wear regularly and keep backups current.")
+
+        if (smart.pending_sectors or 0) > 0:
+            add("critical", f"{smart.pending_sectors:,} current pending sector(s) awaiting remapping.", "Back up important data now and run an extended SMART self-test.")
+        if (smart.uncorrectable_sectors or 0) > 0:
+            add("critical", f"{smart.uncorrectable_sectors:,} uncorrectable sector error(s) recorded.", "Back up data promptly; media surface/flash integrity is degraded.")
+        if (smart.media_errors or 0) > 0:
+            add("warning", f"{smart.media_errors:,} media/data integrity error(s) logged by controller.", "Back up critical data and monitor whether this counter increases.")
+        if (smart.reallocated_sectors or 0) > 0:
+            add("warning", f"{smart.reallocated_sectors:,} sector(s) previously reallocated to spare area.", "Watch for growth over time; rising counts indicate declining media.")
+        if (smart.crc_errors or 0) > 0:
+            add("warning", f"{smart.crc_errors:,} UDMA CRC interface error(s) detected (usually a SATA cable/port issue, not failing media).", "Reseat or replace the SATA data cable and check if the counter stops growing.")
+
+        if smart.available_spare is not None and smart.available_spare_thresh is not None:
+            if smart.available_spare <= smart.available_spare_thresh:
+                add("critical", f"Available spare ({smart.available_spare}%) is at or below threshold ({smart.available_spare_thresh}%).", "Back up data and prepare a replacement SSD.")
+            elif smart.available_spare <= smart.available_spare_thresh + 10:
+                add("warning", f"Available spare ({smart.available_spare}%) is approaching threshold ({smart.available_spare_thresh}%).", "Monitor spare blocks closely.")
+
+        if smart.percentage_used is not None:
+            if smart.percentage_used > 100:
+                add("warning", f"Endurance estimate is {smart.percentage_used}% (beyond rated TBW specification).", "Drive may continue operating, but keep verified backups and plan replacement.")
+            elif smart.percentage_used > 80:
+                add("warning", f"High flash wear: {smart.percentage_used}% of rated endurance consumed.", "Keep backups current and review heavy write workloads.")
+            elif smart.percentage_used > 50:
+                add("info", f"Moderate flash wear: {smart.percentage_used}% of rated endurance consumed ({100 - smart.percentage_used}% remaining).")
+
+        if smart.temp_c is not None:
+            crit_t = smart.temp_crit_c or (60 if drive.rotational else 80)
+            warn_t = smart.temp_warn_c or (50 if drive.rotational else 70)
+            if smart.temp_c >= crit_t:
+                add("critical", f"Drive temperature is critically high ({smart.temp_c} °C).", "Improve airflow or add an M.2/drive heatsink immediately.")
+            elif smart.temp_c >= warn_t:
+                add("warning", f"Drive temperature is elevated ({smart.temp_c} °C).", "Check case airflow and NVMe thermal pads/heatsinks.")
+
+        if (smart.smartctl_status or 0) & 4:
+            add("info", "smartctl reported a command or checksum warning (partial telemetry).")
+        if (smart.smartctl_status or 0) & 128:
+            add("warning", "SMART self-test log records a previous test failure.", "Run `sudo smartctl -t short` / `-t long` and inspect `smartctl -l selftest`.")
+        if (smart.smartctl_status or 0) & 32:
+            add("info", "A SMART attribute reached its vendor threshold in the past.")
+
+    # 2. PCIe link & TRIM pipeline checks
+    if drive.pcie_degraded and drive.pcie_link:
+        add("info", f"NVMe PCIe link is running below maximum capability: {drive.pcie_link}.", "Check M.2 slot lane sharing or BIOS PCIe generation settings if peak bandwidth matters.")
+
+    if layout and not drive.rotational and drive.discard_max_bytes > 0:
+        visible_parts = [p for p in layout.partitions if not p.is_extended_container]
+        blocked_crypto = [p for p in visible_parts if p.is_encrypted and p.crypt_mapped and not p.allow_discards]
+        blocked_layer = [p for p in visible_parts if p.trim_status == "Blocked by intermediate layer"]
+        inactive_trim = [
+            p for p in visible_parts
+            if p.trim_state == "warn" and p not in blocked_crypto and p not in blocked_layer
+        ]
+        if blocked_crypto:
+            names = ", ".join(p.name for p in blocked_crypto)
+            add(
+                "warning",
+                f"TRIM/discard is blocked at the encryption layer on: {names}.",
+                "Add `discard` in /etc/crypttab (or `rd.luks.options=discard` for root) and rebuild initramfs if you want TRIM passthrough.",
+            )
+        if blocked_layer:
+            names = ", ".join(p.name for p in blocked_layer)
+            add(
+                "warning",
+                f"TRIM/discard is blocked by an intermediate block layer (LVM/RAID/dm) on: {names}.",
+                "Check `issue_discards = 1` in /etc/lvm/lvm.conf or array discard support.",
+            )
+        if inactive_trim and not host.fstrim_active:
+            add(
+                "warning",
+                "Mounted SSD filesystem(s) lack both continuous discard and periodic fstrim.timer.",
+                "Enable weekly TRIM: `sudo systemctl enable --now fstrim.timer`",
+            )
+
+        if layout.unallocated_gaps and not discard_executed:
+            free_bytes = sum(e - s + 1 for s, e in layout.unallocated_gaps) * layout.sector_size
+            if scan_ratio is not None and scan_ratio > 0.0:
+                add(
+                    "info",
+                    f"{_format_bytes(free_bytes)} unallocated space contains {scan_ratio:.0%} nonzero/non-FF sampled blocks.",
+                    f"Preview safe gap discard: `sudo {os.path.basename(sys.argv[0])} --device {drive.device} --dry-run-discard`",
+                )
+            elif free_bytes >= 1 << 30 and scan_ratio is None:
+                add(
+                    "info",
+                    f"{_format_bytes(free_bytes)} unallocated space available (usable by controller over-provisioning once trimmed).",
+                    f"Optionally sample or preview discard with `--device {drive.device} --scan` or `--dry-run-discard`.",
+                )
+
+    if not findings:
+        add("ok", "No health warnings or TRIM pipeline issues detected.")
+
+    if not smart.available:
+        verdict = "CRITICAL" if worst == "critical" else "UNAVAILABLE"
+    elif worst == "critical":
+        verdict = "CRITICAL"
+    elif worst == "warning":
+        verdict = "WARNING"
+    elif worst == "info":
+        verdict = "ATTENTION"
+    else:
+        verdict = "HEALTHY"
+    return verdict, tuple(findings)
 
 
-def _build_smart_table(smart: SmartData) -> Table:
+# =============================================================================
+# Rich Dashboard & JSON Rendering
+# =============================================================================
+def _draw_layout_bar(
+    layout: DiskLayout,
+    dirty_ratio: float | None,
+    *,
+    discard_executed: bool,
+    bar_width: int,
+) -> tuple[str, list[str]]:
+    cells: list[str] = ["[dim grey]─[/]"] * bar_width
+    occupied: list[bool] = [False] * bar_width
+    total = layout.total_sectors
+    used_fs_legend: dict[str, str] = {}
+    used_states: set[str] = set()
+
+    def scale(start: int, end: int) -> tuple[int, int]:
+        s = max(0, min(bar_width - 1, int((start / total) * bar_width)))
+        e = max(s, min(bar_width - 1, int((end / total) * bar_width)))
+        return s, e
+
+    for part in layout.partitions:
+        if part.is_extended_container:
+            continue
+        s, e = scale(part.start_sector, part.end_sector)
+        color = FS_COLORS.get(part.color_key, "cyan")
+        label = part.display_fs if part.display_fs != "unknown" else "Partition"
+        used_fs_legend[label] = color
+        for idx in range(s, e + 1):
+            cells[idx] = f"[bold {color}]█[/]"
+            occupied[idx] = True
+
+    for gap in layout.unallocated_gaps:
+        s, e = scale(gap[0], gap[1])
+        free_indices = [i for i in range(s, e + 1) if not occupied[i]]
+        if not free_indices:
+            # Preserve at least one visible cell for small gaps when adjacent to a multi-cell partition.
+            free_indices = [e]
+        if discard_executed:
+            used_states.add("discarded")
+            for idx in free_indices:
+                cells[idx] = "[bold bright_green]▒[/]"
+        elif dirty_ratio is None:
+            used_states.add("unsampled")
+            for idx in free_indices:
+                cells[idx] = "[dim]░[/]"
+        else:
+            dirty_n = max(1, round(len(free_indices) * dirty_ratio)) if dirty_ratio > 0.0 else 0
+            for pos, idx in enumerate(free_indices):
+                if pos < dirty_n:
+                    cells[idx] = "[bold yellow]░[/]"
+                    used_states.add("dirty")
+                else:
+                    cells[idx] = "[bold green]▒[/]"
+                    used_states.add("clean")
+
+    legend_parts = [f"[bold {col}]█[/] {escape(lbl)}" for lbl, col in used_fs_legend.items()]
+    if "discarded" in used_states:
+        legend_parts.append("[bold bright_green]▒[/] Discarded Free Space")
+    if "dirty" in used_states:
+        legend_parts.append("[bold yellow]░[/] Nonzero/Non-FF Samples")
+    if "clean" in used_states:
+        legend_parts.append("[bold green]▒[/] Zero/FF Samples")
+    if "unsampled" in used_states:
+        legend_parts.append("[dim]░[/] Unallocated (Unsampled)")
+    if any(c == "[dim grey]─[/]" for c in cells):
+        legend_parts.append("[dim grey]─[/] Alignment/Metadata")
+    return "".join(cells), legend_parts
+
+
+def _build_health_table(smart: SmartReport, drive: DriveInfo) -> Table:
     table = Table.grid(padding=(0, 2))
-    table.add_column("Key", style="dim", width=23)
-    table.add_column("Value", style="bold")
-    for label, key in [("Model:", "model"), ("Serial:", "serial"), ("Firmware:", "firmware"),
-                       ("Interface:", "interface"), ("Flash Type:", "flash_type")]:
-        table.add_row(label, Text(str(smart.get(key, "Unknown"))))
-    table.add_row("SMART / Endurance:", _health_text(smart))
-    for label, key, suffix in [("Temperature:", "temp", " °C"), ("Host Writes:", "tbw_written", " TB"),
-                               ("Power On Hours:", "power_on_hours", " h"), ("Unsafe Shutdowns:", "unsafe_shutdowns", ""),
-                               ("Media Error Counters:", "media_errors", ""),
-                               ("NVMe Critical Warning:", "critical_warning", ""), ("smartctl Status Bitmask:", "smartctl_status", "")]:
-        value = smart.get(key)
-        table.add_row(label, "Unknown" if value is None else f"{value:,}{suffix}")
+    table.add_column("Metric", style="dim", width=20)
+    table.add_column("Value")
+
+    if not smart.available:
+        table.add_row("SMART Status:", f"[yellow]{escape(smart.unavailable_reason)}[/]")
+        table.add_row("Media Type:", escape(smart.flash_type))
+        return table
+
+    if smart.health_passed is True:
+        status_str = "[bold green]PASSED[/]"
+    elif smart.health_passed is False:
+        status_str = "[bold red]FAILED[/]"
+    else:
+        status_str = "[yellow]Unknown[/]"
+    table.add_row("SMART Overall:", status_str)
+
+    if smart.percentage_used is not None:
+        table.add_row("Endurance / Wear:", _format_endurance_bar(smart.percentage_used))
+    elif not drive.rotational:
+        table.add_row("Endurance / Wear:", "[dim]Not reported by firmware[/]")
+
+    if smart.available_spare is not None:
+        thresh = f" (threshold {smart.available_spare_thresh}%)" if smart.available_spare_thresh is not None else ""
+        color = "red" if smart.available_spare_thresh is not None and smart.available_spare <= smart.available_spare_thresh else "green"
+        table.add_row("Available Spare:", f"[{color}]{smart.available_spare}%{thresh}[/]")
+
+    if smart.emmc_eol:
+        table.add_row("eMMC EOL State:", escape(smart.emmc_eol))
+
+    if smart.temp_c is not None:
+        warn_t = smart.temp_warn_c or (50 if drive.rotational else 70)
+        crit_t = smart.temp_crit_c or (60 if drive.rotational else 80)
+        t_col = "bold red" if smart.temp_c >= crit_t else "bold yellow" if smart.temp_c >= warn_t else "bold green"
+        table.add_row("Temperature:", f"[{t_col}]{smart.temp_c} °C[/]")
+
+    if smart.tb_written is not None or smart.tb_read is not None:
+        w_str = f"{smart.tb_written:,.2f} TB written" if smart.tb_written is not None else "write N/A"
+        r_str = f" / {smart.tb_read:,.2f} TB read" if smart.tb_read is not None else ""
+        table.add_row("Lifetime I/O:", f"[bold]{w_str}{r_str}[/]")
+
+    if smart.power_on_hours is not None:
+        cyc = f" ({smart.power_cycles:,} cycles)" if smart.power_cycles is not None else ""
+        table.add_row("Power-On Time:", f"{_format_hours(smart.power_on_hours)}{cyc}")
+
+    if smart.unsafe_shutdowns is not None:
+        table.add_row("Unsafe Shutdowns:", f"{smart.unsafe_shutdowns:,}")
+
+    # Granular error summary so zero-error drives stay clean and faults stand out.
+    err_parts: list[str] = []
+    if (smart.pending_sectors or 0) > 0:
+        err_parts.append(f"[bold red]{smart.pending_sectors:,} pending[/]")
+    if (smart.uncorrectable_sectors or 0) > 0:
+        err_parts.append(f"[bold red]{smart.uncorrectable_sectors:,} uncorrectable[/]")
+    if (smart.media_errors or 0) > 0:
+        err_parts.append(f"[bold yellow]{smart.media_errors:,} media[/]")
+    if (smart.reallocated_sectors or 0) > 0:
+        err_parts.append(f"[yellow]{smart.reallocated_sectors:,} reallocated[/]")
+    if (smart.crc_errors or 0) > 0:
+        err_parts.append(f"[yellow]{smart.crc_errors:,} cable CRC[/]")
+    if err_parts:
+        table.add_row("Errors / Sectors:", ", ".join(err_parts))
+    else:
+        table.add_row("Errors / Sectors:", "[green]0 media / sector errors[/]")
+
+    table.add_row("Flash / Media:", escape(smart.flash_type))
     return table
 
 
-def _build_space_table(layout: DiskLayout, scan_ratio: float | None, is_cleared: bool = False) -> Table:
+def _build_space_table(
+    drive: DriveInfo,
+    layout: DiskLayout | None,
+    scan_ratio: float | None,
+    discard_executed: bool,
+) -> Table:
     table = Table.grid(padding=(0, 2))
-    table.add_column("Key", style="dim", width=29)
-    table.add_column("Value", style="bold")
-    free = sum(end - start + 1 for start, end in layout.unallocated_gaps)
-    for label, sectors in [("Disk Capacity:", layout.total_sectors), ("Unallocated Extents (≥1 MiB):", free)]:
-        table.add_row(label, f"{sectors * layout.sector_size / (1 << 30):.2f} GiB ({sectors:,} sectors)")
-    table.add_row("Partition Table:", layout.label)
-    table.add_row("Unallocated Ratio:", "Unknown" if layout.label == "none" else f"{free / layout.total_sectors * 100:.2f}%")
-    table.add_row("Discard Result:", "[green]Planned extents completed[/]" if is_cleared else "Not executed / not completed")
-    table.add_row("Sampled Nonzero / Non-FF:", "Unknown / not sampled" if scan_ratio is None else f"{scan_ratio:.2%} of sampled blocks")
-    table.add_row("Controller FTL / WAF:", "Not measurable from sector content")
+    table.add_column("Metric", style="dim", width=23)
+    table.add_column("Value")
+
+    table.add_row("Capacity:", f"[bold]{_format_bytes(drive.size_bytes)}[/] ({drive.sector_size} B logical)")
+    if layout is None:
+        table.add_row("Partition Table:", "[red]Unreadable[/]")
+        return table
+
+    free_sectors = sum(e - s + 1 for s, e in layout.unallocated_gaps)
+    free_bytes = free_sectors * layout.sector_size
+    free_pct = (free_sectors / layout.total_sectors * 100) if layout.total_sectors else 0.0
+
+    table.add_row("Partition Table:", f"[bold]{escape(layout.label.upper())}[/] ({sum(1 for p in layout.partitions if not p.is_extended_container)} partition(s))")
+    if layout.label == "none":
+        table.add_row("Unallocated Extents:", "[dim]Unknown (no partition table)[/]")
+    else:
+        table.add_row("Unallocated (>=1 MiB):", f"[bold]{_format_bytes(free_bytes)}[/] ({free_pct:.2f}% · {len(layout.unallocated_gaps)} gap(s))")
+
+    if drive.rotational:
+        table.add_row("Hardware TRIM/Discard:", "[dim]N/A (Rotational HDD)[/]")
+    elif drive.discard_max_bytes > 0:
+        table.add_row(
+            "Hardware TRIM/Discard:",
+            f"[green]Supported[/] (gran {_format_bytes(drive.discard_granularity)} · max {_format_bytes(drive.discard_max_bytes)})",
+        )
+    else:
+        table.add_row("Hardware TRIM/Discard:", "[yellow]Unsupported (discard_max_bytes = 0)[/]")
+
+    if discard_executed:
+        table.add_row("Gap Discard Status:", "[bold green]Completed (4 MiB margins preserved)[/]")
+    elif scan_ratio is not None:
+        color = "green" if scan_ratio == 0.0 else "yellow"
+        table.add_row("Unallocated Sample:", f"[{color}]{scan_ratio:.1%} nonzero/non-FF blocks[/]")
+    else:
+        table.add_row("Unallocated Sample:", "[dim]Not sampled (pass --scan)[/]")
+
+    table.add_row("Controller FTL / WAF:", "[dim]Internal to controller (not readable from LBAs)[/]")
     return table
 
 
-def _build_partition_table(layout: DiskLayout, is_mock: bool = False) -> Table:
-    hdd = is_rotational(layout.device, is_mock=is_mock)
+def _build_partition_table(layout: DiskLayout, width: int) -> Table | None:
+    visible = [p for p in layout.partitions if not p.is_extended_container]
+    if not visible:
+        return None
     table = Table(
-        title="Partition Discard & Encryption Configuration",
+        title="Partitions, Encryption & TRIM Pipeline",
         header_style="bold cyan",
         border_style="dim",
-        show_lines=False,
         expand=True,
-        width=PANEL_WIDTH,
+        width=width,
     )
-    for col, st, rt, ju in [
-        ("Partition", "bold green", 1, "left"),
-        ("Type", "blue", 1, "left"),
-        ("Mountpoint", "white", 2, "left"),
-        ("Encrypted?", "magenta", 1, "center"),
-        ("Crypto Discard Passthrough", "yellow", 2, "center"),
-        ("FS Mount Discard Flag", "cyan", 2, "center"),
-    ]:
-        table.add_column(col, style=st, ratio=rt, justify=ju)
+    table.add_column("Partition", style="bold green", ratio=1)
+    table.add_column("Size", justify="right", style="white", ratio=1)
+    table.add_column("Filesystem", style="blue", ratio=2)
+    table.add_column("Mountpoint", style="white", ratio=2)
+    table.add_column("Encryption", justify="center", ratio=1)
+    table.add_column("TRIM Pipeline Status", justify="center", ratio=2)
 
-    for p in layout.partitions:
-        crypt = p.resolved_crypto_type
-        if crypt == "LUKS":
-            enc_str = "[bold magenta]LUKS[/]"
-        elif crypt == "BitLocker":
-            enc_str = "[bold magenta]BitLocker[/]"
-        elif crypt:
-            enc_str = f"[bold magenta]{crypt}[/]"
+    for p in visible:
+        size_str = _format_bytes(p.size_sectors * layout.sector_size)
+        if p.is_encrypted:
+            enc_str = f"[bold magenta]{escape(p.crypto_type)}[/]" + (
+                " [green](discard on)[/]" if p.allow_discards
+                else " [dim](locked)[/]" if not p.crypt_mapped
+                else " [yellow](blocked)[/]"
+            )
         else:
-            enc_str = "No"
+            enc_str = "[dim]None[/]"
 
-        if hdd:
-            crypto_pt = "[dim]N/A (Rotational Media)[/]"
-            fs_discard = "[dim]N/A (Rotational Media)[/]"
-        else:
-            if p.is_encrypted:
-                crypto_pt = "[bold green]Available on all active crypt maps[/]" if p.allow_discards else "[bold yellow]Unavailable / blocked[/]"
-            else:
-                crypto_pt = "[dim]N/A (No Encryption)[/]"
-
-            if p.mountpoint in ("unmounted", "[SWAP]"):
-                fs_discard = "[dim]N/A (Unmounted/Swap)[/]"
-            elif p.discard_mounted:
-                fs_discard = "[bold green]Active on a mounted descendant[/]"
-            else:
-                fs_discard = "[bold yellow]Inactive (No discard flag)[/]"
-
-        table.add_row(Text(p.name), Text(p.fs_type), Text(p.mountpoint), enc_str, crypto_pt, fs_discard)
+        t_style = "bold green" if p.trim_state == "ok" else "bold yellow" if p.trim_state == "warn" else "dim"
+        table.add_row(
+            Text(p.name), size_str, Text(p.display_fs), Text(p.display_mountpoint),
+            enc_str, f"[{t_style}]{escape(p.trim_status)}[/]",
+        )
     return table
 
 
-def render_drive_diagnostics(layout: DiskLayout, smart: SmartData, scan_ratio: float | None, dry_run: bool = False, exec_discard: bool = False, is_mock: bool = False) -> None:
-    hdd = is_rotational(layout.device, is_mock=is_mock)
-    health_str = _health_text(smart)
+def render_host_banner(host: HostTelemetry, drive_count: int, *, is_mock: bool = False) -> None:
+    width = _panel_width()
+    trim_col = "bold green" if host.fstrim_active else "bold yellow"
+    mode_tag = "  |  [bold green]MOCK DEMO MODE[/]" if is_mock else ""
+    line = (
+        f"[bold cyan]DUSKY DRIVE HEALTH v{VERSION}[/]  |  "
+        f"Kernel: [bold bright_blue]{escape(host.kernel)}[/]  |  "
+        f"fstrim.timer: [{trim_col}]{escape(host.fstrim_timer)}[/]  |  "
+        f"Drives: [bold]{drive_count}[/]{mode_tag}"
+    )
+    console.print(Panel(Align.center(Text.from_markup(line)), border_style="cyan", width=width))
 
-    sys_tel = query_system_telemetry(layout.device, is_mock=is_mock, is_nvme=(smart.get("interface", "NVMe") == "NVMe"))
-    sys_table = Table.grid(padding=(0, 2))
-    sys_table.add_column("Key", style="dim", width=30)
-    sys_table.add_column("Value", style="bold")
-    drv = sys_tel.get("storage_driver", "N/A")
-    for k, v in [("Arch Linux Kernel Version:", f"[bold bright_blue]{sys_tel.get('kernel', 'N/A')}[/]"), ("Systemd TRIM Service Timer:", f"[bold green]{sys_tel.get('fstrim_timer', 'N/A')}[/]" if "Active" in sys_tel.get("fstrim_timer", "") else f"[bold yellow]{sys_tel.get('fstrim_timer', 'N/A')}[/]"), ("Device Discard Granularity:", sys_tel.get("discard_granularity", "N/A")), ("Device Max Discard Block Size:", sys_tel.get("discard_max_bytes", "N/A")), ("Active Storage Driver:", f"[bold green]{drv}[/]" if "Active" in drv else drv)]:
-        sys_table.add_row(k, v)
 
-    sys_panel = Panel(sys_table, title="[bold white]Host OS & Storage Queue Telemetry[/]", border_style="dim", width=PANEL_WIDTH)
-    legend = "[bold cyan]█[/] Ext4/Btrfs    [bold bright_magenta]█[/] LUKS Map    [bold bright_red]█[/] Swap    [bold yellow]░[/] Nonzero/Non-FF Samples    [bold green]▒[/] Zero/FF Samples    [dim grey]─[/] Slack    [dim]░[/] Unknown / unsampled"
+def render_drive_report(report: DriveReport, *, dry_run: bool = False) -> None:
+    width = _panel_width()
+    drive, layout, smart = report.drive, report.layout, report.smart
+    badge_style, border_style = VERDICT_STYLE.get(report.verdict, ("bold white", "white"))
 
-    visual_ratio = None if exec_discard or hdd else scan_ratio
-
-    group = Group(
-        Text.from_markup(f"\n[bold white]DEVICE TELEMETRY DASHBOARD FOR {layout.device}[/]\n{escape(str(smart.get('model', 'N/A')))}  |  Serial: {escape(str(smart.get('serial', 'N/A')))}  |  Health: {health_str}\n"),
-        Columns([
-            Panel(_build_smart_table(smart), title="[bold white]S.M.A.R.T. Hardware Health[/]", border_style="dim", width=int(PANEL_WIDTH * 0.41)),
-            Panel(_build_space_table(layout, scan_ratio, is_cleared=exec_discard), title="[bold white]Unallocated Space & Sampling[/]", border_style="dim", width=int(PANEL_WIDTH * 0.58))
-        ]),
-        sys_panel,
-        Text.from_markup(f"\n[bold white]Physical Disk Sector Map Layout:[/]\n{draw_layout_bar(layout, visual_ratio)}\n[dim]{legend}[/]\n")
+    link_part = f"  |  Link: {escape(drive.pcie_link)}" if drive.pcie_link else ""
+    rm_part = "  |  [yellow]Removable[/]" if drive.removable else ""
+    header = Text.from_markup(
+        f"[bold white]{escape(drive.device)}[/] — {escape(smart.model)}   "
+        f"[{badge_style}][ {report.verdict} ][/]\n"
+        f"[dim]Serial: {escape(smart.serial)}  |  FW: {escape(smart.firmware)}  |  "
+        f"Interface: {escape(smart.interface)}  |  Driver: {escape(drive.storage_driver)}{link_part}{rm_part}[/]"
     )
 
-    border = "green" if exec_discard or (hdd and scan_ratio is None) else ("cyan" if scan_ratio is None else "green" if scan_ratio == 0.0 else "yellow")
-    console.print(Panel(Align.center(group), border_style=border, width=PANEL_WIDTH))
-    console.print(_build_partition_table(layout, is_mock=is_mock))
+    health_panel = Panel(_build_health_table(smart, drive), title="[bold white]Health & Endurance[/]", border_style="dim")
+    space_panel = Panel(_build_space_table(drive, layout, report.scan_ratio, report.discard_executed), title="[bold white]Space & Discard Readiness[/]", border_style="dim")
 
-    if scan_ratio is not None:
-        console.print("[dim]Samples describe readable content only. Zero/FF bytes do not prove deallocation; nonzero bytes do not prove an active FTL mapping.[/]")
+    sections: list[Any] = [header]
+    if width >= 110:
+        sections.append(Columns([health_panel, space_panel], equal=True, expand=True))
+    else:
+        sections.extend([health_panel, space_panel])
+
+    if layout is not None:
+        bar_w = max(32, min(92, width - 12))
+        visual_ratio = None if drive.rotational else report.scan_ratio
+        bar, legend = _draw_layout_bar(layout, visual_ratio, discard_executed=report.discard_executed, bar_width=bar_w)
+        sections.append(Text.from_markup(
+            f"\n[bold white]Physical Disk Map:[/]\n{bar}\n[dim]{'   '.join(legend)}[/]"
+        ))
+
+    console.print(Panel(Group(*sections), border_style=border_style, width=width))
+
+    if layout is not None:
+        if part_table := _build_partition_table(layout, width):
+            console.print(part_table)
+
+    # Actionable findings panel
+    if report.findings:
+        sev_icon = {
+            "critical": "[bold red][CRITICAL][/]",
+            "warning": "[bold yellow][WARNING][/]",
+            "info": "[bold cyan][INFO][/]",
+            "ok": "[bold green][OK][/]",
+        }
+        finding_lines: list[str] = []
+        for f in report.findings:
+            line = f"{sev_icon.get(f.severity, '[INFO]')} {escape(f.message)}"
+            if f.action:
+                line += f"\n           [dim]Next step: {escape(f.action)}[/]"
+            finding_lines.append(line)
+        console.print(Panel(
+            "\n".join(finding_lines),
+            title="[bold white]Assessment & Recommended Actions[/]",
+            border_style=border_style if report.verdict in ("CRITICAL", "WARNING") else "dim",
+            width=width,
+        ))
+
     if dry_run:
-        commands = _build_discard_commands(layout, force=True, is_mock=is_mock)
-        console.print(Panel(Text("\n".join(commands) or "No supported, aligned free extents to discard."),
-                            title="Discard plan (dry run)", width=PANEL_WIDTH))
-    if is_mock and exec_discard:
-        console.print("[green]MOCK: planned extents completed; no device commands executed.[/]")
+        body = "\n".join(report.discard_commands) if report.discard_commands else "No supported, aligned free extents (>= 4 MiB margin) to discard."
+        console.print(Panel(Text(body), title="[bold cyan]Discard Plan (Dry Run — No Writes Performed)[/]", border_style="cyan", width=width))
 
 
-def render_glossary_panel() -> None:
-    table = Table.grid(padding=(0, 2))
-    table.add_column("Term", style="bold cyan", width=25)
-    table.add_column("Explanation", style="white")
-    for k, v in [
-        ("Write Amplification (WAF):", "Ratio of physical data programmed to flash vs logical data written by the host. WAF 1.0 is optimal."),
-        ("SMART Percentage Used:", "Firmware estimate of endurance consumed; this is not an overall health percentage."),
-        ("LUKS Discard Passthrough:", "Encryption layers block block-deallocation by default. `allow_discards` permits TRIM to pass to the controller."),
-        ("FS Mount Discard Flag:", "Mount options `discard` or `discard=async` request block deallocation; asynchronous discard batches requests."),
-        ("Sector Samples:", "Readable bytes cannot establish controller allocation, write amplification, or remaining lifespan.")
-    ]:
-        table.add_row(k, v)
-    console.print(Panel(table, title="[bold white]Diagnostic Guide & Parameter Explanations[/]", border_style="dim", width=PANEL_WIDTH))
+def render_summary_table(reports: list[DriveReport]) -> None:
+    width = _panel_width()
+    table = Table(title="Drive Health Summary", header_style="bold cyan", expand=True, width=width)
+    for col in ("Device", "Type", "Verdict", "Temp", "Wear Used", "Unallocated", "Action / Status"):
+        table.add_column(col)
 
+    for r in reports:
+        badge_style, _ = VERDICT_STYLE.get(r.verdict, ("white", "white"))
+        temp_s = f"{r.smart.temp_c} °C" if r.smart.temp_c is not None else "N/A"
+        wear_s = f"{r.smart.percentage_used}%" if r.smart.percentage_used is not None else "N/A"
+        if r.layout and r.layout.label != "none" and r.layout.total_sectors > 0:
+            free_pct = sum(e - s + 1 for s, e in r.layout.unallocated_gaps) / r.layout.total_sectors * 100
+            unalloc_s = f"{free_pct:.1f}%"
+        else:
+            unalloc_s = "N/A"
 
-def render_summary_table(summary_data: list[dict[str, Any]]) -> None:
-    table = Table(title="Dusky Drive Health Summary", expand=True, width=PANEL_WIDTH)
-    for column in ("Device", "Interface", "SMART / Endurance", "Unallocated %", "Sample Content", "Discard"):
-        table.add_column(column)
-    for data in summary_data:
-        sample = data.get("dirty_ratio")
-        table.add_row(Text(data["device"]), Text(data["interface"]), _health_text(data["smart"]),
-                      "Unknown" if data["op"] is None else f"{data['op']:.2f}%", "Unknown / not scanned" if sample is None else f"{sample:.1%} nonzero/non-FF",
-                      "Planned extents completed" if data.get("cleared") else "Not completed / not requested")
+        if r.discard_executed:
+            status_s = "[green]Discarded[/]"
+        elif r.findings and r.findings[0].severity in ("critical", "warning"):
+            status_s = escape(r.findings[0].message)
+        elif r.scan_ratio is not None:
+            status_s = f"Sampled: {r.scan_ratio:.0%} nonzero"
+        else:
+            status_s = "[green]Healthy[/]" if r.verdict == "HEALTHY" else "[dim]OK[/]"
+
+        table.add_row(
+            Text(r.drive.device),
+            Text(r.drive.media_label),
+            f"[{badge_style}]{r.verdict}[/]",
+            temp_s, wear_s, unalloc_s, status_s,
+        )
     console.print(table)
 
 
-def interactive_menu() -> int:
+def render_glossary() -> None:
+    width = _panel_width()
+    table = Table.grid(padding=(0, 2))
+    table.add_column("Concept", style="bold cyan", width=24)
+    table.add_column("Plain-Language Meaning")
+    for term, desc in (
+        ("Endurance / Wear Used:", "Firmware estimate of rated TBW consumed. 0–50% is light wear; >100% means rated spec is exceeded, not sudden failure."),
+        ("Available Spare:", "Percentage of spare NAND blocks left to replace worn cells. Dropping to the threshold triggers a critical warning."),
+        ("Periodic vs Mount TRIM:", "Arch recommends weekly `fstrim.timer` over continuous `discard` mounts for ext4/xfs; Btrfs defaults to `discard=async`."),
+        ("LUKS Discard Passthrough:", "dm-crypt blocks TRIM by default unless `discard` is enabled in crypttab/kernel options."),
+        ("Pending vs CRC Errors:", "Pending sectors mean unread/failing media (back up now). UDMA CRC errors almost always indicate a loose/bad SATA cable."),
+        ("Unallocated Sampling:", "Readable zero/0xFF bytes do not prove FTL deallocation; nonzero bytes do not prove active controller mapping."),
+    ):
+        table.add_row(term, desc)
+    console.print(Panel(table, title="[bold white]Quick Diagnostic Glossary[/]", border_style="dim", width=width))
+
+
+def emit_json(host: HostTelemetry, reports: list[DriveReport]) -> None:
+    payload = {
+        "version": VERSION,
+        "host": {
+            "kernel": host.kernel,
+            "fstrim_timer": host.fstrim_timer,
+            "fstrim_active": host.fstrim_active,
+        },
+        "drives": [asdict(r) for r in reports],
+    }
+    sys.stdout.write(json.dumps(payload, indent=2) + "\n")
+
+
+# =============================================================================
+# Mock Profiles (Self-Contained Demo Covering All UI States)
+# =============================================================================
+def _build_mock_data(*, dry_run: bool, exec_discard: bool) -> tuple[HostTelemetry, list[DriveReport]]:
+    host = HostTelemetry(kernel="7.4.0-arch1-1 (mock)", fstrim_timer="active", fstrim_active=True, mount_discards={})
+    specs = [
+        (
+            DriveInfo("/dev/nvme0n1", "nvme0n1", "Samsung SSD 990 PRO 2TB", "S73WNU0X123456A", 2000398934016, False, "NVMe", False, 512, 4096, 2 << 40, "nvme", "PCIe 4.0 x4", False, "/, /home"),
+            DiskLayout("/dev/nvme0n1", 3907029168, 512, "gpt", (
+                PartitionInfo("nvme0n1p1", 2048, 2099199, 2097152, "vfat", "", ("/boot",), "", False, False, 4096, "", False, "Active (fstrim.timer)", "ok"),
+                PartitionInfo("nvme0n1p2", 2099200, 3516326251, 3514227052, "crypto_LUKS", "btrfs", ("/", "/home", "/var/log", "/.snapshots"), "LUKS", True, True, 4096, "discard=async", False, "Active (discard=async)", "ok"),
+            ), ((3516326252, 3907029134),), 4096, 2 << 40),
+            SmartReport("/dev/nvme0n1", "NVMe", "Samsung SSD 990 PRO 2TB", "S73WNU0X123456A", "4B2QJXD7", "Solid-State Flash", True, "", True, None, 0, (), 38, None, None, 6, 100, 10, 42.3, 61.8, 3120, 412, 18, None, None, None, None, 0, 0),
+            0.0,
+        ),
+        (
+            DriveInfo("/dev/nvme1n1", "nvme1n1", "INTEL SSDPEKNU512GZ (670p QLC)", "PHPN12345678512D", 512110190592, False, "NVMe", False, 512, 512, 2 << 40, "nvme", "PCIe 3.0 x2 (max PCIe 3.0 x4)", True, "/mnt/games"),
+            DiskLayout("/dev/nvme1n1", 1000215216, 512, "gpt", (
+                PartitionInfo("nvme1n1p1", 2048, 600000000, 599997953, "ext4", "", ("/mnt/games",), "", False, False, 512, "", False, "Active (fstrim.timer)", "ok"),
+            ), ((600000001, 1000215182),), 512, 2 << 40),
+            SmartReport("/dev/nvme1n1", "NVMe", "INTEL SSDPEKNU512GZ (670p QLC)", "PHPN12345678512D", "CO20100F", "QLC (model inference)", True, "", True, None, 0, (), 44, None, None, 64, 96, 10, 118.4, 95.1, 18420, 920, 140, None, None, None, None, 0, 0),
+            0.42,
+        ),
+        (
+            DriveInfo("/dev/sda", "sda", "Samsung SSD 870 QVO 2TB", "S5XANGB1234567W", 2000398934016, False, "SATA", False, 512, 512, 2 << 30, "ahci", None, False, "/mnt/vault"),
+            DiskLayout("/dev/sda", 3907029168, 512, "gpt", (
+                PartitionInfo("sda1", 2048, 3700000000, 3699997953, "crypto_LUKS", "ext4", ("/mnt/vault",), "LUKS", True, False, 0, "", False, "Blocked at LUKS layer", "warn"),
+            ), ((3700000001, 3907029134),), 512, 2 << 30),
+            SmartReport("/dev/sda", "ATA", "Samsung SSD 870 QVO 2TB", "S5XANGB1234567W", "SVQ02B6Q", "QLC (model inference)", True, "", True, 0, None, (), 37, None, None, 22, None, None, 158.7, 94.2, 9120, 305, 19, 0, 0, 0, 7, None, None),
+            0.35,
+        ),
+        (
+            DriveInfo("/dev/sdb", "sdb", "WDC WD40EFPX-68C6CN0", "WD-WX42D1234567", 4000787030016, True, "SATA", False, 512, 0, 0, "ahci", None, False, "/mnt/archive"),
+            DiskLayout("/dev/sdb", 7814037168, 512, "gpt", (
+                PartitionInfo("sdb1", 2048, 7814035455, 7814033408, "xfs", "", ("/mnt/archive",), "", False, False, 0, "", False, "N/A (HDD)", "neutral"),
+            ), (), 0, 0),
+            SmartReport("/dev/sdb", "ATA (HDD)", "WDC WD40EFPX-68C6CN0", "WD-WX42D1234567", "81.00A81", "Magnetic Platter (HDD)", True, "", True, 0, None, (), 34, None, None, None, None, None, None, None, 14210, 188, 6, 0, 0, 0, 0, None, None),
+            None,
+        ),
+    ]
+
+    reports: list[DriveReport] = []
+    for drive, layout, smart, ratio in specs:
+        cmds = format_discard_commands(plan_discards(layout, drive, force=True), include_sudo=True) if dry_run else ()
+        did_discard = exec_discard and not drive.rotational and bool(layout.unallocated_gaps)
+        verdict, findings = evaluate_drive(drive, layout, smart, host, ratio, did_discard)
+        reports.append(DriveReport(drive, layout, smart, ratio, did_discard, cmds, findings, verdict))
+    return host, reports
+
+
+# =============================================================================
+# Interactive Menu, Privilege Elevation & Main Entrypoint
+# =============================================================================
+def _interactive_session() -> list[str] | None:
+    """Guide interactive terminal users through drive & action selection before sudo."""
+    drives = discover_drives(include_removable=True)
     console.print(Align.center(Panel(
-        "[bold cyan]INTERACTIVE MODE SELECTOR[/]\n"
-        "[dim]Dusky Drive Health Diagnostics Selector[/]",
-        border_style="cyan",
-        expand=False
+        f"[bold cyan]DUSKY DRIVE HEALTH v{VERSION}[/]\n[dim]Interactive Storage Diagnostics & Safe Discard Tool[/]",
+        border_style="cyan", expand=False,
     )))
 
-    table = Table(box=None, expand=False)
-    table.add_column("Option", style="bold green", justify="right")
-    table.add_column("Description", style="white")
-    table.add_row("[1]", "Standard Diagnostics (SMART & Layouts)")
-    table.add_row("[2]", "Sample Unallocated Sector Content")
-    table.add_row("[3]", "Simulate Discards (Dry-run boundary logic)")
-    table.add_row("[4]", "Sample and Discard Unallocated Space (Skip if samples are zero/FF)")
-    table.add_row("[5]", "Exit")
+    if not drives:
+        err_console.print("[bold red][!] No physical disks detected on this host.[/]")
+        return None
 
-    console.print(Align.center(table))
+    tbl = Table(title="Detected Drives", header_style="bold cyan", border_style="dim")
+    tbl.add_column("#", justify="right", style="bold green")
+    tbl.add_column("Device", style="bold")
+    tbl.add_column("Model")
+    tbl.add_column("Size", justify="right")
+    tbl.add_column("Type")
+    tbl.add_column("Mounts")
+    for idx, d in enumerate(drives, 1):
+        rm_tag = " [yellow](USB/Removable)[/]" if d.removable else ""
+        tbl.add_row(str(idx), d.device, escape(d.model), _format_bytes(d.size_bytes), f"{d.media_label}{rm_tag}", escape(d.mount_summary))
+    console.print(Align.center(tbl))
+
+    selected_flags: list[str] = []
+    while True:
+        try:
+            raw = console.input(
+                "\n[bold yellow]Select drive[/] [dim](a = all internal, 1-"
+                f"{len(drives)} = specific drive, q = quit)[/] [bold][a][/]: "
+            ).strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            return None
+        if raw in ("q", "quit"):
+            return None
+        if raw in ("", "a", "all"):
+            selected_flags = ["--all"]
+            break
+        if raw.isdecimal() and 1 <= int(raw) <= len(drives):
+            selected_flags = ["--device", drives[int(raw) - 1].device]
+            break
+        console.print("[red]Enter 'a', a listed drive number, or 'q'.[/]")
+
+    menu = Table(box=None, expand=False)
+    menu.add_column("Option", style="bold green", justify="right")
+    menu.add_column("Action")
+    menu.add_row("[1]", "Health & TRIM Diagnostics (read-only)")
+    menu.add_row("[2]", "Health Diagnostics + Sample Unallocated Sectors (read-only)")
+    menu.add_row("[3]", "Preview Unallocated Discard Plan (dry-run, no writes)")
+    menu.add_row("[4]", "Discard Unallocated Space [yellow](live blkdiscard — asks confirmation)[/]")
+    menu.add_row("[5]", "Exit")
     console.print()
+    console.print(Align.center(menu))
 
     while True:
         try:
-            choice = console.input("[bold yellow]Enter choice (1-5): [/]").strip()
-            if choice in {"1", "2", "3", "4", "5"}:
-                return int(choice)
-            console.print("[red]Invalid selection. Please enter 1, 2, 3, 4, or 5.[/]")
+            choice = console.input("\n[bold yellow]Choose action (1-5)[/] [bold][1][/]: ").strip() or "1"
         except (KeyboardInterrupt, EOFError):
-            console.print("\n[yellow]Interrupted. Exiting.[/]")
-            return 5
+            return None
+        if choice == "5":
+            return None
+        if choice == "1":
+            return selected_flags
+        if choice == "2":
+            return [*selected_flags, "--scan"]
+        if choice == "3":
+            return [*selected_flags, "--dry-run-discard"]
+        if choice == "4":
+            return [*selected_flags, "--execute-discard"]
+        console.print("[red]Enter 1, 2, 3, 4, or 5.[/]")
 
 
-def _elevate_privileges(choice: int, args: argparse.Namespace) -> None:
+def _elevate_via_sudo(forward_args: list[str]) -> None:
     if not sys.stdin.isatty():
         probe = _run(["sudo", "-n", "true"], timeout=3.0)
         if probe is None or probe.returncode != 0:
-            console.print("[bold red][x] Error: Hardware diagnostics require root privileges, but session is non-interactive and sudo requires a password.[/]")
-            console.print(f"Please run this command directly from your interactive terminal:\n  {shlex.join(['sudo', sys.executable, *sys.argv])}\n")
+            err_console.print("[bold red][x] Root privileges required, but session is non-interactive and passwordless sudo is unavailable.[/]")
+            err_console.print(f"Run interactively:\n  {shlex.join(['sudo', sys.executable, sys.argv[0], *forward_args])}")
             sys.exit(1)
 
-    console.print("[yellow][!] Hardware diagnostics require root privileges. Auto-elevating via sudo...[/]")
-    target_args = ["sudo", "-E", sys.executable, sys.argv[0]]
-    if choice > 0:
-        target_args.extend(["--menu-executed", str(choice)])
-    if args.device:
-        target_args.extend(["--device", args.device])
-    if args.scan:
-        target_args.append("--scan")
-    if args.dry_run_discard:
-        target_args.append("--dry-run-discard")
-    if args.execute_discard:
-        target_args.append("--execute-discard")
+    err_console.print("[yellow][!] Elevating privileges via sudo for raw hardware telemetry...[/]")
     try:
-        os.execvp("sudo", target_args)
-    except OSError as e:
-        console.print(f"[bold red][x] Privilege auto-elevation failed: {e}[/]")
+        os.execvp("sudo", ["sudo", sys.executable, sys.argv[0], *forward_args])
+    except OSError as err:
+        err_console.print(f"[bold red][x] Privilege elevation failed: {err}[/]")
         sys.exit(1)
 
 
-# =============================================================================
-# Main
-# =============================================================================
+def _inspect_single_drive(
+    drive: DriveInfo,
+    host: HostTelemetry,
+    *,
+    run_scan: bool,
+    dry_run: bool,
+) -> tuple[DriveInfo, DiskLayout | None, SmartReport, float | None, tuple[str, ...], bool]:
+    """Perform all read-only per-drive work (thread-safe for parallel execution)."""
+    failed = False
+    layout = parse_partition_table(drive, host)
+    if layout is None:
+        failed = True
+
+    smart = query_smart_telemetry(drive)
+    if not smart.available and drive.transport != "VirtIO":
+        failed = True
+
+    scan_ratio: float | None = None
+    if run_scan and layout and not drive.rotational and layout.unallocated_gaps:
+        scan_ratio = scan_unallocated_regions(drive.device, layout.unallocated_gaps, layout.sector_size)
+        if scan_ratio is None:
+            failed = True
+
+    dry_cmds: tuple[str, ...] = ()
+    if dry_run and layout:
+        try:
+            raw_cmds = plan_discards(layout, drive, force=True)
+            dry_cmds = format_discard_commands(raw_cmds, include_sudo=(os.geteuid() != 0))
+        except ValueError as err:
+            err_console.print(f"[red]Cannot compute dry-run discard plan for {escape(drive.device)}: {escape(str(err))}[/]")
+            failed = True
+
+    return drive, layout, smart, scan_ratio, dry_cmds, failed
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Dusky Drive Health — NVMe, SATA, SAS, eMMC & HDD Diagnostics and Safe Unallocated Discard",
+        epilog=(
+            "Examples:\n"
+            "  dusky_drive_health.py                     Interactive drive & mode selector\n"
+            "  dusky_drive_health.py --all               Diagnose all internal drives\n"
+            "  dusky_drive_health.py -d /dev/nvme0n1 --scan\n"
+            "  dusky_drive_health.py -d /dev/nvme0n1 --dry-run-discard\n"
+            "  dusky_drive_health.py --mock              Offline demonstration mode"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("-v", "--version", action="version", version=f"Dusky Drive Health v{VERSION}")
+    parser.add_argument("-a", "--all", action="store_true", help="Inspect all detected internal physical drives non-interactively.")
+    parser.add_argument("-d", "--device", action="append", default=[], help="Target whole-disk device path (repeatable, e.g. -d /dev/nvme0n1).")
+    parser.add_argument("--include-removable", action="store_true", help="Include USB/removable drives in automatic discovery.")
+    parser.add_argument("--scan", action="store_true", help="Sample unallocated sector content (read-only).")
+    discard_grp = parser.add_mutually_exclusive_group()
+    discard_grp.add_argument("--dry-run-discard", action="store_true", help="Preview aligned blkdiscard commands without modifying drives.")
+    discard_grp.add_argument("--execute-discard", action="store_true", help="Discard verified unallocated extents on SSDs (prompts to confirm).")
+    parser.add_argument("-y", "--yes", action="store_true", help="Skip interactive confirmation prompt for --execute-discard.")
+    parser.add_argument("--json", action="store_true", dest="json_output", help="Emit machine-readable JSON report to stdout.")
+    parser.add_argument("--no-glossary", action="store_true", help="Omit the diagnostic glossary panel.")
+    parser.add_argument("--mock", action="store_true", help="Run offline demonstration mode with synthetic multi-drive profiles.")
+    return parser
+
+
 def main() -> None:
-    # Preserve the selected encoding, but do not crash on dashboard glyphs in ASCII logs.
     with suppress(AttributeError):
         sys.stdout.reconfigure(errors="replace")
+        sys.stderr.reconfigure(errors="replace")
 
-    parser = argparse.ArgumentParser(description="Dusky Drive Health Diagnostic Suite", epilog="Arch Linux Kernel 7.3 Multi-Interface Storage Analyzer")
-    parser.add_argument("-v", "--version", action="version", version=f"Dusky Drive Health v{VERSION}")
-    parser.add_argument("--mock", action="store_true", help="Execute in safe isolation demonstration mode with mock profiles.")
-    parser.add_argument("--scan", action="store_true", help="Perform real read-only unallocated sector scan (requires root privileges).")
-    parser.add_argument("--device", type=str, default=None, help="Path of physical drive to target (e.g. /dev/nvme0n1 or /dev/sda)")
-    discard_modes = parser.add_mutually_exclusive_group()
-    discard_modes.add_argument("--dry-run-discard", action="store_true", help="Dry run the recommended discard operations to verify bounds.")
-    discard_modes.add_argument("--execute-discard", action="store_true", help="EXECUTE active discard operations on unallocated gaps.")
-    parser.add_argument("--menu-executed", type=int, choices=range(1, 6), default=0, help=argparse.SUPPRESS)
+    parser = _build_parser()
     args = parser.parse_args()
 
-    choice = args.menu_executed
+    has_op_flags = any((
+        args.all, args.device, args.mock, args.scan,
+        args.dry_run_discard, args.execute_discard, args.json_output, args.include_removable,
+    ))
+    forwarded_argv = list(sys.argv[1:])
 
-    if choice == 5:
-        return
-
-    if len(sys.argv) == 1:
-        choice = interactive_menu()
-        if choice == 5:
-            sys.exit(0)
-
-    run_scan = args.scan or choice in (2, 4)
-    dry_run = args.dry_run_discard or choice == 3
-    exec_discard = args.execute_discard or choice == 4
-    if dry_run and exec_discard:
-        parser.error("Dry run and live discard cannot be combined")
-
-    if not args.mock and os.geteuid() != 0:
-        _elevate_privileges(choice, args)
-
-    console.print(Align.center(Panel(
-        "[bold cyan]DUSKY DRIVE HEALTH DIAGNOSTIC SUITE[/]\n"
-        "[dim]Linux Kernel 7.3+ & Python 3.15+ Modern Storage Engine Diagnostics[/]",
-        border_style="cyan",
-        expand=False
-    )))
+    if not has_op_flags:
+        if sys.stdin.isatty():
+            chosen = _interactive_session()
+            if chosen is None:
+                sys.exit(0)
+            forwarded_argv = [*forwarded_argv, *chosen]
+            args = parser.parse_args(forwarded_argv)
+        else:
+            args.all = True
+            forwarded_argv.append("--all")
 
     if args.mock:
-        console.print("[bold green][*] Mode: Safe Isolation Mock Demonstration[/]")
-        console.print("[dim]Simulating diagnostics for QLC NVMe, TLC NVMe, and SATA SSD drives...[/]\n")
-        render_drive_diagnostics(MOCK_INTEL_LAYOUT, MOCK_INTEL_SMART, scan_ratio=0.0, dry_run=dry_run, exec_discard=False, is_mock=True)
-        render_drive_diagnostics(MOCK_SAMSUNG_LAYOUT, MOCK_SAMSUNG_SMART, scan_ratio=0.0, dry_run=dry_run, exec_discard=False, is_mock=True)
-        render_drive_diagnostics(MOCK_SATA_LAYOUT, MOCK_SATA_SMART, scan_ratio=0.35, dry_run=dry_run, exec_discard=exec_discard, is_mock=True)
-        render_glossary_panel()
-        mock_summary = [
-            {"device": layout.device, "interface": smart["interface"], "smart": smart,
-             "op": sum(end - start + 1 for start, end in layout.unallocated_gaps) / layout.total_sectors * 100,
-             "dirty_ratio": ratio, "cleared": exec_discard and ratio > 0}
-            for layout, smart, ratio in (
-                (MOCK_INTEL_LAYOUT, MOCK_INTEL_SMART, 0.0),
-                (MOCK_SAMSUNG_LAYOUT, MOCK_SAMSUNG_SMART, 0.0),
-                (MOCK_SATA_LAYOUT, MOCK_SATA_SMART, 0.35),
-            )
-        ]
-        render_summary_table(mock_summary)
+        host, reports = _build_mock_data(dry_run=args.dry_run_discard, exec_discard=args.execute_discard)
+        if args.json_output:
+            emit_json(host, reports)
+        else:
+            render_host_banner(host, len(reports), is_mock=True)
+            for report in reports:
+                render_drive_report(report, dry_run=args.dry_run_discard)
+            render_summary_table(reports)
+            if not args.no_glossary:
+                render_glossary()
         sys.exit(0)
 
-    devices = []
-    if args.device:
-        try:
-            mode = os.stat(args.device).st_mode
-            if not stat.S_ISBLK(mode):
-                console.print(f"[bold red][!] Specified path is not a valid block device node: {args.device}[/]")
-                sys.exit(1)
-            device = os.path.realpath(args.device)
-            if not os.path.isdir(f"/sys/block/{os.path.basename(device)}"):
-                parser.error("--device must name a whole disk, not a partition")
-            devices = [device]
-        except OSError:
-            console.print(f"[bold red][!] Specified device path does not exist: {args.device}[/]")
-            sys.exit(1)
-    else:
-        devices = detect_ssd_devices()
+    if os.geteuid() != 0:
+        _elevate_via_sudo(forwarded_argv)
 
-    if not devices:
-        console.print(f"[bold red][!] No physical NVMe/SATA/SCSI drives detected on this host.[/]")
+    # Resolve target drives
+    drives: list[DriveInfo] = []
+    seen_paths: set[str] = set()
+    if args.device:
+        for raw_dev in args.device:
+            info = resolve_explicit_device(raw_dev)
+            if info is None:
+                sys.exit(1)
+            if info.device not in seen_paths:
+                seen_paths.add(info.device)
+                drives.append(info)
+    else:
+        drives = discover_drives(include_removable=args.include_removable)
+
+    if not drives:
+        err_console.print("[bold red][!] No physical drives detected (pass --include-removable for USB drives).[/]")
         sys.exit(1)
 
-    summary_data = []
-    failed = False
-    for dev in devices:
-        if not (layout := parse_partition_table(dev)):
-            failed = True
-            continue
+    host = collect_host_telemetry()
 
-        dev_is_rotational = is_rotational(dev)
+    # Collect read-only per-drive telemetry concurrently while preserving deterministic order.
+    if len(drives) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(drives))) as pool:
+            raw_results = list(pool.map(
+                lambda d: _inspect_single_drive(d, host, run_scan=args.scan, dry_run=args.dry_run_discard),
+                drives,
+            ))
+    else:
+        raw_results = [_inspect_single_drive(drives[0], host, run_scan=args.scan, dry_run=args.dry_run_discard)]
 
-        try:
-            smart = query_live_smart_data(dev)
-        except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
-            console.print(Text(f"SMART parsing failed for {dev}: {error}"))
-            smart = None
-        if not smart:
-            failed = True
-            console.print(f"[yellow]SMART telemetry unavailable for {dev}.[/]")
-            flash_type = detect_flash_type(layout.model, is_hdd=dev_is_rotational)
-            smart = {
-                "device": dev,
-                "model": layout.model,
-                "serial": "N/A",
-                "firmware": "N/A",
-                "flash_type": flash_type,
-                "interface": "Unknown (Rotational HDD)" if dev_is_rotational else "Unknown"
-            }
-
-        scan_ratio = None
-        if not dev_is_rotational and run_scan and layout.unallocated_gaps:
-            scan_ratio = scan_unallocated_regions(dev, layout.unallocated_gaps, layout.sector_size)
-
-        cleared = False
-        if run_scan and not dev_is_rotational and layout.unallocated_gaps and scan_ratio is None:
-            failed = True
-        if exec_discard and not dev_is_rotational:
-            if run_scan and scan_ratio is None and layout.unallocated_gaps:
-                console.print("[red]Scan failed; discard skipped.[/]")
-            elif not layout.unallocated_gaps and layout.label != "none":
-                console.print("[dim]No unallocated extents of at least 1 MiB; nothing to discard.[/]")
-            elif scan_ratio == 0.0:
-                console.print("[yellow]All samples are zero/FF; sample-based clearing skipped. This does not prove deallocation.[/]")
+    reports: list[DriveReport] = []
+    any_failed = False
+    for drive, layout, smart, scan_ratio, dry_cmds, failed in raw_results:
+        any_failed |= failed
+        discard_ok = False
+        if args.execute_discard:
+            if layout is None:
+                err_console.print(f"[red]{escape(drive.device)}: layout unreadable; discard skipped.[/]")
+                any_failed = True
+            elif drive.rotational or drive.discard_max_bytes <= 0:
+                err_console.print(f"[dim]{escape(drive.device)}: discard skipped (rotational or unsupported).[/]")
+            elif drive.removable and not args.device:
+                err_console.print(f"[yellow]{escape(drive.device)}: removable drive skipped for bulk discard; target explicitly with --device.[/]")
+            elif args.scan and layout.unallocated_gaps and scan_ratio is None:
+                err_console.print(f"[red]{escape(drive.device)}: sector scan failed; discard skipped.[/]")
+                any_failed = True
             else:
-                cleared = execute_discards(layout)
-                failed |= not cleared
-        elif exec_discard:
-            console.print("[yellow]Discard skipped: rotational or unknown device capability.[/]")
-            failed = True
+                discard_ok, disc_err = confirm_and_execute_discards(
+                    drive, layout, host, scan_ratio, assume_yes=args.yes
+                )
+                any_failed |= disc_err
 
-        render_drive_diagnostics(layout, smart, scan_ratio, dry_run=dry_run, exec_discard=cleared)
+        verdict, findings = evaluate_drive(drive, layout, smart, host, scan_ratio, discard_ok)
+        reports.append(DriveReport(drive, layout, smart, scan_ratio, discard_ok, dry_cmds, findings, verdict))
 
-        summary_data.append({
-            "device": dev,
-            "interface": smart.get("interface", "NVMe"),
-            "op": None if layout.label == "none" else sum(end - start + 1 for start, end in layout.unallocated_gaps) / layout.total_sectors * 100,
-            "dirty_ratio": scan_ratio,
-            "cleared": cleared,
-            "smart": smart,
-        })
+    if args.json_output:
+        emit_json(host, reports)
+    else:
+        render_host_banner(host, len(reports))
+        for report in reports:
+            render_drive_report(report, dry_run=args.dry_run_discard)
+        if len(reports) > 1:
+            render_summary_table(reports)
+        if not args.no_glossary:
+            render_glossary()
 
-    render_glossary_panel()
-    if summary_data:
-        render_summary_table(summary_data)
-    if failed or not summary_data:
+    if any_failed:
         sys.exit(1)
 
 
@@ -1309,5 +2267,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        console.print("\n[yellow]Interrupted. Exiting cleanly.[/]")
+        err_console.print("\n[yellow]Interrupted. Exiting cleanly.[/]")
         sys.exit(130)
