@@ -3,28 +3,28 @@
 """
 Dusky Disk I/O Monitor for Linux.
 
-Single-pass procfs/sysfs I/O telemetry, standby-safe background SMART and
-hwmon polling, Matugen theming, circular drive navigation, and asynchronous
+Single-pass procfs/sysfs I/O telemetry, pure-sysfs device discovery with
+diskseq identity tracking, async standby-safe SMART and hwmon polling,
+adaptive Matugen theming, circular drive navigation, and asynchronous
 filesystem sync targeting Linux 7.3+, Python 3.15, and Textual 8.2+.
 """
 
-import atexit
-lazy from concurrent.futures import ThreadPoolExecutor
+import asyncio
 import json
 import os
 from pathlib import Path
 lazy import pwd
+import re
 import shutil
 import subprocess
 import sys
-import threading
 import time
 from collections import deque
 from dataclasses import dataclass, replace
 from typing import Any
 
 # ============================================================================
-# 1. DEPENDENCIES, CAPABILITIES & PRIVILEGE LIFECYCLE
+# 1. DEPENDENCIES, CAPABILITIES & ASYNC PRIVILEGE LIFECYCLE
 # ============================================================================
 def ensure_dependencies() -> None:
     """Verify required runtime dependencies before importing Textual/Rich."""
@@ -34,8 +34,6 @@ def ensure_dependencies() -> None:
             __import__(module)
         except ImportError:
             missing.append(package)
-    if shutil.which("lsblk") is None:
-        missing.append("util-linux")
     if missing:
         print(
             f"Missing dependencies: {', '.join(missing)}. "
@@ -52,53 +50,15 @@ if __name__ == "__main__":
 _HAS_NVME = shutil.which("nvme") is not None
 _HAS_SMARTCTL = shutil.which("smartctl") is not None
 _smart_access = os.geteuid() == 0
-_sudo_keepalive_stop = threading.Event()
-atexit.register(_sudo_keepalive_stop.set)
-
-
-def _sudo_keepalive_worker() -> None:
-    """Refresh sudo timestamp periodically; stop cleanly if credentials expire."""
-    global _smart_access
-    while not _sudo_keepalive_stop.wait(45.0):
-        try:
-            res = subprocess.run(
-                ["sudo", "-n", "-v"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                timeout=5,
-            )
-        except subprocess.TimeoutExpired:
-            continue
-        except OSError:
-            _smart_access = False
-            break
-        if res.returncode != 0:
-            _smart_access = False
-            break
-
-
-def _run_privileged(cmd: list[str], timeout: float = 3.0) -> subprocess.CompletedProcess[str]:
-    """Execute a telemetry command with root privileges and detached stdin."""
-    prefix = [] if os.geteuid() == 0 else ["sudo", "-n"]
-    return subprocess.run(
-        [*prefix, *cmd],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
 
 
 def ensure_smart_access() -> None:
-    """Authenticate sudo once when SMART tools are installed; degrade gracefully otherwise."""
+    """Authenticate sudo once before launching the TUI; degrade gracefully otherwise."""
     global _smart_access
     if os.geteuid() == 0:
         _smart_access = True
         return
-    if not (_HAS_NVME or _HAS_SMARTCTL):
-        _smart_access = False
-        return
-    if shutil.which("sudo") is None:
+    if not (_HAS_NVME or _HAS_SMARTCTL) or shutil.which("sudo") is None:
         _smart_access = False
         return
     try:
@@ -120,14 +80,64 @@ def ensure_smart_access() -> None:
     except KeyboardInterrupt:
         raise SystemExit(0) from None
 
-    if _smart_access:
-        threading.Thread(
-            target=_sudo_keepalive_worker,
-            daemon=True,
-            name="SudoKeepAlive",
-        ).start()
-    else:
+    if not _smart_access:
         print("SMART access unavailable; I/O and hwmon monitoring remain active.")
+
+
+def _cleanup_subprocess(proc: asyncio.subprocess.Process, *, close_transport: bool = False) -> None:
+    """Attempt non-blocking child termination and optionally detach open pipe transports."""
+    if proc.returncode is None:
+        try:
+            proc.terminate()
+        except (PermissionError, ProcessLookupError, OSError):
+            pass
+    if close_transport:
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            transport.close()
+
+
+async def _run_privileged_async(
+    cmd: list[str],
+    timeout: float = 3.0,
+) -> tuple[int, str, bool]:
+    """Execute a telemetry command asynchronously; return (returncode, stdout, timed_out)."""
+    global _smart_access
+    is_root = os.geteuid() == 0
+    argv = cmd if is_root else ["sudo", "-n", *cmd]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except OSError:
+        return -1, "", False
+
+    try:
+        raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        _cleanup_subprocess(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=0.3)
+        except (TimeoutError, OSError):
+            pass
+        if proc.returncode is None:
+            _cleanup_subprocess(proc, close_transport=True)
+        return -1, "", True
+    except asyncio.CancelledError:
+        _cleanup_subprocess(proc, close_transport=True)
+        raise
+
+    stdout = raw_out.decode("utf-8", errors="replace")
+    stderr = raw_err.decode("utf-8", errors="replace")
+    rc = proc.returncode if proc.returncode is not None else -1
+
+    if not is_root and rc == 1 and not stdout and "sudo:" in stderr.lower():
+        _smart_access = False
+
+    return rc, stdout, False
 
 
 from rich.markup import escape
@@ -140,11 +150,12 @@ from textual.color import Color, ColorParseError
 from textual.containers import Container, Horizontal, VerticalScroll
 from textual.message import Message
 from textual.screen import ModalScreen, Screen
+from textual.timer import Timer
 from textual.widgets import Button, Static
 from textual.worker import Worker, get_current_worker
 
 # ============================================================================
-# 2. MATUGEN THEME COMPILER & STATIC RENDER TOKENS
+# 2. MATUGEN THEME COMPILER & ADAPTIVE RENDER TOKENS
 # ============================================================================
 def _theme_candidate_paths() -> list[Path]:
     """Resolve Matugen theme paths cleanly across regular and sudo launches."""
@@ -170,8 +181,8 @@ def _theme_candidate_paths() -> list[Path]:
 
 
 def load_theme() -> dict[str, str]:
-    """Load valid Matugen theme colors, falling back per key for malformed values."""
-    defaults: dict[str, str] = {
+    """Load Matugen colors with per-key validation and luminance-adaptive fallbacks."""
+    palette: dict[str, str] = {
         "bg": "#0e1416",
         "fg": "#dee3e5",
         "accent": "#82d3e2",
@@ -190,15 +201,31 @@ def load_theme() -> dict[str, str]:
             user_theme = parsed
             break
 
+    optional: dict[str, str] = {}
     if isinstance(user_theme, dict):
-        for key in defaults:
+        for key in palette:
             value = user_theme.get(key)
             if isinstance(value, str):
                 try:
-                    defaults[key] = Color.parse(value).hex6
+                    palette[key] = Color.parse(value).hex6
                 except ColorParseError:
                     pass
-    return defaults
+        for key in ("label", "divider", "temp"):
+            value = user_theme.get(key)
+            if isinstance(value, str):
+                try:
+                    optional[key] = Color.parse(value).hex6
+                except ColorParseError:
+                    pass
+
+    bg_color = Color.parse(palette["bg"])
+    fg_color = Color.parse(palette["fg"])
+    palette["label"] = optional.get("label") or fg_color.blend(bg_color, 0.35).hex6
+    palette["divider"] = optional.get("divider") or fg_color.blend(bg_color, 0.65).hex6
+    palette["temp"] = optional.get("temp") or (
+        "#fcd34d" if bg_color.brightness < 0.5 else "#b45309"
+    )
+    return palette
 
 
 THEME = frozendict(load_theme())
@@ -209,12 +236,9 @@ ERROR = THEME["error"]
 WARNING = THEME["warning"]
 SUCCESS = THEME["success"]
 MUTED = THEME["muted"]
-
-# High-contrast readable palette for diagnostic labels and sub-grids
-LABEL_COL = "#8fa7ab"
-DIVIDER_COL = "#486368"
-SPARK_BASE_COL = "#223c40"
-TEMP_COL = "#fcd34d"
+LABEL_COL = THEME["label"]
+DIVIDER_COL = THEME["divider"]
+TEMP_COL = THEME["temp"]
 
 # Pre-built Rich Text label tokens to avoid per-tick markup parsing
 LBL_READ = Text("Read:", style=WARNING)
@@ -239,13 +263,14 @@ LBL_RAM_WB = Text("Writeback: ", style=LABEL_COL)
 LBL_SPACER_4 = Text("    ")
 
 # ============================================================================
-# 3. IMMUTABLE MODELS, FORMATTERS & SYSTEM TELEMETRY ENGINE
+# 3. IMMUTABLE MODELS, BOUNDED FORMATTERS & PURE-SYSFS / SMART ENGINE
 # ============================================================================
 _EXCLUDED_BLOCK_PREFIXES = ("loop", "sr", "ram", "dm", "fd", "nbd")
 _NO_SMART_PREFIXES = (
     "zram", "loop", "ram", "dm", "sr", "fd", "nbd",
     "md", "vd", "xvd", "bcache", "mmcblk", "rbd", "drbd",
 )
+_SENSOR_INDEX_RE = re.compile(r"hwmon(\d+).*?temp(\d+)_input$")
 
 
 def _is_int(val: Any) -> bool:
@@ -346,16 +371,27 @@ def format_duration(seconds: int) -> str:
         return f"{seconds / 3600.0:.1f}h"
     if seconds < 864_000:
         return f"{round(seconds / 3600.0)}h"
-    return f"{seconds // 86400}d"
+    days = seconds // 86400
+    if days < 100_000:
+        return f"{days}d"
+    return ">99kd"
 
 
 def format_compact_int(val: int) -> str:
-    """Format large integer counters compactly within 6 characters."""
+    """Format non-negative integer counters strictly within 6 characters."""
+    if val < 0:
+        return "N/A"
     if val < 1_000_000:
         return str(val)
     if val < 999_950_000:
         return f"{val / 1_000_000.0:.1f}M"
-    return f"{val / 1_000_000_000.0:.1f}G"
+    if val < 999_950_000_000:
+        return f"{val / 1_000_000_000.0:.1f}G"
+    if val < 999_950_000_000_000:
+        return f"{val / 1_000_000_000_000.0:.1f}T"
+    if val < 999_950_000_000_000_000:
+        return f"{val / 1_000_000_000_000_000.0:.1f}P"
+    return ">999P"
 
 
 def format_nvme_units(units: Any) -> str:
@@ -407,12 +443,19 @@ def format_temperatures(temps: list[Any]) -> str:
 
 
 def _fmt_counter(val: Any) -> str:
+    """Format any integer or numeric-string counter strictly within 6 characters."""
     if val is None or isinstance(val, bool):
         return "N/A"
     if isinstance(val, int):
-        return str(val)
+        return format_compact_int(val)
     text = str(val).strip()
-    return text or "N/A"
+    if not text:
+        return "N/A"
+    if text.isdigit():
+        return format_compact_int(int(text))
+    if text.startswith("-") and text[1:].isdigit():
+        return "N/A"
+    return text[:6]
 
 
 @dataclass(slots=True, frozen=True)
@@ -484,8 +527,31 @@ class SysStatParser:
             return None
 
     @staticmethod
+    def _clean_sysfs_str(raw: str) -> str:
+        sanitized = "".join(ch if ch.isprintable() else " " for ch in raw)
+        return " ".join(sanitized.split())
+
+    @staticmethod
+    def _read_sysfs_str(path: str) -> str:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                return SysStatParser._clean_sysfs_str(f.read())
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _match_dev_path(src: str, dev_paths: dict[str, str]) -> str | None:
+        dev = dev_paths.get(src)
+        if dev is None and src.startswith("/dev/"):
+            try:
+                dev = dev_paths.get(os.path.realpath(src))
+            except OSError:
+                return None
+        return dev
+
+    @staticmethod
     def _get_active_zram_names(candidates: list[str]) -> set[str]:
-        """Identify active ZRAM devices via swaps, mounts, and sysfs holders in one pass."""
+        """Identify active ZRAM devices via sysfs holders, /proc/swaps, and /proc/mounts."""
         active: set[str] = set()
         remaining = set(candidates)
 
@@ -505,29 +571,20 @@ class SysStatParser:
                 next(f, None)
                 for line in f:
                     fields = line.split(maxsplit=1)
-                    if fields and (dev := dev_paths.get(fields[0])) is not None:
+                    if fields and (dev := SysStatParser._match_dev_path(fields[0], dev_paths)) is not None:
                         active.add(dev)
                         remaining.discard(dev)
+                        if not remaining:
+                            return active
         except OSError:
             pass
-        if not remaining:
-            return active
 
         dev_paths = {f"/dev/{dev}": dev for dev in remaining}
         try:
             with open("/proc/mounts", "r", encoding="utf-8") as f:
                 for line in f:
                     fields = line.split(maxsplit=1)
-                    if not fields:
-                        continue
-                    src = fields[0]
-                    dev = dev_paths.get(src)
-                    if dev is None and src.startswith("/dev/"):
-                        try:
-                            dev = dev_paths.get(os.path.realpath(src))
-                        except OSError:
-                            dev = None
-                    if dev is not None:
+                    if fields and (dev := SysStatParser._match_dev_path(fields[0], dev_paths)) is not None:
                         active.add(dev)
                         remaining.discard(dev)
                         if not remaining:
@@ -537,43 +594,142 @@ class SysStatParser:
         return active
 
     @staticmethod
-    def discover_block_devices() -> list[str] | None:
-        """Enumerate active physical and ZRAM block devices from sysfs."""
+    def discover_block_devices() -> dict[str, tuple[int, int]] | None:
+        """Enumerate active physical and ZRAM devices as {dev: (diskseq_or_inode, sectors)}."""
         try:
-            entries = os.listdir("/sys/block")
+            with os.scandir("/sys/block") as entries:
+                found: dict[str, tuple[int, int]] = {}
+                zram_candidates: dict[str, tuple[int, int]] = {}
+                for entry in entries:
+                    dev = entry.name
+                    if dev.startswith(_EXCLUDED_BLOCK_PREFIXES) or SysStatParser._is_emmc_hw_part(dev):
+                        continue
+                    base = f"/sys/block/{dev}"
+                    if SysStatParser._read_sysfs_int(f"{base}/hidden") == 1:
+                        continue
+                    size = SysStatParser._read_sysfs_int(f"{base}/size")
+                    if size is None or size <= 0:
+                        continue
+                    diskseq = SysStatParser._read_sysfs_int(f"{base}/diskseq")
+                    identity = diskseq if diskseq is not None else entry.inode()
+                    if dev.startswith("zram"):
+                        zram_candidates[dev] = (identity, size)
+                    else:
+                        found[dev] = (identity, size)
         except OSError:
             return None
 
-        devices: list[str] = []
-        zram_candidates: list[str] = []
-        for dev in entries:
-            if dev.startswith(_EXCLUDED_BLOCK_PREFIXES) or SysStatParser._is_emmc_hw_part(dev):
-                continue
-            if SysStatParser._read_sysfs_int(f"/sys/block/{dev}/hidden") == 1:
-                continue
-            size = SysStatParser._read_sysfs_int(f"/sys/block/{dev}/size")
-            if size is None or size <= 0:
-                continue
-            if dev.startswith("zram"):
-                zram_candidates.append(dev)
-            else:
-                devices.append(dev)
-
         if zram_candidates:
-            devices.extend(SysStatParser._get_active_zram_names(zram_candidates))
-        devices.sort()
-        return devices
+            for dev in SysStatParser._get_active_zram_names(list(zram_candidates)):
+                found[dev] = zram_candidates[dev]
+
+        return {dev: found[dev] for dev in sorted(found)}
 
     @staticmethod
-    def seed_device_meta(dev: str) -> DeviceMeta:
-        """Seed immediate sysfs capacity and rotational flag to avoid tick-0 layout jumps."""
-        sectors = SysStatParser._read_sysfs_int(f"/sys/block/{dev}/size")
-        size = format_bytes(sectors * 512) if sectors and sectors > 0 else "?"
-        rota = SysStatParser._read_sysfs_int(f"/sys/block/{dev}/queue/rotational") == 1
+    def _find_usb_product(resolved_device: str) -> str:
+        """Walk sysfs parent chain to locate a USB device product string."""
+        cur = Path(resolved_device)
+        for parent in (cur, *cur.parents):
+            if str(parent) in ("/sys/devices", "/sys", "/"):
+                break
+            if (parent / "idProduct").exists():
+                product = SysStatParser._read_sysfs_str(str(parent / "product"))
+                if product:
+                    return product
+                break
+        return ""
+
+    @staticmethod
+    def _detect_transport(dev: str, resolved_device: str) -> str:
+        """Classify block device transport purely from sysfs hierarchy and naming."""
+        if dev.startswith("zram"):
+            return "ZRAM"
+        if dev.startswith("md"):
+            return "RAID"
+        if dev.startswith("bcache"):
+            return "BCACHE"
+        if dev.startswith("rbd"):
+            return "RBD"
+        if dev.startswith("drbd"):
+            return "DRBD"
+        if dev.startswith("vd"):
+            return "VIRTIO"
+        if dev.startswith("xvd"):
+            return "XEN"
+        if dev.startswith("mmcblk"):
+            card_type = SysStatParser._read_sysfs_str(f"/sys/block/{dev}/device/type").upper()
+            return card_type if card_type in ("MMC", "SD", "SDIO", "SDCOMBO") else "MMC"
+        if dev.startswith("nvme"):
+            return "NVME"
+        if resolved_device:
+            # Check USB before SATA/SCSI so USB-to-SATA and USB-to-NVMe bridges report USB
+            if "/usb" in resolved_device:
+                return "USB"
+            if "/ata" in resolved_device:
+                return "SATA"
+            if (
+                "/sas_device" in resolved_device
+                or "/end_device-" in resolved_device
+                or "/expander-" in resolved_device
+            ):
+                return "SAS"
+            if "/rport-" in resolved_device:
+                return "FC"
+            if "/session" in resolved_device and ("/iscsi" in resolved_device or "/host" in resolved_device):
+                return "ISCSI"
+            if "/virtio" in resolved_device:
+                return "VIRTIO"
+            if "/fw" in resolved_device and "/sbp" in resolved_device:
+                return "SBP"
+        return "SCSI" if dev.startswith("sd") else "DISK"
+
+    @staticmethod
+    def read_device_meta(dev: str, size_sectors: int) -> DeviceMeta:
+        """Read capacity, rotational state, transport, and model atomically from sysfs."""
+        size = format_bytes(size_sectors * 512) if size_sectors > 0 else "?"
         if dev.startswith("zram"):
             return DeviceMeta(size=size, dtype="ZRAM", model="Compressed RAM", rota=False)
-        dtype = "NVME" if dev.startswith("nvme") else "DISK"
-        return DeviceMeta(size=size, dtype=dtype, model="N/A", rota=rota)
+
+        base = f"/sys/block/{dev}"
+        rota = SysStatParser._read_sysfs_int(f"{base}/queue/rotational") == 1
+        dev_link = f"{base}/device"
+        resolved = ""
+        if os.path.exists(dev_link):
+            try:
+                resolved = os.path.realpath(dev_link)
+            except OSError:
+                resolved = ""
+
+        dtype = SysStatParser._detect_transport(dev, resolved)
+
+        model = ""
+        if dev.startswith("md"):
+            level = SysStatParser._read_sysfs_str(f"{base}/md/level").upper()
+            model = f"MD {level}" if level else "MD Array"
+        elif dev.startswith("bcache"):
+            model = "Bcache"
+        elif dev.startswith("mmcblk"):
+            model = (
+                SysStatParser._read_sysfs_str(f"{dev_link}/name")
+                or SysStatParser._read_sysfs_str(f"{dev_link}/model")
+            )
+        elif dev.startswith("vd"):
+            model = (
+                SysStatParser._read_sysfs_str(f"{dev_link}/model")
+                or SysStatParser._read_sysfs_str(f"{dev_link}/serial")
+                or "VirtIO Block"
+            )
+        else:
+            model = SysStatParser._read_sysfs_str(f"{dev_link}/model")
+            if not model and dtype == "USB" and resolved:
+                model = SysStatParser._find_usb_product(resolved)
+
+        return DeviceMeta(
+            size=size,
+            dtype=dtype,
+            model=model or "N/A",
+            rota=rota,
+        )
 
     @staticmethod
     def get_all_block_stats(devices: set[str]) -> dict[str, BlockStats]:
@@ -591,28 +747,35 @@ class SysStatParser:
                     dev = head[2].replace("/", "!")
                     if dev not in devices:
                         continue
-                    fields = line.split()
-                    if len(fields) < 20:
+                    tail = head[3].split()
+                    if len(tail) < 17:
                         continue
                     stats[dev] = BlockStats(
                         timestamp=now,
-                        read_ios=int(fields[3]),
-                        read_sectors=int(fields[5]),
-                        read_ticks=int(fields[6]),
-                        write_ios=int(fields[7]),
-                        write_sectors=int(fields[9]),
-                        write_ticks=int(fields[10]),
-                        io_ticks=int(fields[12]),
-                        discard_ios=int(fields[14]),
-                        discard_ticks=int(fields[17]),
-                        flush_ios=int(fields[18]),
-                        flush_ticks=int(fields[19]),
+                        read_ios=int(tail[0]),
+                        read_sectors=int(tail[2]),
+                        read_ticks=int(tail[3]),
+                        write_ios=int(tail[4]),
+                        write_sectors=int(tail[6]),
+                        write_ticks=int(tail[7]),
+                        io_ticks=int(tail[9]),
+                        discard_ios=int(tail[11]),
+                        discard_ticks=int(tail[14]),
+                        flush_ios=int(tail[15]),
+                        flush_ticks=int(tail[16]),
                     )
                     if len(stats) == len(devices):
                         break
         except (OSError, ValueError, IndexError):
             pass
         return stats
+
+    @staticmethod
+    def _sensor_sort_key(path: Path) -> tuple[int, int, str]:
+        match = _SENSOR_INDEX_RE.search(str(path))
+        if match:
+            return int(match.group(1)), int(match.group(2)), str(path)
+        return sys.maxsize, sys.maxsize, str(path)
 
     @staticmethod
     def get_hwmon_temp(device: str) -> str:
@@ -626,9 +789,9 @@ class SysStatParser:
             "hwmon*/temp*_input",
             "nvme*/hwmon*/temp*_input",
         ):
-            found = sorted(dev_dir.glob(pattern))
+            found = list(dev_dir.glob(pattern))
             if found:
-                sensor_paths.extend(found)
+                sensor_paths = sorted(found, key=SysStatParser._sensor_sort_key)
                 break
         temps: list[float] = []
         for path in sensor_paths:
@@ -641,22 +804,24 @@ class SysStatParser:
     @staticmethod
     def _parse_nvme_critical_warning(cw: Any) -> str:
         if _is_int(cw):
-            return str(cw)
+            return format_compact_int(cw)
         if isinstance(cw, dict):
             val = cw.get("value")
             if _is_int(val):
-                return str(val)
+                return format_compact_int(val)
             active = sum(
                 1 for v in cw.values()
                 if (isinstance(v, bool) and v) or (_is_int(v) and v != 0)
             )
             return str(active)
-        if isinstance(cw, str) and cw.strip():
-            return cw.strip()
+        if isinstance(cw, str):
+            text = cw.strip()
+            if text:
+                return format_compact_int(int(text)) if text.isdigit() else text[:6]
         return "N/A"
 
     @staticmethod
-    def _get_nvme_smart(device: str) -> tuple[SmartInfo | None, bool]:
+    async def _get_nvme_smart_async(device: str) -> tuple[SmartInfo | None, bool]:
         """Query NVMe SMART log via nvme-cli v2 JSON. Returns (SmartInfo | None, timed_out)."""
         dev_path = f"/dev/{device.replace('!', '/')}"
         cmd = [
@@ -666,28 +831,26 @@ class SysStatParser:
             "--timeout=1500",
             "--no-retries",
         ]
-        try:
-            res = _run_privileged(cmd, timeout=2.0)
-        except subprocess.TimeoutExpired:
+        rc, stdout, timed_out = await _run_privileged_async(cmd, timeout=2.0)
+        if timed_out:
             return None, True
-        except OSError:
-            return None, False
-
-        if res.returncode != 0 or not res.stdout:
+        if rc != 0 or not stdout:
             return None, False
         try:
-            data = json.loads(res.stdout)
+            data = json.loads(stdout)
         except ValueError:
             return None, False
         if not isinstance(data, dict):
             return None, False
 
-        temps = [
+        sensor_list = data.get("temperature_sensors")
+        raw_temps: list[Any] = [
             data.get("temperature"),
             *(data.get(f"temperature_sensor_{i}") for i in range(1, 9)),
+            *(sensor_list if isinstance(sensor_list, list) else ()),
         ]
         temp_str = format_temperatures([
-            temp - 273 for temp in temps
+            temp - 273.15 for temp in raw_temps
             if _is_number(temp) and 200.0 <= temp <= 500.0
         ])
 
@@ -701,9 +864,6 @@ class SysStatParser:
         tbr = format_nvme_units(data.get("data_units_read"))
         tbw = format_nvme_units(data.get("data_units_written"))
 
-        media_raw = data.get("media_errors")
-        media_errors = format_compact_int(media_raw) if _is_int(media_raw) and media_raw >= 0 else _fmt_counter(media_raw)
-
         t1_raw = data.get("thm_temp1_total_time")
         therm_t1 = format_duration(t1_raw) if _is_int(t1_raw) and t1_raw >= 0 else "N/A"
 
@@ -715,30 +875,36 @@ class SysStatParser:
             power_cycles=_fmt_counter(data.get("power_cycles")),
             power_on_hours=_fmt_counter(data.get("power_on_hours")),
             unsafe_shutdowns=_fmt_counter(data.get("unsafe_shutdowns")),
-            media_errors=media_errors,
+            media_errors=_fmt_counter(data.get("media_errors")),
             critical_warning=SysStatParser._parse_nvme_critical_warning(data.get("critical_warning")),
             therm_t1=therm_t1,
         ), False
 
     @staticmethod
-    def _get_smartctl_data(device: str, *, is_rotational: bool = False) -> SmartInfo | None:
-        """Query smartmontools 7.5 compact JSON while respecting HDD standby state."""
+    async def _get_smartctl_data_async(
+        device: str,
+        *,
+        is_rotational: bool = False,
+    ) -> tuple[SmartInfo | None, bool]:
+        """Query smartmontools 7.5 compact JSON. Returns (SmartInfo | None, standby_skipped)."""
         cmd = ["smartctl", "--json=c", "-H", "-A", "-i", "-l", "devstat"]
         if is_rotational:
             cmd.extend(["-n", "standby,3"])
         cmd.append(f"/dev/{device.replace('!', '/')}")
+        rc, stdout, timed_out = await _run_privileged_async(cmd, timeout=3.0)
+        if timed_out:
+            return None, False
+        if is_rotational and rc == 3:
+            return None, True
+        if not stdout:
+            return None, False
         try:
-            res = _run_privileged(cmd, timeout=3.0)
-            if is_rotational and res.returncode == 3:
-                return None
-            if not res.stdout:
-                return None
-            data = json.loads(res.stdout)
+            data = json.loads(stdout)
             if not isinstance(data, dict):
-                return None
-            return SysStatParser.parse_smartctl(data)
-        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError):
-            return None
+                return None, False
+            return SysStatParser.parse_smartctl(data), False
+        except (ValueError, TypeError):
+            return None, False
 
     @staticmethod
     def parse_smartctl(data: dict[str, Any]) -> SmartInfo | None:
@@ -755,13 +921,13 @@ class SysStatParser:
                     formatted = format_nvme_units(nvme[field])
                     if formatted != "N/A":
                         values[key] = formatted
-            for key in ("power_cycles", "power_on_hours", "unsafe_shutdowns", "critical_warning"):
+            for key in ("power_cycles", "power_on_hours", "unsafe_shutdowns", "media_errors"):
                 val = _fmt_counter(nvme.get(key))
                 if val != "N/A":
                     values[key] = val
-            me = nvme.get("media_errors")
-            if _is_int(me) and me >= 0:
-                values["media_errors"] = format_compact_int(me)
+            cw = SysStatParser._parse_nvme_critical_warning(nvme.get("critical_warning"))
+            if cw != "N/A":
+                values["critical_warning"] = cw
             temps = [nvme.get("temperature"), *(nvme.get("temperature_sensors") or ())]
             t_str = format_temperatures(temps)
             if t_str != "N/A":
@@ -796,7 +962,7 @@ class SysStatParser:
             values.setdefault("health", f"{max(0, 100 - stats[7, 8])}%")
         for key, offset in (("power_cycles", 8), ("power_on_hours", 16)):
             if (1, offset) in stats and stats[1, offset] >= 0:
-                values.setdefault(key, str(stats[1, offset]))
+                values.setdefault(key, format_compact_int(stats[1, offset]))
 
         units = {
             "Lifetime_Writes_GiB": ("tbw", 1024 ** 3),
@@ -808,18 +974,18 @@ class SysStatParser:
             if not isinstance(attr, dict):
                 continue
             name = attr.get("name", "")
+            if name in ("SSD_Life_Left", "Percent_Lifetime_Remain"):
+                remaining = attr.get("value")
+                if _is_int(remaining) and 0 <= remaining <= 100:
+                    values.setdefault("health", f"{remaining}%")
             raw = attr.get("raw", {}).get("value") if isinstance(attr.get("raw"), dict) else None
             if not _is_int(raw) or raw < 0:
                 continue
             if name in units:
                 key, multiplier = units[name]
                 values.setdefault(key, format_bytes(raw * multiplier))
-            if name in ("SSD_Life_Left", "Percent_Lifetime_Remain"):
-                remaining = attr.get("value")
-                if _is_int(remaining) and 0 <= remaining <= 100:
-                    values.setdefault("health", f"{remaining}%")
             if name in ("Unsafe_Shutdown_Count", "Unexpect_Power_Loss_Ct"):
-                values.setdefault("unsafe_shutdowns", str(raw))
+                values.setdefault("unsafe_shutdowns", format_compact_int(raw))
             if name == "Reported_Uncorrect":
                 values.setdefault("media_errors", format_compact_int(raw))
 
@@ -844,38 +1010,54 @@ class SysStatParser:
         for key, value in (("power_cycles", data.get("power_cycle_count")),
                            ("power_on_hours", pot_hours)):
             if _is_int(value) and value >= 0:
-                values.setdefault(key, str(value))
+                values.setdefault(key, format_compact_int(value))
 
         return SmartInfo(**values) if values else None
 
     @staticmethod
-    def get_smart_data(device: str, *, is_rotational: bool = False) -> SmartInfo | None:
-        """Fetch SMART or hwmon telemetry, returning None on standby skip or failure."""
+    async def get_smart_data_async(
+        device: str,
+        *,
+        is_rotational: bool = False,
+        allow_hwmon: bool = True,
+    ) -> SmartInfo | None:
+        """Fetch SMART or standby-safe hwmon telemetry asynchronously."""
         if device.startswith(_NO_SMART_PREFIXES):
             return None
 
         if not _smart_access:
-            hw_temp = SysStatParser.get_hwmon_temp(device)
+            if not allow_hwmon:
+                return None
+            hw_temp = await asyncio.to_thread(SysStatParser.get_hwmon_temp, device)
             return SmartInfo(temp=hw_temp) if hw_temp != "N/A" else None
 
         info: SmartInfo | None = None
+        nvme_timed_out = False
+        standby_skipped = False
+
         if device.startswith("nvme") and _HAS_NVME:
-            info, timed_out = SysStatParser._get_nvme_smart(device)
-            if timed_out:
+            info, nvme_timed_out = await SysStatParser._get_nvme_smart_async(device)
+            if nvme_timed_out:
                 return None
 
-        if info is None and _HAS_SMARTCTL:
-            info = SysStatParser._get_smartctl_data(device, is_rotational=is_rotational)
+        if info is None and _HAS_SMARTCTL and _smart_access:
+            info, standby_skipped = await SysStatParser._get_smartctl_data_async(
+                device,
+                is_rotational=is_rotational,
+            )
+
+        if standby_skipped:
+            return None
 
         if info is not None:
-            if info.temp == "N/A":
-                hw_temp = SysStatParser.get_hwmon_temp(device)
+            if info.temp == "N/A" and allow_hwmon:
+                hw_temp = await asyncio.to_thread(SysStatParser.get_hwmon_temp, device)
                 if hw_temp != "N/A":
                     info = replace(info, temp=hw_temp)
             return info
 
-        if not _HAS_SMARTCTL:
-            hw_temp = SysStatParser.get_hwmon_temp(device)
+        if allow_hwmon:
+            hw_temp = await asyncio.to_thread(SysStatParser.get_hwmon_temp, device)
             if hw_temp != "N/A":
                 return SmartInfo(temp=hw_temp)
         return None
@@ -900,52 +1082,9 @@ class SysStatParser:
             pass
         return dirty, writeback
 
-    @staticmethod
-    def get_basic_metadata() -> frozendict[str, DeviceMeta] | None:
-        """Query lsblk once for device model, transport, rotational flag, and display size."""
-        try:
-            res = subprocess.run(
-                ["lsblk", "--json", "--list", "--output", "KNAME,SIZE,TYPE,MODEL,ROTA,TRAN"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=True,
-                timeout=3.0,
-            )
-            data = json.loads(res.stdout)
-            results: dict[str, DeviceMeta] = {}
-            for dev in data.get("blockdevices", []):
-                kname = dev.get("kname")
-                if not kname:
-                    continue
-                name = str(kname).replace("/", "!")
-                if (
-                    dev.get("type") == "part"
-                    or name.startswith(_EXCLUDED_BLOCK_PREFIXES)
-                    or SysStatParser._is_emmc_hw_part(name)
-                ):
-                    continue
-                is_zram = name.startswith("zram")
-                dtype = str(
-                    dev.get("tran")
-                    or ("ZRAM" if is_zram else "NVME" if name.startswith("nvme") else dev.get("type") or "DISK")
-                ).upper().strip()
-                model = str(
-                    dev.get("model") or ("Compressed RAM" if is_zram else "N/A")
-                ).strip()
-                results[name] = DeviceMeta(
-                    size=str(dev.get("size") or "?").strip(),
-                    dtype=dtype,
-                    model=model,
-                    rota=dev.get("rota") in (True, 1, "1", "true", "True"),
-                )
-            return frozendict(results)
-        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
-            return None
-
 
 # ============================================================================
-# 4. TEXTUAL WIDGETS & ZERO-MARKUP DRIVE CARD
+# 4. ZERO-MARKUP DRIVE CARD, SCREENS & APPLICATION LIFECYCLE
 # ============================================================================
 class DriveWidget(Static, can_focus=True):
     DEFAULT_CSS = f"""
@@ -971,7 +1110,20 @@ class DriveWidget(Static, can_focus=True):
         self.peak_read: float = 10.0
         self.peak_write: float = 10.0
         self.prev_stats: BlockStats | None = None
+        self.total_ios: int | None = None
         self._title_key: tuple[str, str, str] | None = None
+
+    def reset_device_state(self) -> None:
+        """Reset all per-device counters and history on in-place media replacement."""
+        self.history_read.clear()
+        self.history_read.extend([0.0] * 16)
+        self.history_write.clear()
+        self.history_write.extend([0.0] * 16)
+        self.peak_read = 10.0
+        self.peak_write = 10.0
+        self.prev_stats = None
+        self.total_ios = None
+        self._title_key = None
 
     def generate_sparkline(
         self,
@@ -980,32 +1132,33 @@ class DriveWidget(Static, can_focus=True):
         width: int = 16,
         color_hex: str = ACCENT,
     ) -> tuple[Text, float]:
-        """Build a fixed-width styled sparkline where any active I/O renders visibly."""
+        """Build a single-span fixed-width sparkline where any active I/O renders visibly."""
         ticks = "▁▂▃▄▅▆▇█"
         visible = list(data)[-width:]
-        line = Text(" " * (width - len(visible)), style=SPARK_BASE_COL, overflow="crop")
         if not visible:
-            return line, 10.0
+            return Text(" " * width, style=color_hex, overflow="crop"), 10.0
         new_peak = max(max(visible), current_peak * 0.90, 10.0)
         n_ticks = len(ticks)
+        chars: list[str] = [" "] * (width - len(visible))
         for value in visible:
-            if value <= 0.01:
-                line.append(" ", style=SPARK_BASE_COL)
-            else:
+            if value > 0.0:
                 index = min(int((min(value / new_peak, 1.0) ** 0.6) * n_ticks), n_ticks - 1)
-                line.append(ticks[index], style=color_hex)
-        return line, new_peak
+                chars.append(ticks[index])
+            else:
+                chars.append(" ")
+        return Text("".join(chars), style=color_hex, overflow="crop"), new_peak
 
     def tick_update(self, curr: BlockStats, meta: DeviceMeta) -> None:
-        is_compact = meta.rota or self.dev_name.startswith("zram")
+        is_compact = meta.rota or self.dev_name.startswith(_NO_SMART_PREFIXES)
         smart = meta.smart
+        self.total_ios = curr.read_ios + curr.write_ios + curr.discard_ios + curr.flush_ios
 
         title_key = (meta.size, meta.dtype, meta.model)
         if title_key != self._title_key:
             self.border_title = (
-                f"[bold {FG}]/dev/{self.dev_name.replace('!', '/')}[/]  [{MUTED}]│[/]  "
-                f"[{ACCENT}]{escape(meta.size)}[/]  [{MUTED}]│[/]  "
-                f"[{SUCCESS}]{escape(meta.dtype)}[/]  [{MUTED}]│[/]  "
+                f"[bold {FG}]/dev/{self.dev_name.replace('!', '/')}[/] [{MUTED}]│[/] "
+                f"[{ACCENT}]{escape(meta.size)}[/] [{MUTED}]│[/] "
+                f"[{SUCCESS}]{escape(meta.dtype)}[/] [{MUTED}]│[/] "
                 f"[{WARNING}]{escape(meta.model)}[/]"
             )
             self._title_key = title_key
@@ -1073,25 +1226,31 @@ class DriveWidget(Static, can_focus=True):
             self.history_write, self.peak_write, width=16, color_hex=ACCENT
         )
 
-        table = Table.grid(padding=(0, 1), expand=True)
+        # 80-column zero-padding grid (+7 widget/scroll chrome = 87-col unclipped minimum)
+        table = Table.grid(padding=(0, 0), expand=True)
         table.add_column("C1_L", justify="left", no_wrap=True, width=10)
         table.add_column("C1_V", justify="left", no_wrap=True, width=10)
-        table.add_column("F1", ratio=1)
-        table.add_column("C2", justify="left", no_wrap=True, width=23)
-        table.add_column("F2", ratio=1)
+        table.add_column("F1", min_width=1, ratio=1)
+        table.add_column("C2", justify="left", no_wrap=True, width=22)
+        table.add_column("F2", min_width=1, ratio=1)
         table.add_column("C3", justify="left", no_wrap=True, width=17)
-        table.add_column("F3", ratio=1)
-        table.add_column("C4", justify="left", no_wrap=True, width=19)
+        table.add_column("F3", min_width=1, ratio=1)
+        table.add_column("C4", justify="left", no_wrap=True, width=18)
 
         if is_compact:
             if smart.temp != "N/A":
                 compact_temp = smart.temp
-                if len(r_iops_str) + 1 + len(compact_temp) > 19:
+                if len(r_iops_str) + 1 + len(compact_temp) > 18:
                     compact_temp = f"{compact_temp.split('│', 1)[0].rstrip('°C')}°C"
                 r_c4 = Text.assemble((r_iops_str, SUCCESS), " ", (compact_temp, TEMP_COL))
             else:
                 r_c4 = Text(f"{r_iops_str:>10}", style=SUCCESS)
-            w_c4 = Text.assemble((w_iops_str, ACCENT), " ", (lat_str, f"bold {lat_col}"))
+            compact_lat = (
+                lat_str.replace(" ", "")
+                if len(w_iops_str) + 1 + len(lat_str) > 18
+                else lat_str
+            )
+            w_c4 = Text.assemble((w_iops_str, ACCENT), " ", (compact_lat, f"bold {lat_col}"))
         else:
             r_c4 = Text(f"{r_iops_str:>12}", style=SUCCESS)
             w_c4 = Text(f"{w_iops_str:>12}", style=ACCENT)
@@ -1100,11 +1259,11 @@ class DriveWidget(Static, can_focus=True):
         table.add_row(
             LBL_READ,
             Text(read_total_str, style=f"bold {SUCCESS}"),
-            "",
+            " ",
             Text.assemble(LBL_SPARK_READ, r_spark),
-            "",
+            " ",
             Text(f"{r_spd:>12}", style=f"bold {FG}"),
-            "",
+            " ",
             r_c4,
         )
 
@@ -1112,16 +1271,16 @@ class DriveWidget(Static, can_focus=True):
         table.add_row(
             LBL_WRITE,
             Text(write_total_str, style=f"bold {ACCENT}"),
-            "",
+            " ",
             Text.assemble(LBL_SPARK_WRITE, w_spark),
-            "",
+            " ",
             Text(f"{w_spd:>12}", style=f"bold {FG}"),
-            "",
+            " ",
             w_c4,
         )
 
         if not is_compact:
-            m_str = smart.media_errors.strip()
+            m_str = smart.media_errors
             if m_str in ("N/A", "?", ""):
                 err_col = MUTED
             elif m_str in ("0", "0x0", "0x00"):
@@ -1129,7 +1288,7 @@ class DriveWidget(Static, can_focus=True):
             else:
                 err_col = ERROR
 
-            c_str = smart.critical_warning.strip()
+            c_str = smart.critical_warning
             if c_str in ("N/A", "?", ""):
                 crit_col = MUTED
             elif c_str in ("0", "0x0", "0x00"):
@@ -1137,7 +1296,7 @@ class DriveWidget(Static, can_focus=True):
             else:
                 crit_col = ERROR
 
-            h_str = smart.health.strip()
+            h_str = smart.health
             if h_str == "FAILED":
                 health_col = ERROR
             elif h_str in ("N/A", "?", ""):
@@ -1151,7 +1310,7 @@ class DriveWidget(Static, can_focus=True):
             else:
                 health_col = SUCCESS
 
-            u_str = smart.unsafe_shutdowns.strip()
+            u_str = smart.unsafe_shutdowns
             if u_str in ("N/A", "?", ""):
                 pwr_cut_col = MUTED
             elif u_str in ("0", "0x0"):
@@ -1159,7 +1318,7 @@ class DriveWidget(Static, can_focus=True):
             else:
                 pwr_cut_col = WARNING
 
-            t1_str = smart.therm_t1.strip()
+            t1_str = smart.therm_t1
             if t1_str in ("N/A", "?", ""):
                 t1_col = MUTED
             elif t1_str in ("0s", "0"):
@@ -1173,11 +1332,11 @@ class DriveWidget(Static, can_focus=True):
             table.add_row(
                 LBL_LATENCY,
                 Text(lat_str, style=f"bold {lat_col}"),
-                "",
+                " ",
                 Text.assemble(LBL_BUSY, (f"{util_pct:>5.1f}%", f"bold {util_col}")),
-                "",
+                " ",
                 Text.assemble(LBL_CRITICAL, (f"{c_str:>6}", f"bold {crit_col}")),
-                "",
+                " ",
                 Text.assemble(LBL_PWR_CYC, (f"{smart.power_cycles:>7}", f"bold {FG}")),
             )
 
@@ -1185,11 +1344,11 @@ class DriveWidget(Static, can_focus=True):
             table.add_row(
                 LBL_TOTAL_RD,
                 Text(smart.tbr, style=f"bold {SUCCESS}"),
-                "",
+                " ",
                 Text.assemble(LBL_HEALTH, (f"{h_str:>6}", f"bold {health_col}")),
-                "",
+                " ",
                 Text.assemble(LBL_ERRORS, (f"{m_str:>6}", f"bold {err_col}")),
-                "",
+                " ",
                 Text.assemble(LBL_PWR_HRS, (f"{smart.power_on_hours:>7}", f"bold {FG}")),
             )
 
@@ -1197,20 +1356,17 @@ class DriveWidget(Static, can_focus=True):
             table.add_row(
                 LBL_TOTAL_WR,
                 Text(smart.tbw, style=f"bold {ACCENT}"),
-                "",
+                " ",
                 Text.assemble(LBL_TEMP, (f"{smart.temp:>6}", f"bold {TEMP_COL}")),
-                "",
+                " ",
                 Text.assemble(LBL_T1_TIME, (f"{t1_str:>6}", f"bold {t1_col}")),
-                "",
+                " ",
                 Text.assemble(LBL_PWR_CUT, (f"{u_str:>7}", f"bold {pwr_cut_col}")),
             )
 
         self.update(table)
 
 
-# ============================================================================
-# 5. SCREENS, MESSAGES & APPLICATION LIFECYCLE
-# ============================================================================
 class ShortcutsScreen(ModalScreen[None]):
     AUTO_FOCUS = None
     BINDINGS = [
@@ -1263,20 +1419,19 @@ class ShortcutsScreen(ModalScreen[None]):
         self.dismiss(None)
 
 
-class TopologyLoaded(Message):
-    """Deliver an immutable lsblk topology snapshot (or None on transient failure)."""
-
-    def __init__(self, topology: frozendict[str, DeviceMeta] | None) -> None:
-        super().__init__()
-        self.topology = topology
-
-
 class SmartLoaded(Message):
-    """Deliver immutable per-device SMART/hwmon updates for successful queries only."""
+    """Deliver immutable per-device SMART/hwmon updates, I/O snapshots, and diskseq guards."""
 
-    def __init__(self, updates: frozendict[str, SmartInfo]) -> None:
+    def __init__(
+        self,
+        updates: frozendict[str, SmartInfo],
+        polled_ios: frozendict[str, int | None],
+        polled_seq: frozendict[str, int],
+    ) -> None:
         super().__init__()
         self.updates = updates
+        self.polled_ios = polled_ios
+        self.polled_seq = polled_seq
 
 
 class SyncFinished(Message):
@@ -1311,37 +1466,79 @@ class MainScreen(Screen[None]):
     def __init__(self) -> None:
         super().__init__()
         self.meta: dict[str, DeviceMeta] = {}
+        self.device_sig: dict[str, tuple[int, int]] = {}
+        self.last_smart_ios: dict[str, int | None] = {}
         self.drive_widgets: dict[str, DriveWidget] = {}
-        self._topology_worker: Worker[None] | None = None
         self._smart_worker: Worker[None] | None = None
-        self._topology_dirty = False
-        self._topology_retry_countdown = 0
-        self._topology_retries_left = 0
+        self._keepalive_timer: Timer | None = None
         self._smart_dirty = False
         self._syncing = False
         self._ticking = False
+
+        self.help_button = Button("󰌌 F1", id="btn_help")
+        self.help_button.can_focus = False
         self.sync_button = Button("󰚰 Sync", id="btn_sync")
+        self.sync_button.can_focus = False
         self.ram_text = Static(id="ram_txt")
+        self.empty_notice = Static("No active block devices detected.", id="empty_state")
+        self.empty_notice.display = False
         self.drive_scroll = VerticalScroll(id="main_scroll")
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="ram_bar"):
-            yield Button("󰌌 F1", id="btn_help")
+            yield self.help_button
             yield self.ram_text
             yield self.sync_button
-        yield self.drive_scroll
+        with self.drive_scroll:
+            yield self.empty_notice
 
     async def on_mount(self) -> None:
         await self.tick()
-        self._topology_retries_left = 3
-        self._request_topology_refresh()
-        self._request_smart_refresh()
         self.set_interval(1.0, self.tick)
         self.set_interval(20.0, self._request_smart_refresh)
+        if _smart_access and os.geteuid() != 0:
+            self._keepalive_timer = self.set_interval(45.0, self._refresh_sudo_keepalive)
 
     def on_unmount(self) -> None:
+        if self._keepalive_timer is not None:
+            self._keepalive_timer.stop()
+            self._keepalive_timer = None
         self.app.workers.cancel_all()
-        _sudo_keepalive_stop.set()
+
+    async def _refresh_sudo_keepalive(self) -> None:
+        """Refresh sudo credentials on the event loop; stop cleanly if expired."""
+        global _smart_access
+        if not _smart_access or os.geteuid() == 0:
+            if self._keepalive_timer is not None:
+                self._keepalive_timer.stop()
+                self._keepalive_timer = None
+            return
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "sudo", "-n", "-v",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+        except OSError:
+            _smart_access = False
+            if self._keepalive_timer is not None:
+                self._keepalive_timer.stop()
+                self._keepalive_timer = None
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+        except TimeoutError:
+            _cleanup_subprocess(proc, close_transport=True)
+            return
+        except asyncio.CancelledError:
+            _cleanup_subprocess(proc, close_transport=True)
+            raise
+        if proc.returncode != 0:
+            _smart_access = False
+            if self._keepalive_timer is not None:
+                self._keepalive_timer.stop()
+                self._keepalive_timer = None
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn_sync":
@@ -1377,106 +1574,91 @@ class MainScreen(Screen[None]):
         btn = self.sync_button
         btn.set_class(state == "syncing", "-syncing")
         btn.set_class(state == "synced", "-synced")
+        btn.set_class(state == "failed", "-failed")
         btn.disabled = state != "idle"
         btn.label = {
             "syncing": "󱑂 Syncing",
             "synced": "󰄬 Synced!",
-            "failed": "Failed!",
+            "failed": "󰅖 Failed!",
             "idle": "󰚰 Sync",
         }[state]
         if state == "idle":
             self._syncing = False
 
     # ------------------------------------------------------------------------
-    # Track A: Event-driven topology refresh (lsblk)
-    # ------------------------------------------------------------------------
-    def _request_topology_refresh(self) -> None:
-        if self._topology_worker is None or self._topology_worker.is_finished:
-            self._topology_dirty = False
-            self._topology_retry_countdown = 0
-            self._topology_worker = self._fetch_topology()
-        else:
-            self._topology_dirty = True
-
-    @work(thread=True, group="topology")
-    def _fetch_topology(self) -> None:
-        worker = get_current_worker()
-        topology = SysStatParser.get_basic_metadata()
-        if not worker.is_cancelled:
-            self.post_message(TopologyLoaded(topology))
-
-    def on_topology_loaded(self, event: TopologyLoaded) -> None:
-        self._topology_worker = None
-        if event.topology is None:
-            if self._topology_dirty:
-                self._request_topology_refresh()
-            elif self._topology_retries_left > 0:
-                self._topology_retries_left -= 1
-                self._topology_retry_countdown = 5
-            return
-
-        missing_any = False
-        for dev in self.drive_widgets:
-            topo = event.topology.get(dev)
-            if topo is None:
-                missing_any = True
-                continue
-            prev = self.meta.get(dev)
-            if prev is not None and prev.model in ("N/A", topo.model):
-                self.meta[dev] = replace(topo, smart=prev.smart)
-            else:
-                self.meta[dev] = topo
-
-        if self._topology_dirty:
-            self._request_topology_refresh()
-        elif missing_any and self._topology_retries_left > 0:
-            self._topology_retries_left -= 1
-            self._topology_retry_countdown = 5
-
-    # ------------------------------------------------------------------------
-    # Track B: Periodic SMART / hwmon polling (20s + hotplug)
+    # Async SMART / hwmon Polling (20s + hotplug/replacement)
     # ------------------------------------------------------------------------
     def _request_smart_refresh(self) -> None:
-        targets = tuple(
-            (dev, self.meta.get(dev, DeviceMeta()).rota)
-            for dev in self.drive_widgets
-            if not dev.startswith(_NO_SMART_PREFIXES)
-        )
+        targets: list[tuple[str, bool, bool, int | None, int]] = []
+        for dev, widget in self.drive_widgets.items():
+            if dev.startswith(_NO_SMART_PREFIXES):
+                continue
+            sig = self.device_sig.get(dev)
+            if sig is None:
+                continue
+            rota = self.meta.get(dev, DeviceMeta()).rota
+            cur_ios = widget.total_ios
+            if rota:
+                prev_ios = self.last_smart_ios.get(dev)
+                allow_hwmon = prev_ios is None or (cur_ios is not None and cur_ios != prev_ios)
+            else:
+                allow_hwmon = True
+            targets.append((dev, rota, allow_hwmon, cur_ios, sig[0]))
+
         if not targets:
             return
         if self._smart_worker is None or self._smart_worker.is_finished:
             self._smart_dirty = False
-            self._smart_worker = self._fetch_smart(targets)
+            self._smart_worker = self._fetch_smart(tuple(targets))
         else:
             self._smart_dirty = True
 
-    @work(thread=True, group="smart")
-    def _fetch_smart(self, targets: tuple[tuple[str, bool], ...]) -> None:
+    @work(group="smart")
+    async def _fetch_smart(
+        self,
+        targets: tuple[tuple[str, bool, bool, int | None, int], ...],
+    ) -> None:
         worker = get_current_worker()
+        sem = asyncio.Semaphore(8)
+
+        async def _probe(
+            item: tuple[str, bool, bool, int | None, int],
+        ) -> tuple[str, SmartInfo | None, int | None, int]:
+            dev, rota, allow_hwmon, cur_ios, seq = item
+            async with sem:
+                info = await SysStatParser.get_smart_data_async(
+                    dev,
+                    is_rotational=rota,
+                    allow_hwmon=allow_hwmon,
+                )
+            return dev, info, cur_ios, seq
+
+        results = await asyncio.gather(*(_probe(item) for item in targets))
+        if worker.is_cancelled:
+            return
+
         updates: dict[str, SmartInfo] = {}
-        if len(targets) == 1:
-            dev, rota = targets[0]
-            if (info := SysStatParser.get_smart_data(dev, is_rotational=rota)) is not None:
+        polled_ios: dict[str, int | None] = {}
+        polled_seq: dict[str, int] = {}
+        for dev, info, cur_ios, seq in results:
+            polled_ios[dev] = cur_ios
+            polled_seq[dev] = seq
+            if info is not None:
                 updates[dev] = info
-        else:
-            def _query(item: tuple[str, bool]) -> tuple[str, SmartInfo | None]:
-                d, r = item
-                return d, SysStatParser.get_smart_data(d, is_rotational=r)
 
-            with ThreadPoolExecutor(max_workers=min(8, len(targets))) as executor:
-                for dev, info in executor.map(_query, targets):
-                    if worker.is_cancelled:
-                        return
-                    if info is not None:
-                        updates[dev] = info
-
-        if not worker.is_cancelled:
-            self.post_message(SmartLoaded(frozendict(updates)))
+        self.post_message(
+            SmartLoaded(frozendict(updates), frozendict(polled_ios), frozendict(polled_seq))
+        )
 
     def on_smart_loaded(self, event: SmartLoaded) -> None:
         self._smart_worker = None
-        for dev, smart in event.updates.items():
-            if dev in self.drive_widgets and (cur := self.meta.get(dev)) is not None:
+        for dev, seq in event.polled_seq.items():
+            sig = self.device_sig.get(dev)
+            if sig is None or sig[0] != seq:
+                continue
+            if (ios := event.polled_ios.get(dev)) is not None:
+                self.last_smart_ios[dev] = ios
+            if (smart := event.updates.get(dev)) is not None and (cur := self.meta.get(dev)) is not None:
                 self.meta[dev] = replace(cur, smart=_merge_smart(cur.smart, smart))
         if self._smart_dirty:
             self._request_smart_refresh()
@@ -1567,13 +1749,12 @@ class MainScreen(Screen[None]):
                 )
             )
 
-            current_drives = SysStatParser.discover_block_devices()
-            if current_drives is None:
+            current_devices = SysStatParser.discover_block_devices()
+            if current_devices is None:
                 return
 
             is_initial = not self.drive_widgets
-            current_set = set(current_drives)
-            removed = self.drive_widgets.keys() - current_set
+            removed = self.drive_widgets.keys() - current_devices.keys()
 
             focus_restore_idx: int | None = None
             if removed:
@@ -1583,21 +1764,43 @@ class MainScreen(Screen[None]):
                 for dev in removed:
                     await self.drive_widgets.pop(dev).remove()
                     self.meta.pop(dev, None)
+                    self.device_sig.pop(dev, None)
+                    self.last_smart_ios.pop(dev, None)
 
             new_widgets: list[DriveWidget] = []
-            for dev in current_drives:
+            needs_smart_refresh = False
+
+            for dev, sig in current_devices.items():
+                diskseq, sectors = sig
                 if dev not in self.drive_widgets:
                     widget = DriveWidget(id=f"drive_{dev.encode().hex()}", dev_name=dev)
                     self.drive_widgets[dev] = widget
-                    self.meta[dev] = SysStatParser.seed_device_meta(dev)
+                    self.meta[dev] = SysStatParser.read_device_meta(dev, sectors)
+                    self.device_sig[dev] = sig
                     new_widgets.append(widget)
+                    needs_smart_refresh = True
+                else:
+                    prev_seq, prev_sectors = self.device_sig[dev]
+                    if diskseq != prev_seq:
+                        self.drive_widgets[dev].reset_device_state()
+                        self.meta[dev] = SysStatParser.read_device_meta(dev, sectors)
+                        self.device_sig[dev] = sig
+                        self.last_smart_ios.pop(dev, None)
+                        needs_smart_refresh = True
+                    elif sectors != prev_sectors:
+                        fresh_meta = SysStatParser.read_device_meta(dev, sectors)
+                        prev_meta = self.meta.get(dev)
+                        self.meta[dev] = (
+                            replace(fresh_meta, smart=prev_meta.smart)
+                            if prev_meta is not None
+                            else fresh_meta
+                        )
+                        self.device_sig[dev] = sig
 
             if new_widgets:
                 await self.drive_scroll.mount_all(new_widgets)
-                if not is_initial:
-                    self._topology_retries_left = 3
-                    self._request_topology_refresh()
-                    self._request_smart_refresh()
+
+            self.empty_notice.display = not self.drive_widgets
 
             if is_initial and self.drive_widgets:
                 next(iter(self.drive_widgets.values())).focus()
@@ -1608,15 +1811,13 @@ class MainScreen(Screen[None]):
                     target.focus()
                     target.scroll_visible()
 
-            if self._topology_retry_countdown > 0:
-                self._topology_retry_countdown -= 1
-                if self._topology_retry_countdown == 0:
-                    self._request_topology_refresh()
-
             stats_map = SysStatParser.get_all_block_stats(set(self.drive_widgets))
             for dev, widget in self.drive_widgets.items():
                 if (curr := stats_map.get(dev)) is not None:
                     widget.tick_update(curr, self.meta.get(dev, DeviceMeta()))
+
+            if needs_smart_refresh:
+                self._request_smart_refresh()
         finally:
             self._ticking = False
 
@@ -1644,7 +1845,7 @@ class IOMonitorApp(App[None]):
     Button#btn_help, Button#btn_sync {{
         height: 1;
         min-width: 0;
-        width: 8;
+        width: 11;
         border: none;
         background: {ACCENT};
         color: {BG};
@@ -1673,6 +1874,20 @@ class IOMonitorApp(App[None]):
     Button#btn_sync.-synced {{
         background: {SUCCESS};
         color: {BG};
+    }}
+
+    Button#btn_sync.-failed {{
+        background: {ERROR};
+        color: {BG};
+    }}
+
+    #empty_state {{
+        width: 1fr;
+        height: auto;
+        padding: 2 1;
+        text-align: center;
+        color: {LABEL_COL};
+        text-style: italic;
     }}
 
     ShortcutsScreen {{
@@ -1739,8 +1954,4 @@ class IOMonitorApp(App[None]):
 
 if __name__ == "__main__":
     ensure_smart_access()
-    app = IOMonitorApp()
-    try:
-        app.run()
-    finally:
-        _sudo_keepalive_stop.set()
+    IOMonitorApp().run()
