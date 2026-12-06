@@ -60,10 +60,21 @@ else
     readonly E_R='' E_NC=''
 fi
 
-log_info() { printf '%s:: %s%s\n' "$C_B" "$1" "$C_NC"; }
-log_ok()   { printf '%s:: %s%s\n' "$C_G" "$1" "$C_NC"; }
-log_warn() { printf '%s:: %s%s\n' "$C_Y" "$1" "$C_NC"; }
-log_err()  { printf '%s!! %s%s\n' "$E_R" "$1" "$E_NC" >&2; }
+log_info()    { printf '%s:: %s%s\n' "$C_B" "$1" "$C_NC"; }
+log_ok()      { printf '%s:: %s%s\n' "$C_G" "$1" "$C_NC"; }
+log_warn()    { printf '%s:: %s%s\n' "$C_Y" "$1" "$C_NC"; }
+log_err()     { printf '%s!! %s%s\n' "$E_R" "$1" "$E_NC" >&2; }
+log_offline() { log_warn 'No internet connection detected. Please connect to the internet and re-run to sync mirrors.'; }
+
+PACMAN_LAST_NET_ERR=0
+
+# Uses libcurl (same transport stack as pacman) so VPNs, IPv6-only links, and
+# http(s)_proxy/all_proxy work without routing-table false negatives.
+has_internet() {
+    command -v curl &>/dev/null || return 0
+    curl -fsSI --connect-timeout 3 --max-time 5 https://fastly.mirror.pkgbuild.com/ -o /dev/null 2>/dev/null ||
+        curl -fsSI --connect-timeout 3 --max-time 5 https://archlinux.org/ -o /dev/null 2>/dev/null
+}
 
 discover_pacman_lock() {
     local db_path='/var/lib/pacman' detected=''
@@ -278,6 +289,7 @@ is_cachyos() {
 run_pacman() {
     local deadline=$(( BASH_MONOSECONDS + PACMAN_LOCK_WAIT ))
     local announced=0 rc=0 err_tmp
+    PACMAN_LAST_NET_ERR=0
     err_tmp=$(mktemp) || return
     register_tmp "$err_tmp"
 
@@ -325,6 +337,9 @@ run_pacman() {
         fi
 
         if [[ -s $err_tmp ]]; then
+            if grep -qiE 'could not resolve host|could( not|n'\''t) connect to server|failed to connect to|network is unreachable|no route to host|resolving timed out|connection timed out|operation too slow|download library error' "$err_tmp"; then
+                PACMAN_LAST_NET_ERR=1
+            fi
             cat -- "$err_tmp" >&2
         fi
         release_tmp "$err_tmp"
@@ -394,9 +409,17 @@ configure_arch_timer() {
 sync_arch() {
     local cdn_primary=0 reflector_updated=0 skip_sync=0 sync_ok=0 rc=0
 
+    if ! has_internet; then
+        log_offline
+        return 0
+    fi
+
     if ! has_active_network_mirrors "$TARGET_FILE"; then
-        apply_arch_fallback_mirrorlist
-        cdn_primary=1
+        if apply_arch_fallback_mirrorlist; then
+            cdn_primary=1
+        else
+            log_warn "Could not write fallback mirrorlist to $TARGET_FILE; continuing."
+        fi
     fi
 
     if ! command -v reflector &>/dev/null; then
@@ -410,19 +433,31 @@ sync_arch() {
                 log_warn "Pacman lock timed out (status $rc); continuing with current mirrorlist."
                 return 0
             fi
+            if ! has_internet || (( cdn_primary && PACMAN_LAST_NET_ERR )); then
+                log_offline
+                return 0
+            fi
             if (( ! cdn_primary )); then
-                apply_arch_fallback_mirrorlist
-                cdn_primary=1
-                if run_pacman -Syu --needed --noconfirm reflector; then
-                    :
-                else
-                    rc=$?
-                    is_cancel_rc "$rc" && return "$rc"
-                    if (( rc == LOCK_TIMEOUT_RC )); then
-                        log_warn "Pacman lock timed out (status $rc); continuing with CDN fallback mirrors."
-                        return 0
+                if apply_arch_fallback_mirrorlist; then
+                    cdn_primary=1
+                    if run_pacman -Syu --needed --noconfirm reflector; then
+                        :
+                    else
+                        rc=$?
+                        is_cancel_rc "$rc" && return "$rc"
+                        if (( rc == LOCK_TIMEOUT_RC )); then
+                            log_warn "Pacman lock timed out (status $rc); continuing with CDN fallback mirrors."
+                            return 0
+                        fi
+                        if (( PACMAN_LAST_NET_ERR )) || ! has_internet; then
+                            log_offline
+                            return 0
+                        fi
+                        log_warn "Reflector installation failed (status $rc); keeping CDN fallback mirrors."
+                        skip_sync=1
                     fi
-                    log_warn "Reflector installation failed (status $rc); keeping CDN fallback mirrors."
+                else
+                    log_warn "Could not write fallback mirrorlist to $TARGET_FILE; skipping reflector install retry."
                     skip_sync=1
                 fi
             else
@@ -434,56 +469,70 @@ sync_arch() {
 
     if command -v reflector &>/dev/null; then
         log_info 'Fetching up to 20 fresh score-sorted HTTPS backup mirrors...'
-        local reflector_tmp merged_tmp mirror_count=0 backup_count=0 top_backup=''
+        local reflector_tmp='' merged_tmp='' mirror_count=0 backup_count=0 top_backup=''
         local -a reflector_cmd=(reflector "${REFLECTOR_ARGS[@]}")
 
-        reflector_tmp=$(mktemp)
-        register_tmp "$reflector_tmp"
-        reflector_cmd+=(--save "$reflector_tmp")
+        if reflector_tmp=$(mktemp); then
+            register_tmp "$reflector_tmp"
+            reflector_cmd+=(--save "$reflector_tmp")
 
-        # Prevent sudo-preserved HOME/XDG_CACHE_HOME from leaving root-owned cache in user $HOME.
-        if (( EUID == 0 )); then
-            reflector_cmd=(env HOME=/root XDG_CACHE_HOME=/root/.cache "${reflector_cmd[@]}")
-        fi
+            # Prevent sudo-preserved HOME/XDG_CACHE_HOME from leaving root-owned cache in user $HOME.
+            if (( EUID == 0 )); then
+                reflector_cmd=(env HOME=/root XDG_CACHE_HOME=/root/.cache "${reflector_cmd[@]}")
+            fi
 
-        if command -v timeout &>/dev/null; then
-            reflector_cmd=(timeout -k "$REFLECTOR_KILL_AFTER" "$REFLECTOR_TIMEOUT" "${reflector_cmd[@]}")
-        fi
+            if command -v timeout &>/dev/null; then
+                reflector_cmd=(timeout -k "$REFLECTOR_KILL_AFTER" "$REFLECTOR_TIMEOUT" "${reflector_cmd[@]}")
+            fi
 
-        if "${reflector_cmd[@]}"; then
-            rc=0
-        else
-            rc=$?
-        fi
-
-        if (( rc == 0 )) && inspect_https_mirrors "$reflector_tmp" mirror_count; then
-            mkdir -p -- "${TARGET_FILE%/*}"
-            merged_tmp=$(mktemp "${TARGET_FILE}.tmp.XXXXXX")
-            register_tmp "$merged_tmp"
-
-            merge_cdn_and_reflector_mirrors "$reflector_tmp" "$merged_tmp" backup_count top_backup
-            chmod 0644 "$merged_tmp"
-            mv -fT -- "$merged_tmp" "$TARGET_FILE"
-            untrack_tmp "$merged_tmp"
-            release_tmp "$reflector_tmp"
-
-            cdn_primary=1
-            reflector_updated=1
-            if (( backup_count > 0 )); then
-                log_ok "Installed global CDN mirrors + ${backup_count} score-sorted HTTPS backups (top backup: ${top_backup})."
+            if "${reflector_cmd[@]}"; then
+                rc=0
             else
-                log_ok "Installed global CDN mirrors (${mirror_count} reflector entries matched CDN)."
+                rc=$?
+            fi
+
+            if (( rc == 0 )) && inspect_https_mirrors "$reflector_tmp" mirror_count; then
+                if mkdir -p -- "${TARGET_FILE%/*}" &&
+                   merged_tmp=$(mktemp "${TARGET_FILE}.tmp.XXXXXX"); then
+                    register_tmp "$merged_tmp"
+                    if merge_cdn_and_reflector_mirrors "$reflector_tmp" "$merged_tmp" backup_count top_backup &&
+                       chmod 0644 "$merged_tmp" &&
+                       mv -fT -- "$merged_tmp" "$TARGET_FILE"; then
+                        untrack_tmp "$merged_tmp"
+                        release_tmp "$reflector_tmp"
+                        cdn_primary=1
+                        reflector_updated=1
+                        if (( backup_count > 0 )); then
+                            log_ok "Installed global CDN mirrors + ${backup_count} score-sorted HTTPS backups (top backup: ${top_backup})."
+                        else
+                            log_ok "Installed global CDN mirrors (${mirror_count} reflector entries matched CDN)."
+                        fi
+                    else
+                        release_tmp "$merged_tmp"
+                        release_tmp "$reflector_tmp"
+                        log_warn "Could not install updated mirrorlist to $TARGET_FILE; keeping current mirrorlist."
+                    fi
+                else
+                    release_tmp "$reflector_tmp"
+                    log_warn "Could not stage updated mirrorlist in ${TARGET_FILE%/*}; keeping current mirrorlist."
+                fi
+            else
+                release_tmp "$reflector_tmp"
+                is_cancel_rc "$rc" && return "$rc"
+                if ! has_internet; then
+                    log_offline
+                    return 0
+                fi
+                if (( rc == 124 || rc == 137 )); then
+                    log_warn "Reflector timed out after ${REFLECTOR_TIMEOUT}s; keeping current mirrorlist."
+                elif (( rc != 0 )); then
+                    log_warn "Reflector failed (status $rc); keeping current mirrorlist."
+                else
+                    log_warn 'Reflector returned 0 active HTTPS mirrors; keeping current mirrorlist.'
+                fi
             fi
         else
-            release_tmp "$reflector_tmp"
-            is_cancel_rc "$rc" && return "$rc"
-            if (( rc == 124 || rc == 137 )); then
-                log_warn "Reflector timed out after ${REFLECTOR_TIMEOUT}s; keeping current mirrorlist."
-            elif (( rc != 0 )); then
-                log_warn "Reflector failed (status $rc); keeping current mirrorlist."
-            else
-                log_warn 'Reflector returned 0 active HTTPS mirrors; keeping current mirrorlist.'
-            fi
+            log_warn 'Could not create temporary file for reflector; keeping current mirrorlist.'
         fi
     fi
 
@@ -500,6 +549,12 @@ sync_arch() {
         is_cancel_rc "$rc" && return "$rc"
         if (( rc == LOCK_TIMEOUT_RC )); then
             log_warn "Pacman lock timed out (status $rc); mirrorlist updated without database refresh."
+        elif ! has_internet || (( cdn_primary && PACMAN_LAST_NET_ERR )); then
+            if (( reflector_updated || cdn_primary )); then
+                configure_arch_timer
+            fi
+            log_offline
+            return 0
         elif (( cdn_primary )); then
             # Global CDNs are already primary; force-refresh without clobbering backup mirrors.
             log_warn 'Database sync failed with global CDN primary; forcing full refresh...'
@@ -508,18 +563,31 @@ sync_arch() {
             else
                 rc=$?
                 is_cancel_rc "$rc" && return "$rc"
+                if (( PACMAN_LAST_NET_ERR )) || ! has_internet; then
+                    configure_arch_timer
+                    log_offline
+                    return 0
+                fi
                 log_warn "Database synchronization failed even on forced refresh (status $rc)."
             fi
         else
-            apply_arch_fallback_mirrorlist
-            cdn_primary=1
-            # Force refresh only during recovery from a failed synchronization.
-            if run_pacman -Syy; then
-                sync_ok=1
+            if apply_arch_fallback_mirrorlist; then
+                cdn_primary=1
+                # Force refresh only during recovery from a failed synchronization.
+                if run_pacman -Syy; then
+                    sync_ok=1
+                else
+                    rc=$?
+                    is_cancel_rc "$rc" && return "$rc"
+                    if (( PACMAN_LAST_NET_ERR )) || ! has_internet; then
+                        configure_arch_timer
+                        log_offline
+                        return 0
+                    fi
+                    log_warn "Database synchronization failed even with fallback mirrors (status $rc)."
+                fi
             else
-                rc=$?
-                is_cancel_rc "$rc" && return "$rc"
-                log_warn "Database synchronization failed even with fallback mirrors (status $rc)."
+                log_warn "Could not write fallback mirrorlist to $TARGET_FILE; skipping forced refresh."
             fi
         fi
     fi
@@ -542,21 +610,6 @@ main() {
     ensure_root "$@"
 
     local rc=0
-    if is_cachyos; then
-        log_info 'CachyOS detected; preserving its mirrors and skipping reflector.'
-        if run_pacman -Sy; then
-            log_ok 'Mirror setup complete.'
-            if [[ -t 1 ]]; then
-                log_info 'Note: run "sudo pacman -Syu" before manually installing new packages.'
-            fi
-        else
-            rc=$?
-            is_cancel_rc "$rc" && return "$rc"
-            log_warn "Database refresh incomplete (status $rc); preserving CachyOS mirrors."
-        fi
-        return 0
-    fi
-
     if has_local_file_mirrors "$TARGET_FILE"; then
         log_info 'Local file repository mirrors detected; preserving mirrorlist.'
         if run_pacman -Sy; then
@@ -565,6 +618,29 @@ main() {
             rc=$?
             is_cancel_rc "$rc" && return "$rc"
             log_warn "Local database refresh incomplete (status $rc); preserving local mirrorlist."
+        fi
+        return 0
+    fi
+
+    if is_cachyos; then
+        log_info 'CachyOS detected; preserving its mirrors and skipping reflector.'
+        if ! has_internet; then
+            log_offline
+            return 0
+        fi
+        if run_pacman -Sy; then
+            log_ok 'Mirror setup complete.'
+            if [[ -t 1 ]]; then
+                log_info 'Note: run "sudo pacman -Syu" before manually installing new packages.'
+            fi
+        else
+            rc=$?
+            is_cancel_rc "$rc" && return "$rc"
+            if (( PACMAN_LAST_NET_ERR )) || ! has_internet; then
+                log_offline
+            else
+                log_warn "Database refresh incomplete (status $rc); preserving CachyOS mirrors."
+            fi
         fi
         return 0
     fi
