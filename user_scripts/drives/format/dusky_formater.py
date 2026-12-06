@@ -542,7 +542,9 @@ def verify_exclusive_access(paths: list[str]) -> None:
     """Confirm no kernel holder (e.g., secondary multi-device FS member or VM) holds O_EXCL."""
     for path in paths:
         try:
-            fd = os.open(path, os.O_RDWR | os.O_EXCL | os.O_NONBLOCK)
+            # O_RDONLY avoids triggering udev IN_CLOSE_WRITE / async BLKRRPART on whole disks
+            # while still enforcing kernel BLK_OPEN_EXCL holder checks.
+            fd = os.open(path, os.O_RDONLY | os.O_EXCL | os.O_NONBLOCK)
         except OSError as exc:
             raise ValueError(
                 f"Device {path} is busy or held exclusively by the kernel "
