@@ -23,7 +23,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -59,11 +59,14 @@ from config import (
     config_path,
     control_socket_path,
     detect_gpus,
+    ensure_jsonl_newline_boundary,
     gpu_runtime_status,
     load_config,
+    load_session_turns,
+    new_session_path,
     release_daemon_lock,
+    resolve_session_target,
     runtime_log_path,
-    sessions_dir,
     update_config_values,
     verify_gguf_file,
 )
@@ -288,6 +291,8 @@ class VoicePipeline:
         llama_mgr: LlamaServerManager,
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        resume_path: Path | None = None,
+        resume_turns: Sequence[tuple[str, str]] | None = None,
     ) -> None:
         self._cfg = cfg
         self._llama_mgr = llama_mgr
@@ -334,12 +339,42 @@ class VoicePipeline:
         self._threads: list[threading.Thread] = []
         self._last_activity_at: float = time.monotonic()
         self._started_at: float = self._last_activity_at
+        self._transcript_lock = threading.Lock()
         self._transcript_file: Path | None = None
-        if cfg.logging.save_transcripts:
-            sdir = sessions_dir()
-            sdir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            self._transcript_file = sdir / f"session_{stamp}.jsonl"
+        self._resumed: bool = False
+        self._loaded_turns: int = 0
+        self._session_id: str = ""
+        self._session_path: Path | None = None
+
+        if resume_path is not None:
+            resolved_resume = resume_path.expanduser().resolve()
+            self._resumed = True
+            self._loaded_turns = self._history.load_turns(resume_turns or ())
+            self._session_id = resolved_resume.stem
+            self._session_path = resolved_resume
+            if cfg.logging.save_transcripts:
+                if os.access(resolved_resume, os.W_OK):
+                    ensure_jsonl_newline_boundary(resolved_resume)
+                    self._transcript_file = resolved_resume
+                else:
+                    fallback = new_session_path()
+                    logger.warning(
+                        "Resumed session %s is read-only; new turns will be saved to %s",
+                        resolved_resume,
+                        fallback,
+                    )
+                    self._transcript_file = fallback
+                    self._session_id = fallback.stem
+                    self._session_path = fallback
+        else:
+            if cfg.logging.save_transcripts:
+                new_path = new_session_path()
+                self._transcript_file = new_path
+                self._session_id = new_path.stem
+                self._session_path = new_path
+            else:
+                self._session_id = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                self._session_path = None
 
     @property
     def is_paused(self) -> bool:
@@ -366,6 +401,26 @@ class VoicePipeline:
         return self._history.turn_count
 
     @property
+    def session_id(self) -> str:
+        with self._transcript_lock:
+            return self._session_id
+
+    @property
+    def session_path(self) -> Path | None:
+        with self._transcript_lock:
+            return self._session_path
+
+    @property
+    def is_resumed(self) -> bool:
+        with self._transcript_lock:
+            return self._resumed
+
+    @property
+    def loaded_turns(self) -> int:
+        with self._transcript_lock:
+            return self._loaded_turns
+
+    @property
     def last_activity_at(self) -> float:
         return self._last_activity_at
 
@@ -388,7 +443,11 @@ class VoicePipeline:
             self._threads.append(t)
             t.start()
         logger.info(
-            "Voice pipeline started (mode=%s, vad=%s, duplex=%s->%s, tts=%s)",
+            "Voice pipeline started (session=%s, resumed=%s, loaded_turns=%d/%d, mode=%s, vad=%s, duplex=%s->%s, tts=%s)",
+            self.session_id,
+            self.is_resumed,
+            self.loaded_turns,
+            self.turn_count,
             self._cfg.audio.listen_mode,
             self.vad_engine_name,
             self._cfg.audio.duplex_mode,
@@ -505,8 +564,21 @@ class VoicePipeline:
         self._drain_queue(self._tts_q)
         self._audio_ch.put_control(AudioControl("reset"))
         self._history.reset()
+        with self._transcript_lock:
+            if self._cfg.logging.save_transcripts:
+                if self._resumed or self._transcript_file is None or self._transcript_file.exists():
+                    rotated = new_session_path()
+                    self._transcript_file = rotated
+                    self._session_id = rotated.stem
+                    self._session_path = rotated
+            else:
+                self._transcript_file = None
+                self._session_id = f"session_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                self._session_path = None
+            self._resumed = False
+            self._loaded_turns = 0
         self.touch_activity()
-        logger.info("Conversation history and session turn state reset")
+        logger.info("Conversation history and session turn state reset (session=%s)", self.session_id)
 
     def update_config(self, cfg: DuskyConfig) -> None:
         self._ptt_indicator.set_enabled(cfg.audio.ptt_indicator)
@@ -570,18 +642,27 @@ class VoicePipeline:
 
     def _log_completed_turn(self, user_text: str, assistant_text: str, ts: float) -> None:
         self.touch_activity()
-        if self._transcript_file is None:
+        if not self._cfg.logging.save_transcripts:
             return
         record = {
             "timestamp": datetime.fromtimestamp(ts).isoformat(timespec="seconds"),
             "user": user_text,
             "assistant": assistant_text,
         }
-        try:
-            with self._transcript_file.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-        except OSError as exc:
-            logger.debug("Failed writing session transcript: %s", exc)
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        with self._transcript_lock:
+            target = self._transcript_file
+            if target is None:
+                target = new_session_path()
+                self._transcript_file = target
+                self._session_id = target.stem
+                self._session_path = target
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("a", encoding="utf-8") as fh:
+                    fh.write(line)
+            except OSError as exc:
+                logger.debug("Failed writing session transcript: %s", exc)
 
     # === Pipeline Worker Loops ===
 
@@ -946,25 +1027,82 @@ class DuskyModelDaemon:
         logger.info("Bound standalone control socket at %s", self._sock_path)
         return sock
 
-    def _start_session(self) -> dict[str, Any]:
-        if self._pipeline is not None:
-            if self._pipeline.is_paused:
-                self._pipeline.toggle_pause()
-            return self._status_payload(event="already_active")
+    def _start_session(self, *, resume_target: str | None = None) -> dict[str, Any]:
+        resume_path: Path | None = None
+        resume_turns: list[tuple[str, str]] | None = None
+        warnings: list[str] = []
 
-        # Validate llama-server binary and GGUF model upfront without double hardware/port probing.
+        if resume_target is not None:
+            try:
+                resume_path = resolve_session_target(resume_target)
+                turns, meta = load_session_turns(resume_path)
+            except (FileNotFoundError, ValueError, OSError) as exc:
+                return {"ok": False, "error": str(exc), "state": self.session_state}
+            if not turns:
+                return {
+                    "ok": False,
+                    "error": f"Session has no valid turns to resume: {resume_path}",
+                    "state": self.session_state,
+                }
+            resume_turns = turns
+            malformed = int(meta.get("malformed_lines", 0))
+            if malformed > 0:
+                warnings.append(f"skipped {malformed} malformed line(s) in {resume_path.name}")
+
+        if self._pipeline is not None:
+            if resume_path is None:
+                if self._pipeline.is_paused:
+                    self._pipeline.toggle_pause()
+                return self._status_payload(event="already_active")
+            cur_path = self._pipeline.session_path
+            if cur_path is not None and cur_path.resolve() == resume_path.resolve():
+                if self._pipeline.is_paused:
+                    self._pipeline.toggle_pause()
+                    resp = self._status_payload(event="resumed")
+                    self._publish_event({"event": "state", "ts": time.time(), **resp})
+                    return resp
+                return self._status_payload(event="already_active")
+
+        # Validate llama-server binary and GGUF model upfront before disturbing any live session.
         try:
-            self._cfg = load_config(self._cfg_file)
-            self._llama_mgr.update_config(self._cfg)
-            validate_launch_prereqs(self._cfg)
+            new_cfg = load_config(self._cfg_file)
+            validate_launch_prereqs(new_cfg)
         except (LlamaServerError, OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc), "state": self.session_state}
+
+        self._cfg = new_cfg
+        self._llama_mgr.update_config(self._cfg)
+
+        if resume_path is not None and self._cfg.generation.max_history_turns == 0:
+            warnings.append("generation.max_history_turns is 0; resumed session has 0 turns in prompt context")
+
+        old_pipeline = self._pipeline
+        if old_pipeline is not None:
+            self._pipeline = None
+            old_pipeline.stop()
+            self._llama_mgr.mark_activity()
+
+        try:
+            pipeline = VoicePipeline(
+                self._cfg,
+                self._llama_mgr,
+                on_event=self._publish_event,
+                resume_path=resume_path,
+                resume_turns=resume_turns,
+            )
+            pipeline.start()
+        except Exception as exc:
+            if old_pipeline is not None:
+                idle_resp = self._status_payload(event="stopped")
+                self._publish_event({"event": "state", "ts": time.time(), **idle_resp})
             return {"ok": False, "error": str(exc), "state": "idle"}
 
-        pipeline = VoicePipeline(self._cfg, self._llama_mgr, on_event=self._publish_event)
-        pipeline.start()
         self._pipeline = pipeline
         self._last_busy_at = time.monotonic()
-        resp = self._status_payload(event="started")
+        event_name = "resumed" if resume_path is not None else "started"
+        resp = self._status_payload(event=event_name)
+        if warnings:
+            resp["warning"] = "; ".join(warnings)
         self._publish_event({"event": "state", "ts": time.time(), **resp})
         return resp
 
@@ -1026,10 +1164,21 @@ class DuskyModelDaemon:
         self._last_busy_at = time.monotonic()
 
         if cmd == "toggle":
-            return self._stop_session() if self._pipeline is not None else self._start_session()
+            if self._pipeline is not None:
+                return self._stop_session()
+            raw_resume = req.get("resume")
+            target = str(raw_resume).strip() if isinstance(raw_resume, str) and raw_resume.strip() else None
+            return self._start_session(resume_target=target)
 
         if cmd == "start":
-            return self._start_session()
+            raw_resume = req.get("resume")
+            target = str(raw_resume).strip() if isinstance(raw_resume, str) and raw_resume.strip() else None
+            return self._start_session(resume_target=target)
+
+        if cmd == "resume":
+            raw_target = req.get("target")
+            target = str(raw_target).strip() if isinstance(raw_target, str) and raw_target.strip() else "latest"
+            return self._start_session(resume_target=target)
 
         if cmd == "stop":
             return self._stop_session()
@@ -1063,7 +1212,9 @@ class DuskyModelDaemon:
             if self._pipeline is None:
                 return self._status_payload(event="idle")
             self._pipeline.reset_conversation()
-            return self._status_payload(event="reset")
+            resp = self._status_payload(event="reset")
+            self._publish_event({"event": "state", "ts": time.time(), **resp})
+            return resp
 
         if cmd == "reload":
             return self._reload_config()
@@ -1145,6 +1296,14 @@ class DuskyModelDaemon:
             "show_thinking": self._cfg.logging.show_thinking,
             "playing": self._pipeline.is_playing if self._pipeline is not None else False,
             "turn_count": self._pipeline.turn_count if self._pipeline is not None else 0,
+            "session_id": self._pipeline.session_id if self._pipeline is not None else None,
+            "session_path": (
+                str(self._pipeline.session_path)
+                if self._pipeline is not None and self._pipeline.session_path is not None
+                else None
+            ),
+            "resumed": self._pipeline.is_resumed if self._pipeline is not None else False,
+            "loaded_turns": self._pipeline.loaded_turns if self._pipeline is not None else 0,
             "llama": self._llama_mgr.status(session_active=session_active, gpus=gpus),
             "gpu_runtime_status": gpu_runtime_status(gpus),
         }

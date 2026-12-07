@@ -260,7 +260,7 @@ session_idle_timeout_s = 0
 level = "INFO"
 
 # Save transcripts to the state dir (off by default; privacy consideration).
-save_transcripts = false
+save_transcripts = true
 
 # Print model reasoning/thinking live in watch/chat mode. This is DISPLAY only:
 # thinking is never spoken and never stored in history. It does NOT turn thinking

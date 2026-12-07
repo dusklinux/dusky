@@ -20,6 +20,7 @@ import tomllib
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -300,6 +301,209 @@ def verify_gguf_file(path: str | Path, label: str = "Model") -> Path:
     return resolved.resolve()
 
 
+# === Saved Session Discovery, Parsing & Resolution ===
+
+
+@dataclass(slots=True, frozen=True)
+class SessionSummary:
+    path: Path
+    session_id: str
+    turn_count: int
+    malformed_lines: int
+    updated_at: str
+    mtime_ns: int
+    last_user: str
+
+
+def new_session_path(base_dir: Path | None = None) -> Path:
+    """Return a collision-free session_YYYYMMDD_HHMMSS.jsonl path in sessions_dir()."""
+    sdir = sessions_dir() if base_dir is None else base_dir
+    sdir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    candidate = sdir / f"session_{stamp}.jsonl"
+    if not candidate.exists():
+        return candidate
+    suffix = 1
+    while True:
+        alt = sdir / f"session_{stamp}_{suffix}.jsonl"
+        if not alt.exists():
+            return alt
+        suffix += 1
+
+
+def ensure_jsonl_newline_boundary(path: Path) -> None:
+    """Ensure a non-empty JSONL file ends with a newline before appending new records."""
+    try:
+        with path.open("r+b") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() <= 0:
+                return
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                fh.write(b"\n")
+                fh.flush()
+    except OSError:
+        pass
+
+
+def load_session_turns(path: Path) -> tuple[list[tuple[str, str]], dict[str, Any]]:
+    """Parse a saved session JSONL file into valid (user, assistant) turn pairs and metadata."""
+    resolved = Path(path).expanduser()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"Session file not found: {resolved}")
+
+    turns: list[tuple[str, str]] = []
+    malformed_lines = 0
+    updated_at = ""
+    last_user = ""
+
+    with resolved.open("r", encoding="utf-8", errors="replace") as fh:
+        for raw_line in fh:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                malformed_lines += 1
+                continue
+            if not isinstance(rec, dict):
+                malformed_lines += 1
+                continue
+            u_raw = rec.get("user")
+            a_raw = rec.get("assistant")
+            if not isinstance(u_raw, str) or not isinstance(a_raw, str):
+                malformed_lines += 1
+                continue
+            u_text = u_raw.strip()
+            a_text = a_raw.strip()
+            if not u_text or not a_text:
+                malformed_lines += 1
+                continue
+            turns.append((u_text, a_text))
+            last_user = u_text
+            ts = rec.get("timestamp")
+            if isinstance(ts, str) and ts.strip():
+                updated_at = ts.strip()
+
+    if not updated_at:
+        try:
+            updated_at = datetime.fromtimestamp(resolved.stat().st_mtime).isoformat(timespec="seconds")
+        except OSError:
+            updated_at = ""
+
+    return turns, {
+        "malformed_lines": malformed_lines,
+        "updated_at": updated_at,
+        "last_user": last_user,
+    }
+
+
+def list_sessions(limit: int | None = None, base_dir: Path | None = None) -> list[SessionSummary]:
+    """List non-empty saved JSONL sessions ordered by (mtime_ns, filename) descending."""
+    sdir = sessions_dir() if base_dir is None else base_dir
+    if not sdir.is_dir():
+        return []
+
+    candidates: list[tuple[int, str, Path]] = []
+    try:
+        with os.scandir(sdir) as it:
+            for entry in it:
+                if not entry.name.endswith(".jsonl"):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                if not entry.is_file(follow_symlinks=True) or st.st_size <= 0:
+                    continue
+                candidates.append((st.st_mtime_ns, entry.name, Path(entry.path)))
+    except OSError:
+        return []
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    max_items = None if (limit is None or limit <= 0) else limit
+
+    summaries: list[SessionSummary] = []
+    for mtime_ns, _, path in candidates:
+        try:
+            turns, meta = load_session_turns(path)
+        except OSError:
+            continue
+        if not turns:
+            continue
+        summaries.append(
+            SessionSummary(
+                path=path.resolve(),
+                session_id=path.stem,
+                turn_count=len(turns),
+                malformed_lines=int(meta["malformed_lines"]),
+                updated_at=str(meta["updated_at"]),
+                mtime_ns=mtime_ns,
+                last_user=str(meta["last_user"]),
+            )
+        )
+        if max_items is not None and len(summaries) >= max_items:
+            break
+    return summaries
+
+
+def resolve_session_target(target: str | None = None, base_dir: Path | None = None) -> Path:
+    """Resolve a session selector ('latest', 1-based index, path, filename, ID, or unique prefix/substring)."""
+    sdir = sessions_dir() if base_dir is None else base_dir
+    cleaned = (target or "").strip()
+
+    if not cleaned or cleaned.casefold() in {"latest", "last"}:
+        sessions = list_sessions(limit=1, base_dir=sdir)
+        if not sessions:
+            raise FileNotFoundError(f"No saved sessions found in {sdir}")
+        return sessions[0].path
+
+    if cleaned.isdigit() and len(cleaned) <= 5:
+        idx = int(cleaned)
+        if idx < 1:
+            raise ValueError("Session index must be >= 1")
+        sessions = list_sessions(limit=idx, base_dir=sdir)
+        if len(sessions) < idx:
+            if not sessions:
+                raise FileNotFoundError(f"No saved sessions found in {sdir}")
+            raise FileNotFoundError(f"Session index #{idx} out of range (only {len(sessions)} saved)")
+        return sessions[idx - 1].path
+
+    explicit = Path(cleaned).expanduser()
+    if explicit.is_file():
+        return explicit.resolve()
+    if "/" in cleaned or cleaned.startswith("~"):
+        raise FileNotFoundError(f"Session file not found: {explicit}")
+
+    for candidate in (sdir / cleaned, sdir / f"{cleaned}.jsonl", sdir / f"session_{cleaned}.jsonl"):
+        if candidate.is_file():
+            return candidate.resolve()
+
+    q = cleaned.casefold()
+    all_sessions = list_sessions(limit=None, base_dir=sdir)
+    prefix_matches = [
+        s
+        for s in all_sessions
+        if s.session_id.casefold().startswith(q)
+        or s.session_id.removeprefix("session_").casefold().startswith(q)
+    ]
+    if len(prefix_matches) == 1:
+        return prefix_matches[0].path
+    if len(prefix_matches) > 1:
+        names = ", ".join(m.session_id for m in prefix_matches[:5])
+        raise ValueError(f"Ambiguous session target {cleaned!r}; matches: {names}")
+
+    sub_matches = [s for s in all_sessions if q in s.session_id.casefold()]
+    if len(sub_matches) == 1:
+        return sub_matches[0].path
+    if len(sub_matches) > 1:
+        names = ", ".join(m.session_id for m in sub_matches[:5])
+        raise ValueError(f"Ambiguous session target {cleaned!r}; matches: {names}")
+
+    raise FileNotFoundError(f"No saved session matching {cleaned!r} in {sdir}")
+
+
 # === Configuration Schema ===
 
 
@@ -399,7 +603,7 @@ class TimeoutsConfig:
 @dataclass(slots=True)
 class LoggingConfig:
     level: str = "INFO"
-    save_transcripts: bool = False
+    save_transcripts: bool = True
     show_thinking: bool = True
 
 
@@ -644,7 +848,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path, apply_env: bool
         ),
         logging=LoggingConfig(
             level=_as_choice(sec_log.get("level", "INFO"), "logging.level", _VALID_LOG_LEVELS, upper=True),
-            save_transcripts=_as_bool(sec_log.get("save_transcripts", False), "logging.save_transcripts"),
+            save_transcripts=_as_bool(sec_log.get("save_transcripts", True), "logging.save_transcripts"),
             show_thinking=_as_bool(sec_log.get("show_thinking", True), "logging.show_thinking"),
         ),
         source_path=source_path,
@@ -797,7 +1001,7 @@ session_idle_timeout_s = 0
 
 [logging]
 level = "INFO"
-save_transcripts = false
+save_transcripts = true
 # Stream model reasoning/thinking live in watch/chat without speaking it
 show_thinking = true
 """

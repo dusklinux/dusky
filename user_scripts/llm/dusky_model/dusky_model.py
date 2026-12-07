@@ -32,12 +32,16 @@ from config import (
     detect_gpus,
     detect_pipewire_sources,
     gpu_runtime_status,
+    list_sessions,
     llama_log_path,
     load_config,
+    load_session_turns,
     match_gpu,
     probe_daemon_lock,
     resolve_llama_backend,
+    resolve_session_target,
     runtime_log_path,
+    sessions_dir,
     update_config_values,
     verify_gguf_file,
 )
@@ -176,6 +180,10 @@ def _offline_status(cfg_file: Path) -> dict[str, Any]:
         "show_thinking": cfg.logging.show_thinking,
         "playing": False,
         "turn_count": 0,
+        "session_id": None,
+        "session_path": None,
+        "resumed": False,
+        "loaded_turns": 0,
         "llama": {
             "running": False,
             "ready": False,
@@ -270,6 +278,97 @@ def _cmd_devices(cfg_file: Path, *, as_json: bool) -> int:
     print(f"  AEC pair ready: {'yes (' + str(pw['aec_source']) + ')' if pw['aec_pair_ready'] else 'no'}")
     for src in pw["sources"]:
         print(f"  [{src['id']}] {src['name']} — {src['description']}")
+    return 0
+
+
+def _truncate_preview(text: str, width: int = 64) -> str:
+    single = " ".join(text.split())
+    if len(single) <= width:
+        return single
+    return single[: max(1, width - 1)].rstrip() + "…"
+
+
+def _resolve_cli_resume_target(target: str) -> Path:
+    resolved = resolve_session_target(target)
+    turns, _ = load_session_turns(resolved)
+    if not turns:
+        raise ValueError(f"Session has no valid turns to resume: {resolved}")
+    return resolved
+
+
+def _print_resume_preview(
+    session_path: Path,
+    *,
+    max_turns: int = 3,
+    loaded_turns: int | None = None,
+    total_turns: int | None = None,
+) -> None:
+    try:
+        turns, _ = load_session_turns(session_path)
+    except OSError:
+        return
+    if not turns:
+        return
+    total = total_turns if isinstance(total_turns, int) else len(turns)
+    loaded = loaded_turns if isinstance(loaded_turns, int) else total
+    shown = turns[-max_turns:]
+    header = f"── Resumed {session_path.stem} ({loaded}/{total} turns in context; last {len(shown)} shown) ──"
+    print(f"\033[2m{header}\033[0m", flush=True)
+    for u_text, a_text in shown:
+        print(f"\033[2m  You: {_truncate_preview(u_text, 96)}\033[0m", flush=True)
+        print(f"\033[2m  Assistant: {_truncate_preview(a_text, 96)}\033[0m", flush=True)
+
+
+def _cmd_sessions(cfg_file: Path, *, limit: int, as_json: bool) -> int:
+    sdir = sessions_dir()
+    items = list_sessions(limit=limit if limit > 0 else None, base_dir=sdir)
+
+    active_path: Path | None = None
+    running, _ = probe_running_daemon()
+    if running:
+        try:
+            st = send_rpc({"cmd": "status"}, cfg_file=cfg_file, wake=False, timeout=2.0)
+            raw_p = st.get("session_path")
+            if isinstance(raw_p, str) and raw_p:
+                active_path = Path(raw_p).expanduser().resolve()
+        except Exception:
+            active_path = None
+
+    rows: list[dict[str, Any]] = []
+    for idx, item in enumerate(items, start=1):
+        is_active = active_path is not None and item.path == active_path
+        rows.append(
+            {
+                "index": idx,
+                "id": item.session_id,
+                "path": str(item.path),
+                "turn_count": item.turn_count,
+                "malformed_lines": item.malformed_lines,
+                "updated_at": item.updated_at,
+                "last_user": item.last_user,
+                "active": is_active,
+            }
+        )
+
+    if as_json:
+        print(
+            json.dumps(
+                {"ok": True, "sessions_dir": str(sdir), "count": len(rows), "sessions": rows},
+                indent=2,
+            )
+        )
+        return 0
+
+    if not rows:
+        print(f"No saved sessions found in {sdir}")
+        return 0
+
+    print(f"Saved sessions in {sdir} (newest first):")
+    print(f"  {'#':>3}  {'SESSION':24} {'TURNS':>5}  {'UPDATED':19}  {'LAST USER'}")
+    for r in rows:
+        mark = "*" if r["active"] else " "
+        preview = _truncate_preview(str(r["last_user"]), 56)
+        print(f"{mark} {r['index']:>3}  {r['id']:24} {r['turn_count']:>5}  {r['updated_at'][:19]:19}  {preview}")
     return 0
 
 
@@ -402,8 +501,19 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                             tts_mode = ev.get("tts_delivery_mode", "full")
                             llama_info = ev.get("llama") or {}
                             model_name = Path(llama_info["model_path"]).name if llama_info.get("model_path") else "unset"
+                            sess_id = ev.get("session_id")
+                            sess_parts: list[str] = []
+                            if isinstance(sess_id, str) and sess_id:
+                                sess_parts.append(f"session={sess_id}")
+                            if ev.get("resumed"):
+                                sess_parts.append(
+                                    f"resumed={ev.get('loaded_turns', 0)}/{ev.get('turn_count', 0)}"
+                                )
+                            elif ev.get("turn_count"):
+                                sess_parts.append(f"turns={ev.get('turn_count', 0)}")
+                            sess_str = (" " + " ".join(sess_parts)) if sess_parts else ""
                             print(
-                                f"[{cur_state}] mode={listen_mode} vad={vad_name} tts={tts_mode} model={model_name} "
+                                f"[{cur_state}] mode={listen_mode} vad={vad_name} tts={tts_mode} model={model_name}{sess_str} "
                                 f"(Ctrl+C to {'stop' if stop_on_exit else 'detach'})",
                                 flush=True,
                             )
@@ -584,12 +694,67 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_toggle = sub.add_parser("toggle", parents=[sub_common], help="Start or stop a voice session (default hotkey action)")
     p_toggle.add_argument("-w", "--watch", action="store_true", help="Attach live terminal view when starting")
+    p_toggle.add_argument(
+        "-r",
+        "--resume",
+        nargs="?",
+        const="latest",
+        default=None,
+        metavar="TARGET",
+        help="When starting from idle, resume a saved session (default: latest)",
+    )
 
     p_start = sub.add_parser("start", parents=[sub_common], help="Start a voice conversation session")
     p_start.add_argument("-w", "--watch", action="store_true", help="Attach live terminal view after starting")
+    p_start.add_argument(
+        "-r",
+        "--resume",
+        nargs="?",
+        const="latest",
+        default=None,
+        metavar="TARGET",
+        help="Resume a saved session (default: latest, or index / session ID / path)",
+    )
 
     sub.add_parser("watch", parents=[sub_common], help="Stream live mic/VAD/PTT/STT/thinking/LLM/TTS feedback in terminal")
-    sub.add_parser("chat", parents=[sub_common], help="Start voice session with live terminal view (Ctrl+C stops session)")
+
+    p_chat = sub.add_parser("chat", parents=[sub_common], help="Start voice session with live terminal view (Ctrl+C stops session)")
+    p_chat.add_argument(
+        "-r",
+        "--resume",
+        nargs="?",
+        const="latest",
+        default=None,
+        metavar="TARGET",
+        help="Resume a saved session (default: latest, or index / session ID / path)",
+    )
+
+    p_resume = sub.add_parser(
+        "resume",
+        parents=[sub_common],
+        help="Resume a saved chat session with live terminal view (Ctrl+C stops session)",
+    )
+    p_resume.add_argument(
+        "target",
+        nargs="?",
+        default="latest",
+        help="Session target: 'latest' (default), 1-based index, session ID/timestamp, or .jsonl path",
+    )
+    p_resume.add_argument(
+        "-d",
+        "--detach",
+        action="store_true",
+        help="Start/switch resumed session without attaching live terminal view",
+    )
+
+    p_sessions = sub.add_parser("sessions", parents=[sub_common], help="List saved chat sessions (zero-wake)")
+    p_sessions.add_argument(
+        "-n",
+        "--limit",
+        type=int,
+        default=20,
+        help="Maximum saved sessions to show (default: 20; 0 for all)",
+    )
     sub.add_parser("stop", parents=[sub_common], help="Stop the active voice session (zero-wake when idle)")
     sub.add_parser("pause", parents=[sub_common], help="Pause or resume microphone capture")
     sub.add_parser("interrupt", parents=[sub_common], help="Manual barge-in: abort LLM and flush TTS")
@@ -639,6 +804,9 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "devices":
         return _cmd_devices(cfg_file, as_json=as_json)
 
+    if cmd == "sessions":
+        return _cmd_sessions(cfg_file, limit=args.limit, as_json=as_json)
+
     if cmd == "logs":
         log_file = llama_log_path() if args.llama else runtime_log_path()
         log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -663,19 +831,72 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "watch":
         return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=False)
 
-    if cmd == "chat":
-        resp = send_rpc({"cmd": "start"}, cfg_file=cfg_file, wake=True)
+    if cmd == "resume":
+        resolved = _resolve_cli_resume_target(args.target)
+        resp = send_rpc({"cmd": "resume", "target": str(resolved)}, cfg_file=cfg_file, wake=True)
         _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
         if not resp.get("ok"):
             return _print_result(resp, as_json=as_json)
+        if args.detach:
+            rc = _print_result(resp, as_json=as_json)
+            if not as_json and sys.stdout.isatty():
+                print("Tip: run 'dusky_model watch' for live mic/transcript feedback.")
+            return rc
+        if not as_json:
+            if resp.get("warning"):
+                print(f"dusky_model: warning: {resp['warning']}", file=sys.stderr)
+            if sys.stdout.isatty():
+                _print_resume_preview(
+                    resolved,
+                    loaded_turns=resp.get("loaded_turns"),
+                    total_turns=resp.get("turn_count"),
+                )
+        return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=True)
+
+    if cmd == "chat":
+        payload: dict[str, Any] = {"cmd": "start"}
+        resolved_resume: Path | None = None
+        if args.resume is not None:
+            resolved_resume = _resolve_cli_resume_target(args.resume)
+            payload["resume"] = str(resolved_resume)
+        resp = send_rpc(payload, cfg_file=cfg_file, wake=True)
+        _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        if not resp.get("ok"):
+            return _print_result(resp, as_json=as_json)
+        if resolved_resume is not None and not as_json:
+            if resp.get("warning"):
+                print(f"dusky_model: warning: {resp['warning']}", file=sys.stderr)
+            if sys.stdout.isatty():
+                _print_resume_preview(
+                    resolved_resume,
+                    loaded_turns=resp.get("loaded_turns"),
+                    total_turns=resp.get("turn_count"),
+                )
         return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=True)
 
     if cmd in {"toggle", "start"}:
-        resp = send_rpc({"cmd": cmd}, cfg_file=cfg_file, wake=True)
+        payload = {"cmd": cmd}
+        resume_arg = getattr(args, "resume", None)
+        if resume_arg is not None:
+            if cmd == "toggle" and running:
+                payload["resume"] = resume_arg
+            else:
+                payload["resume"] = str(_resolve_cli_resume_target(resume_arg))
+        resp = send_rpc(payload, cfg_file=cfg_file, wake=True)
         _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
         if not resp.get("ok"):
             return _print_result(resp, as_json=as_json)
         if getattr(args, "watch", False) and resp.get("state") in {"active", "paused"}:
+            if not as_json:
+                if resp.get("warning"):
+                    print(f"dusky_model: warning: {resp['warning']}", file=sys.stderr)
+                sess_path = resp.get("session_path")
+                if resp.get("resumed") and isinstance(sess_path, str) and sys.stdout.isatty():
+                    _print_resume_preview(
+                        Path(sess_path),
+                        loaded_turns=resp.get("loaded_turns"),
+                        total_turns=resp.get("turn_count"),
+                    )
             return _watch_stream(cfg_file, as_json=as_json, stop_on_exit=False)
         rc = _print_result(resp, as_json=as_json)
         if cmd == "start" and not as_json and sys.stdout.isatty():

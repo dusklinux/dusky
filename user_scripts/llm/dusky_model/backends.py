@@ -27,7 +27,7 @@ import time
 import uuid
 import wave
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
@@ -244,6 +244,24 @@ class ConversationHistory:
                 if res is not None:
                     committed.append(res)
         return committed
+
+    def load_turns(self, turns: Sequence[tuple[str, str]]) -> int:
+        """Hydrate history from persisted (user, assistant) pairs, respecting max_history_turns."""
+        with self._lock:
+            self._messages.clear()
+            self._staged.clear()
+            valid_count = 0
+            for user_text, assistant_text in turns:
+                u = user_text.strip()
+                a = assistant_text.strip()
+                if not u or not a:
+                    continue
+                self._messages.append({"role": "user", "content": u})
+                self._messages.append({"role": "assistant", "content": a})
+                valid_count += 1
+            self._turn_count = valid_count
+            self._trim_locked()
+            return len(self._messages) // 2
 
     def reset(self) -> None:
         with self._lock:
