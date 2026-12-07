@@ -320,8 +320,32 @@ def target_user(name: str | None) -> pwd.struct_passwd:
     return user
 
 
-def greetd_content(user: str, mode: str) -> str:
-    # Preserve terminal/general settings; session commands are managed here.
+def is_custom_greeter(command: str) -> bool:
+    """Return True when default_session.command is a user-configured non-tuigreet greeter."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return True
+    if not argv or not argv[0].strip():
+        return False
+    exe = Path(argv[0]).name
+    if exe == "tuigreet":
+        return False
+    if exe == "agreety" and tuple(argv[1:]) in (
+        ("--cmd", "/bin/sh"),
+        ("-c", "/bin/sh"),
+        ("--cmd=/bin/sh",),
+        ("--cmd", "/usr/bin/sh"),
+        ("-c", "/usr/bin/sh"),
+        ("--cmd=/usr/bin/sh",),
+    ):
+        return False
+    return True
+
+
+def greetd_content(user: str, mode: str, *, force_tuigreet: bool = False) -> str:
+    # Preserve terminal/general settings and custom greeters; stock tuigreet and
+    # initial_session are managed here.
     doc = tomllib.loads(GREETD_CFG.read_text(encoding="utf-8")) if GREETD_CFG.exists() else {}
     terminal = doc.get("terminal", {})
     if not isinstance(terminal, dict) or not isinstance(doc.get("general", {}), dict):
@@ -333,7 +357,20 @@ def greetd_content(user: str, mode: str) -> str:
         sections["general"] = doc["general"]
     if sections.get("general", {}).get("service", "greetd") != "greetd":
         raise ValueError("Custom greetd PAM service requires manual review")
-    sections["default_session"] = {
+    existing_default = None
+    if not force_tuigreet and "default_session" in doc:
+        default_session = doc["default_session"]
+        if not isinstance(default_session, dict):
+            raise ValueError("greetd default_session must be a TOML table")
+        command = default_session.get("command", "")
+        if not isinstance(command, str):
+            raise ValueError("greetd default_session.command must be a string")
+        if is_custom_greeter(command):
+            greeter_user = default_session.get("user")
+            if not isinstance(greeter_user, str) or not greeter_user.strip():
+                raise ValueError("Custom greetd default_session requires a non-empty user")
+            existing_default = dict(default_session)
+    sections["default_session"] = existing_default if existing_default is not None else {
         "command": f"tuigreet --time --remember --remember-session --cmd {WAYLAND_SESSION}",
         "user": "greeter",
     }
@@ -413,11 +450,26 @@ def deploy(args: argparse.Namespace, user: pwd.struct_passwd | None) -> None:
 
     # Preflight login before package installation or any configuration changes.
     login = pam_content(PAM_LOGIN, passwordless=passwordless)
-    greetd = None if args.login_only else greetd_content(user.pw_name, mode)
+    greetd = None if args.login_only else greetd_content(
+        user.pw_name, mode, force_tuigreet=args.force_tuigreet
+    )
+    greetd_doc = None if greetd is None else tomllib.loads(greetd)
+    custom_greeter = False
+    if greetd_doc is not None:
+        default_cmd = greetd_doc["default_session"]["command"]
+        custom_greeter = is_custom_greeter(default_cmd)
+        if custom_greeter:
+            print(f"Keeping custom greetd greeter ({default_cmd}); skipping tuigreet setup. "
+                  "Pass --force-tuigreet to switch back to tuigreet.")
     greetd_pam = None
     if not args.login_only and (PAM_GREETD.exists() or (PAM_VENDOR / PAM_GREETD.name).exists()):
         greetd_pam = pam_content(PAM_GREETD, passwordless=passwordless)
-    packages = ("gnome-keyring", "libsecret", "seahorse") if args.login_only else SYSTEM_PKGS
+    if args.login_only:
+        packages = ("gnome-keyring", "libsecret", "seahorse")
+    elif custom_greeter:
+        packages = tuple(pkg for pkg in SYSTEM_PKGS if pkg != "greetd-tuigreet")
+    else:
+        packages = SYSTEM_PKGS
     install_packages(packages, args.dry_run)
     if args.login_only:
         if not args.dry_run and not PAM_MODULE.is_file():
@@ -434,14 +486,19 @@ def deploy(args: argparse.Namespace, user: pwd.struct_passwd | None) -> None:
             print("greetd PAM preview requires the greetd package; no files will be created.")
         else:
             greetd_pam = pam_content(PAM_GREETD, passwordless=passwordless)
+    greeter = None
     if not args.dry_run:
-        for command in ("greetd", "tuigreet", "start-hyprland", "Hyprland",
-                        "gnome-keyring-daemon", "secret-tool", "udiskie", "systemctl"):
+        required_commands = ("greetd", "start-hyprland", "Hyprland",
+                             "gnome-keyring-daemon", "secret-tool", "udiskie", "systemctl")
+        if not custom_greeter:
+            required_commands = ("tuigreet", *required_commands)
+        for command in required_commands:
             if not shutil.which(command):
                 raise RuntimeError(f"Required command is missing after package installation: {command}")
         if not PAM_MODULE.is_file():
             raise RuntimeError("GNOME Keyring PAM module is missing")
-        greeter = pwd.getpwnam("greeter")
+        if not custom_greeter:
+            greeter = pwd.getpwnam("greeter")
     if passwordless:
         setup_passwordless_keyring(keyring_dir, user, dry_run=args.dry_run)
     write(WAYLAND_SESSION, SESSION_CONTENT, mode=0o755, dry_run=args.dry_run)
@@ -450,12 +507,13 @@ def deploy(args: argparse.Namespace, user: pwd.struct_passwd | None) -> None:
         write(PAM_GREETD, greetd_pam, dry_run=args.dry_run)
     write(GREETD_CFG, greetd, mode=0o644, owner=(0, 0), dry_run=args.dry_run)
 
-    if args.dry_run:
-        print(f"Would create {TUIGREET_CACHE} owned by greeter with mode 0755")
-    else:
-        TUIGREET_CACHE.mkdir(parents=True, exist_ok=True)
-        os.chown(TUIGREET_CACHE, greeter.pw_uid, greeter.pw_gid)
-        TUIGREET_CACHE.chmod(0o755)
+    if not custom_greeter:
+        if args.dry_run:
+            print(f"Would create {TUIGREET_CACHE} owned by greeter with mode 0755")
+        else:
+            TUIGREET_CACHE.mkdir(parents=True, exist_ok=True)
+            os.chown(TUIGREET_CACHE, greeter.pw_uid, greeter.pw_gid)
+            TUIGREET_CACHE.chmod(0o755)
     # Remove only the exact obsolete drop-in generated by earlier versions.
     if OVERRIDE_CONF.exists() and OVERRIDE_CONF.read_text(encoding="utf-8") == "[Service]\nKeyringMode=inherit\n":
         print(f"Remove obsolete drop-in: {OVERRIDE_CONF}")
@@ -504,7 +562,7 @@ def deploy(args: argparse.Namespace, user: pwd.struct_passwd | None) -> None:
         run(["systemctl", "daemon-reload"])
     else:
         print("Offline environment: configuration will take effect on boot.")
-    if tomllib.loads(GREETD_CFG.read_text(encoding="utf-8")) != tomllib.loads(greetd):
+    if tomllib.loads(GREETD_CFG.read_text(encoding="utf-8")) != greetd_doc:
         raise RuntimeError("greetd configuration readback mismatch")
     for path in (PAM_LOGIN, PAM_GREETD):
         if pam_content(path, passwordless=passwordless) != path.read_text(encoding="utf-8"):
@@ -528,6 +586,9 @@ def main() -> int:
     parser.add_argument("--force-greetd", action="store_true",
                         help="Replace another enabled display manager with greetd "
                              "(by default it is kept and only login PAM/keyring are configured)")
+    parser.add_argument("--force-tuigreet", action="store_true",
+                        help="Replace a custom greetd greeter in default_session with tuigreet "
+                             "(by default a non-tuigreet default_session is preserved)")
     parser.add_argument("--user", help="Desktop user (defaults to invoking user or sole regular user)")
     parser.add_argument("--config-home", help="Absolute target user's XDG configuration directory")
     parser.add_argument("--data-home", help="Absolute target user's XDG data directory")
