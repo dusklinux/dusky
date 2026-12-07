@@ -848,6 +848,10 @@ render_and_install_units() {
     systemctl --user daemon-reload
     systemctl --user enable --now dusky_model.socket
     log "Enabled and started dusky_model.socket (daemon remains idle until triggered)."
+    if systemctl --user cat dusky_phonon.socket >/dev/null 2>&1; then
+      systemctl --user enable --now dusky_phonon.socket
+      log "Enabled and started dusky_phonon.socket (TTS)."
+    fi
   else
     warn "No active systemd user session detected; units rendered but not started."
   fi

@@ -97,6 +97,7 @@ class EndOfResponse:
     full_text: str = ""
     error: str | None = None
     cancelled: bool = False
+    timings: dict[str, Any] | None = None
 
 
 # === Reversible Provisional Conversation History ===
@@ -1313,6 +1314,7 @@ class LlamaLLMClient:
         finish_reason: str | None = None
         reasoning_chars = 0
         usage_summary: dict[str, Any] | None = None
+        timings_summary: dict[str, Any] | None = None
         emitted_any_delta = False
 
         model_fp = cfg_snap.llama_restart_fingerprint()
@@ -1385,6 +1387,8 @@ class LlamaLLMClient:
 
                 if isinstance(event.get("usage"), dict):
                     usage_summary = event["usage"]
+                if isinstance(event.get("timings"), dict):
+                    timings_summary = event["timings"]
 
                 choices = event.get("choices") or []
                 if not choices:
@@ -1549,6 +1553,7 @@ class LlamaLLMClient:
             full_text=" ".join(full_spoken_parts).strip(),
             error=error_msg,
             cancelled=cancelled,
+            timings=timings_summary,
         )
 
 
