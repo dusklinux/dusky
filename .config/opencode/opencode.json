@@ -16,6 +16,22 @@
           "name": "GLM 4.7 Flash"
         }
       }
+    },
+    "qwen4": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Qwen4 Local (llama-server)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1"
+      },
+      "models": {
+        "qwen4": {
+          "name": "Qwen4 35B-A3B Obliterated",
+          "limit": {
+            "context": 102400,
+            "output": 16384
+          }
+        }
+      }
     }
   }
 }
