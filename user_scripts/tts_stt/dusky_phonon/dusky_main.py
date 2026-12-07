@@ -80,18 +80,22 @@ APP_TITLE: Final = "Dusky Phonon"
 APP_DIR: Final = Path(__file__).resolve().parent
 
 SAMPLE_RATE: Final = 24_000
-FRAME_SAMPLES: Final = 1_920          # 80 ms @ 24 kHz (12.5 Hz Mimi frame rate)
-FADE_SAMPLES: Final = 72              # 3 ms half-cosine fade-in / decay tail
-LIMITER_THRESHOLD: Final = 0.70794578 # -3 dBFS linear knee; soft-limits above up to -1 dBFS
-LIMITER_CEILING: Final = 0.89125094   # -1 dBFS peak ceiling for gain_db
+FRAME_SAMPLES: Final = 1_920            # 80 ms @ 24 kHz (12.5 Hz Mimi frame rate)
+FADE_SAMPLES: Final = 72                # 3 ms half-cosine fade-in / fade-out
+UNITY_LIMITER_THRESHOLD: Final = 0.94406088  # -0.5 dBFS transparent safety knee at unity gain
+UNITY_LIMITER_CEILING: Final = 0.98855309    # -0.1 dBFS soft safety ceiling at unity gain
+LIMITER_THRESHOLD: Final = 0.70794578   # -3 dBFS linear knee; soft-limits above up to -1 dBFS
+LIMITER_CEILING: Final = 0.89125094     # -1 dBFS peak ceiling for non-zero gain_db
 SILENCE_THRESHOLD: Final = 3.16227766e-3  # -50 dBFS leading-frame silence gate
-MAX_TRIM_FRAMES: Final = 12           # cap leading trim (~0.96 s) to protect quiet speech
+MAX_TRIM_FRAMES: Final = 12             # cap leading trim (~0.96 s) to protect quiet speech
+MPV_FLUSH_SILENCE_MS: Final = 80        # trailing silence written to mpv only before stdin EOF
 ARCHIVE_COALESCE_BYTES: Final = 65_536
 
 TERMINAL_EVENTS: Final = frozenset({"finished", "cancelled", "error", "deduplicated"})
 CLIENT_ENV_KEYS: Final = (
-    "WAYLAND_DISPLAY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
-    "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "PIPEWIRE_REMOTE",
+    "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER",
+    "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR",
 )
 MODEL_ALIASES: Final[dict[str, tuple[str, str]]] = {
     "31m-en": ("phonon_31m_en", "hf://gradium/phonon-31m-en"),
@@ -713,6 +717,10 @@ def _filter_chars(text: str, cfg: TextConfig) -> str:
     return _RE_SPACES.sub(" ", "".join(out)).strip()
 
 
+def _has_speakable_text(text: str) -> bool:
+    return any(ch.isalnum() for ch in text)
+
+
 def _ensure_terminal(unit: str) -> str:
     return unit if unit[-1] in ".!?:;" else unit + "."
 
@@ -812,7 +820,7 @@ def normalize_text(text: str, cfg: TextConfig) -> list[list[str]]:
 
     cleaned: list[list[str]] = []
     for group in paragraphs:
-        kept = [u for u in (_filter_chars(unit, cfg) for unit in group) if u]
+        kept = [u for u in (_filter_chars(unit, cfg) for unit in group) if u and _has_speakable_text(u)]
         if kept:
             cleaned.append(kept)
     return cleaned
@@ -876,11 +884,11 @@ def split_sentences(text: str) -> list[str]:
         if m.group(0).lstrip().startswith(".") and not _is_sentence_boundary(text, m.start(), m.end()):
             continue
         piece = text[start:m.end()].strip()
-        if piece:
+        if piece and _has_speakable_text(piece):
             out.append(piece)
         start = m.end()
     tail = text[start:].strip()
-    if tail:
+    if tail and _has_speakable_text(tail):
         out.append(tail)
     return out
 
@@ -938,7 +946,7 @@ def segment_text(paragraphs: list[list[str]], cfg: TextConfig) -> list[Segment]:
         sentences: list[str] = []
         for unit in units:
             sentences.extend(split_sentences(unit))
-        packed = pack_sentences(sentences, cfg)
+        packed = [seg for seg in pack_sentences(sentences, cfg) if _has_speakable_text(seg)]
         for i, seg in enumerate(packed):
             pause = cfg.paragraph_pause_ms if i == len(packed) - 1 else cfg.sentence_pause_ms
             segments.append(Segment(seg, pause))
@@ -1065,7 +1073,31 @@ def extract_text_from_file(file_path: Path | str) -> str:
 # =============================================================================
 _NP: Any = None
 _FADE_IN_RAMP: Any = None
-_DECAY_TAIL_RAMP: Any = None
+_FADE_OUT_RAMP: Any = None
+
+_CLOSING_WRAPPERS: Final = "\"')]}»”’"
+_DANGLING_CLAUSE_SEPS: Final = ",;:-–—"
+_TERMINAL_PUNCT: Final = ".!?"
+
+
+def _stabilize_segment_text(text: str) -> str:
+    """Strip dangling clause separators and ensure terminal punctuation while respecting closing wrappers."""
+    s = text.strip()
+    if not s:
+        return s
+    end = len(s)
+    while end > 0 and s[end - 1] in _CLOSING_WRAPPERS:
+        end -= 1
+    core = s[:end].rstrip()
+    trail = s[end:]
+    if not core:
+        return s
+    trimmed = core.rstrip(_DANGLING_CLAUSE_SEPS + " \t")
+    if trimmed:
+        core = trimmed
+    if core[-1] in _TERMINAL_PUNCT:
+        return core + trail
+    return f"{core}{trail}."
 
 
 def _get_np() -> Any:
@@ -1077,18 +1109,23 @@ def _get_np() -> Any:
 
 
 def _apply_gain_limiter(samples: Any, gain_db: float) -> Any:
-    """Apply optional dB gain with a thresholded soft-knee tanh peak limiter at -1 dBFS."""
+    """Apply optional dB gain with soft-knee tanh peak limiting (transparent safety clipper at 0 dB)."""
     np = _get_np()
+    if samples.size == 0:
+        return samples
     if gain_db == 0.0:
-        return np.clip(samples, -1.0, 1.0)
-    scaled = (samples * np.float32(10.0 ** (gain_db / 20.0))).astype(np.float32, copy=False)
-    if scaled.size == 0:
-        return scaled
+        scaled = samples
+        thresh_val = UNITY_LIMITER_THRESHOLD
+        ceil_val = UNITY_LIMITER_CEILING
+    else:
+        scaled = (samples * np.float32(10.0 ** (gain_db / 20.0))).astype(np.float32, copy=False)
+        thresh_val = LIMITER_THRESHOLD
+        ceil_val = LIMITER_CEILING
     abs_s = np.abs(scaled)
-    if float(np.max(abs_s)) <= LIMITER_THRESHOLD:
+    if float(np.max(abs_s)) <= thresh_val:
         return scaled
-    thresh = np.float32(LIMITER_THRESHOLD)
-    headroom = np.float32(LIMITER_CEILING - LIMITER_THRESHOLD)
+    thresh = np.float32(thresh_val)
+    headroom = np.float32(ceil_val - thresh_val)
     excess = np.maximum(abs_s - thresh, np.float32(0.0))
     limited = np.copysign(thresh + headroom * np.tanh(excess / headroom), scaled)
     return np.where(abs_s > thresh, limited, scaled).astype(np.float32, copy=False)
@@ -1114,15 +1151,24 @@ def _cosine_fade_in(samples: Any) -> Any:
     return out
 
 
-def _cosine_decay_tail(last_sample: float) -> Any:
-    """Generate a zero-latency 3 ms half-cosine decay tail from last_sample to 0.0."""
-    global _DECAY_TAIL_RAMP
+def _cosine_fade_out(samples: Any) -> Any:
+    """Apply a 3 ms half-cosine fade-out ramp to the trailing waveform samples."""
+    global _FADE_OUT_RAMP
     np = _get_np()
-    if _DECAY_TAIL_RAMP is None:
-        _DECAY_TAIL_RAMP = (
-            0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, FADE_SAMPLES, dtype=np.float32)))
-        ).astype(np.float32)
-    return _DECAY_TAIL_RAMP * np.float32(last_sample)
+    n = min(FADE_SAMPLES, samples.size)
+    if n <= 1:
+        return samples
+    out = samples.copy()
+    if n == FADE_SAMPLES:
+        if _FADE_OUT_RAMP is None:
+            _FADE_OUT_RAMP = (
+                0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, FADE_SAMPLES, dtype=np.float32)))
+            ).astype(np.float32)
+        ramp = _FADE_OUT_RAMP
+    else:
+        ramp = (0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, n, dtype=np.float32)))).astype(np.float32)
+    out[-n:] *= ramp
+    return out
 
 
 def _quantize_pcm(samples: Any, bit_depth: int) -> bytes:
@@ -1322,14 +1368,20 @@ class MpvPlayer:
         *,
         bit_depth: int = 16,
         mpv_speed: float | None = None,
+        window: bool | None = None,
+        on_pause_change: Callable[[bool, bool], None] | None = None,
     ) -> None:
         self.cfg = cfg
-        self.env = env
+        # Pure Wayland/Hyprland execution: strip DISPLAY so mpv never probes XWayland.
+        self.env = {k: v for k, v in env.items() if k != "DISPLAY"}
         self.title = title
         self.bit_depth = bit_depth
         self.mpv_speed = cfg.mpv_speed if mpv_speed is None else mpv_speed
+        self.window = cfg.window if window is None else window
+        self._on_pause_change = on_pause_change
         self.proc: asyncio.subprocess.Process | None = None
         self.paused = False
+        self.paused_for_cache = False
         self.end_reason: str | None = None
         self.stderr_tail: deque[str] = deque(maxlen=8)
         self.eof_reached = False
@@ -1349,18 +1401,19 @@ class MpvPlayer:
         cmd += [
             "--no-terminal", "--msg-level=all=warn", "--idle=no", "--keep-open=no", "--loop-file=no",
             "--pause=no", "--ytdl=no", "--no-resume-playback", "--no-save-position-on-quit", "--no-sub",
-            "--input-ipc-server=", "--load-auto-profiles=no", "--video-sync=audio", "--interpolation=no",
+            "--input-ipc-server=", "--load-auto-profiles=no", "--load-scripts=no",
+            "--video-sync=audio", "--interpolation=no",
             f"--input-ipc-client=fd://{ipc_fd}",
             "--demuxer=rawaudio", f"--demuxer-rawaudio-rate={SAMPLE_RATE}",
             "--demuxer-rawaudio-channels=1", f"--demuxer-rawaudio-format={pcm_format_for(self.bit_depth)}",
             f"--audio-buffer={c.audio_buffer_s:g}",
             "--cache=yes", f"--demuxer-max-bytes={c.cache_max_mb}MiB", "--demuxer-max-back-bytes=8MiB",
             "--demuxer-readahead-secs=36000", "--cache-secs=36000",
-            "--cache-pause=no", "--cache-pause-initial=no",
+            "--cache-pause=yes", "--cache-pause-initial=no", "--cache-pause-wait=0.16",
             f"--speed={self.mpv_speed:g}", f"--volume={c.volume}", "--audio-pitch-correction=yes",
             f"--force-media-title={self.title}",
         ]
-        if c.window:
+        if self.window:
             cmd += [
                 "--force-window=yes", f"--geometry={c.window_geometry}",
                 f"--title={c.window_title}: {self.title}",
@@ -1399,7 +1452,11 @@ class MpvPlayer:
         with contextlib.suppress(Exception):
             await self.command("observe_property", 1, "pause")
             await self.command("observe_property", 2, "eof-reached")
-        log.info("mpv started (pid %d, %s, speed=%.2fx)", self.proc.pid, pcm_format_for(self.bit_depth), self.mpv_speed)
+            await self.command("observe_property", 3, "paused-for-cache")
+        log.info(
+            "mpv started (pid %d, %s, speed=%.2fx, window=%s)",
+            self.proc.pid, pcm_format_for(self.bit_depth), self.mpv_speed, self.window,
+        )
 
     def _send_nowait(self, *args: Any) -> None:
         writer = self._ipc_writer
@@ -1448,12 +1505,19 @@ class MpvPlayer:
                     continue
                 match msg.get("event"):
                     case "property-change" if msg.get("name") == "pause":
-                        self.paused = bool(msg.get("data"))
+                        new_paused = bool(msg.get("data"))
+                        if new_paused != self.paused:
+                            self.paused = new_paused
+                            if self._on_pause_change is not None:
+                                self._on_pause_change(self.paused, self.paused_for_cache)
+                    case "property-change" if msg.get("name") == "paused-for-cache":
+                        new_cache_paused = bool(msg.get("data"))
+                        if new_cache_paused != self.paused_for_cache:
+                            self.paused_for_cache = new_cache_paused
+                            if self._on_pause_change is not None:
+                                self._on_pause_change(self.paused, self.paused_for_cache)
                     case "property-change" if msg.get("name") == "eof-reached":
-                        if msg.get("data") is True:
-                            self.eof_reached = True
-                            if self._input_ended:
-                                self._send_nowait("quit")
+                        self.eof_reached = bool(msg.get("data"))
                     case "end-file":
                         self.end_reason = msg.get("reason")
                     case _:
@@ -2297,6 +2361,7 @@ class Engine:
         if voice_file:
             self._register_voice(voice, Path(voice_file))
 
+        stable_text = _stabilize_segment_text(text)
         stream_kwargs: JsonDict = {"voice": voice}
         if accepts_cond and (delta != 0.0 or abs(cur_delta) > 1e-6):
             stream_kwargs["conditions"] = {"duration_delta": delta}
@@ -2307,11 +2372,25 @@ class Engine:
         emitted_samples = 0
         emitted_speech = False
         trimmed_frames = 0
-        last_sample = 0.0
+        tail_hold: Any = None
         trimmed_cache: list[Any] = []
 
+        def _process_and_hold(raw_arr: Any) -> Any | None:
+            nonlocal emitted_speech, tail_hold
+            processed = _apply_gain_limiter(raw_arr, eff_gain)
+            if not emitted_speech:
+                processed = _cosine_fade_in(processed)
+                emitted_speech = True
+            combined = np.concatenate((tail_hold, processed)) if tail_hold is not None else processed
+            if combined.size > FADE_SAMPLES:
+                to_emit = combined[:-FADE_SAMPLES]
+                tail_hold = combined[-FADE_SAMPLES:].copy()
+                return to_emit
+            tail_hold = combined.copy()
+            return None
+
         try:
-            with tts.stream(text, **stream_kwargs) as audio:
+            with tts.stream(stable_text, **stream_kwargs) as audio:
                 sr = getattr(audio, "sample_rate", SAMPLE_RATE)
                 if sr != SAMPLE_RATE:
                     raise EngineError(f"unexpected Phonon sample rate {sr} (expected {SAMPLE_RATE})")
@@ -2331,17 +2410,14 @@ class Engine:
                             continue
                     if trimmed_cache:
                         trimmed_cache.clear()
-                    processed = _apply_gain_limiter(samples, eff_gain)
-                    if not emitted_speech:
-                        processed = _cosine_fade_in(processed)
-                        emitted_speech = True
-                    last_sample = float(processed[-1])
-                    emitted_samples += processed.size
-                    self.stats.chunks += 1
-                    pcm = _quantize_pcm(processed, bit_depth)
-                    compute_s += time.perf_counter() - step_t0
-                    yield pcm
-                    step_t0 = time.perf_counter()
+                    to_emit = _process_and_hold(samples)
+                    if to_emit is not None:
+                        emitted_samples += to_emit.size
+                        self.stats.chunks += 1
+                        pcm = _quantize_pcm(to_emit, bit_depth)
+                        compute_s += time.perf_counter() - step_t0
+                        yield pcm
+                        step_t0 = time.perf_counter()
         except DuskyError, _AbortedError:
             raise
         except Exception as exc:
@@ -2366,22 +2442,20 @@ class Engine:
             raise InferenceError("model produced empty audio")
         if not emitted_speech and trimmed_cache:
             for samples in trimmed_cache:
-                processed = _apply_gain_limiter(samples, eff_gain)
-                if not emitted_speech:
-                    processed = _cosine_fade_in(processed)
-                    emitted_speech = True
-                last_sample = float(processed[-1])
-                emitted_samples += processed.size
-                self.stats.chunks += 1
-                pcm = _quantize_pcm(processed, bit_depth)
-                compute_s += time.perf_counter() - step_t0
-                yield pcm
-                step_t0 = time.perf_counter()
+                to_emit = _process_and_hold(samples)
+                if to_emit is not None:
+                    emitted_samples += to_emit.size
+                    self.stats.chunks += 1
+                    pcm = _quantize_pcm(to_emit, bit_depth)
+                    compute_s += time.perf_counter() - step_t0
+                    yield pcm
+                    step_t0 = time.perf_counter()
             trimmed_cache.clear()
 
         tail_parts: list[Any] = []
-        if emitted_speech and abs(last_sample) > 1e-4:
-            tail_parts.append(_cosine_decay_tail(last_sample))
+        if tail_hold is not None and tail_hold.size > 0:
+            tail_parts.append(_cosine_fade_out(tail_hold))
+            tail_hold = None
         if pause_ms > 0:
             tail_parts.append(np.zeros(SAMPLE_RATE * pause_ms // 1000, dtype=np.float32))
         if tail_parts:
@@ -2408,6 +2482,20 @@ class Engine:
 # =============================================================================
 #  Jobs & Locking
 # =============================================================================
+@dataclass(slots=True, frozen=True)
+class _StreamReady:
+    pass
+
+
+@dataclass(slots=True, frozen=True)
+class _BatchMarker:
+    seqs: tuple[int, ...]
+    start_s: float
+
+
+type _ChunkItem = bytes | _StreamReady | _BatchMarker | None
+
+
 @dataclass(slots=True, eq=False)
 class Job:
     id: str
@@ -2425,6 +2513,8 @@ class Job:
     env: dict[str, str]
     client: str
     bit_depth: int = 16
+    window: bool = True
+    streaming: bool = False
     truncated: bool = False
     created: float = field(default_factory=time.monotonic)
     started_at: float | None = None
@@ -2436,7 +2526,11 @@ class Job:
     error: str | None = None
     cancel_reason: str | None = None
     cancelling: bool = False
+    terminal_emitted: bool = False
+    stream_ended: bool = False
+    ended_with_silence: bool = False
     player: MpvPlayer | None = None
+    stream_queue: asyncio.Queue[tuple[int | None, str] | None] | None = None
     subscribers: list[asyncio.Queue[JsonDict]] = field(default_factory=list)
 
     @property
@@ -2446,10 +2540,12 @@ class Job:
     def summary(self) -> JsonDict:
         return {
             "id": self.id, "state": self.state, "preview": self.preview, "chars": self.chars,
-            "segments": len(self.segments), "segments_done": self.segments_done,
+            "segments": self.segments_done if self.streaming else len(self.segments),
+            "segments_done": self.segments_done,
             "chunks_done": self.chunks_done, "audio_s": round(self.audio_s, 2),
             "ttfa_ms": self.ttfa_ms, "voice": self.voice, "voice_file": self.voice_file,
             "duration_delta": self.duration_delta, "mpv_speed": self.mpv_speed, "mode": self.mode,
+            "window": self.window, "streaming": self.streaming,
             "error": self.error, "cancel_reason": self.cancel_reason, "truncated": self.truncated,
         }
 
@@ -2684,7 +2780,8 @@ class Daemon:
                 except ValueError as exc:
                     await self._send(writer, {"ok": False, "error": f"invalid JSON request: {exc}"})
                     continue
-                await self._dispatch(request, writer)
+                if not await self._dispatch(request, reader, writer):
+                    break
         except ConnectionError, BrokenPipeError, asyncio.CancelledError:
             pass
         finally:
@@ -2701,7 +2798,7 @@ class Daemon:
         writer.write(json.dumps(message, ensure_ascii=False).encode("utf-8") + b"\n")
         await writer.drain()
 
-    async def _dispatch(self, req: JsonDict, writer: asyncio.StreamWriter) -> None:
+    async def _dispatch(self, req: JsonDict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
         cmd = req.get("cmd")
         if cmd not in ("ping", "status"):
             self.last_activity = time.monotonic()
@@ -2712,6 +2809,10 @@ class Daemon:
                 await self._send(writer, await self._status())
             case "speak":
                 await self._cmd_speak(req, writer)
+            case "stream_start":
+                return await self._cmd_stream_start(req, reader, writer)
+            case "stream_chunk" | "stream_end" | "stream_abort":
+                await self._send(writer, {"ok": False, "error": f"{cmd} requires an active stream_start session"})
             case "stop":
                 had_job = self.current is not None
                 flushed = self.stop_all("stop command")
@@ -2746,6 +2847,7 @@ class Daemon:
                 self.request_shutdown("shutdown command")
             case _:
                 await self._send(writer, {"ok": False, "error": f"unknown command {cmd!r}"})
+        return True
 
     async def _cmd_pause(self) -> JsonDict:
         job = self.current
@@ -2757,6 +2859,47 @@ class Daemon:
             return {"ok": False, "error": str(exc)}
         return {"ok": True, "event": "pause", "paused": paused, "job": job.id}
 
+    def _parse_speak_params(
+        self, req: JsonDict,
+    ) -> tuple[str, str, str | None, float, float, float, bool, dict[str, str], str]:
+        cfg = self.cfg
+        mode = str(req.get("mode") or cfg.daemon.default_mode)
+        if mode not in ("interrupt", "enqueue"):
+            raise ValueError(f"invalid mode {mode!r}")
+        voice_name, voice_path = resolve_voice_request(
+            req.get("voice"), cfg.voice, self.paths.custom_voices_dir,
+        )
+        raw_delta = req.get("duration_delta")
+        if isinstance(raw_delta, bool):
+            raise ValueError("duration_delta must be a number")
+        duration_delta = cfg.voice.duration_delta if raw_delta is None else float(raw_delta)
+        raw_speed = req.get("mpv_speed")
+        if isinstance(raw_speed, bool):
+            raise ValueError("speed must be a number")
+        mpv_speed = cfg.playback.mpv_speed if raw_speed is None else float(raw_speed)
+        raw_gain = req.get("gain_db")
+        if isinstance(raw_gain, bool):
+            raise ValueError("gain_db must be a number")
+        gain_db = cfg.voice.gain_db if raw_gain is None else float(raw_gain)
+        raw_window = req.get("window")
+        if raw_window is None:
+            window = cfg.playback.window
+        elif isinstance(raw_window, bool):
+            window = raw_window
+        else:
+            raise ValueError("window must be a boolean")
+        if not math.isfinite(duration_delta) or not -0.5 <= duration_delta <= 0.5:
+            raise ValueError("duration_delta must be within -0.5 .. 0.5")
+        if not math.isfinite(mpv_speed) or not 0.5 <= mpv_speed <= 2.0:
+            raise ValueError("speed must be within 0.5 .. 2.0")
+        if not math.isfinite(gain_db) or not -12.0 <= gain_db <= 12.0:
+            raise ValueError("gain_db must be within -12.0 .. 12.0")
+        voice_file = str(voice_path.resolve()) if voice_path is not None else None
+        raw_env = req.get("env") if isinstance(req.get("env"), dict) else {}
+        env = {k: str(v) for k, v in raw_env.items() if k in CLIENT_ENV_KEYS}
+        client = str(req.get("client") or "unknown")
+        return mode, voice_name, voice_file, duration_delta, mpv_speed, gain_db, window, env, client
+
     async def _cmd_speak(self, req: JsonDict, writer: asyncio.StreamWriter) -> None:
         cfg = self.cfg
         text = req.get("text")
@@ -2766,48 +2909,20 @@ class Daemon:
         truncated = False
         if cfg.text.max_chars > 0 and len(text) > cfg.text.max_chars:
             text, truncated = text[:cfg.text.max_chars], True
-        mode = str(req.get("mode") or cfg.daemon.default_mode)
-        if mode not in ("interrupt", "enqueue"):
-            await self._send(writer, {"ok": False, "error": f"invalid mode {mode!r}"})
-            return
-        if mode == "enqueue" and self.jobs.qsize() >= cfg.daemon.max_queue:
-            await self._send(writer, {"ok": False, "error": f"queue full ({cfg.daemon.max_queue})"})
-            return
 
         try:
-            voice_name, voice_path = resolve_voice_request(
-                req.get("voice"), cfg.voice, self.paths.custom_voices_dir,
+            mode, voice_name, voice_file, duration_delta, mpv_speed, gain_db, window, env, client = (
+                self._parse_speak_params(req)
             )
-            raw_delta = req.get("duration_delta")
-            if isinstance(raw_delta, bool):
-                raise ValueError("duration_delta must be a number")
-            duration_delta = cfg.voice.duration_delta if raw_delta is None else float(raw_delta)
-            raw_speed = req.get("mpv_speed")
-            if isinstance(raw_speed, bool):
-                raise ValueError("speed must be a number")
-            mpv_speed = cfg.playback.mpv_speed if raw_speed is None else float(raw_speed)
-            raw_gain = req.get("gain_db")
-            if isinstance(raw_gain, bool):
-                raise ValueError("gain_db must be a number")
-            gain_db = cfg.voice.gain_db if raw_gain is None else float(raw_gain)
         except (VoiceError, ValueError, TypeError) as exc:
             await self._send(writer, {"ok": False, "error": str(exc)})
             return
 
-        if not math.isfinite(duration_delta) or not -0.5 <= duration_delta <= 0.5:
-            await self._send(writer, {"ok": False, "error": "duration_delta must be within -0.5 .. 0.5"})
-            return
-        if not math.isfinite(mpv_speed) or not 0.5 <= mpv_speed <= 2.0:
-            await self._send(writer, {"ok": False, "error": "speed must be within 0.5 .. 2.0"})
-            return
-        if not math.isfinite(gain_db) or not -12.0 <= gain_db <= 12.0:
-            await self._send(writer, {"ok": False, "error": "gain_db must be within -12.0 .. 12.0"})
+        if mode == "enqueue" and self.jobs.qsize() >= cfg.daemon.max_queue:
+            await self._send(writer, {"ok": False, "error": f"queue full ({cfg.daemon.max_queue})"})
             return
 
-        voice_file = str(voice_path.resolve()) if voice_path is not None else None
         wait = str(req.get("wait") or "accepted")
-        raw_env = req.get("env") if isinstance(req.get("env"), dict) else {}
-
         now = time.monotonic()
         raw_digest = hashlib.blake2b(
             json.dumps([text, voice_name, voice_file, duration_delta, mpv_speed, gain_db], ensure_ascii=False).encode(),
@@ -2879,9 +2994,10 @@ class Daemon:
             mpv_speed=mpv_speed,
             gain_db=gain_db,
             mode=mode,
-            env={k: str(v) for k, v in raw_env.items() if k in CLIENT_ENV_KEYS},
-            client=str(req.get("client") or "unknown"),
+            env=env,
+            client=client,
             bit_depth=cfg.archive.bit_depth,
+            window=window,
             truncated=truncated,
         )
         events: asyncio.Queue[JsonDict] | None = None
@@ -2896,13 +3012,13 @@ class Daemon:
         self.last_activity = now
         self._poke_idle()
         log.info(
-            "job %s accepted: %d chars, %d segments, voice=%s, duration_delta=%+.2f, mpv_speed=%.2fx, mode=%s, client=%s",
-            job.id, job.chars, len(segments), voice_name, duration_delta, mpv_speed, mode, job.client,
+            "job %s accepted: %d chars, %d segments, voice=%s, duration_delta=%+.2f, mpv_speed=%.2fx, mode=%s, window=%s, client=%s",
+            job.id, job.chars, len(segments), voice_name, duration_delta, mpv_speed, mode, window, job.client,
         )
         await self._send(writer, {
             "ok": True, "event": "accepted", "job": job.id, "chars": job.chars, "segments": len(segments),
             "paragraphs": len(paragraphs), "queued_ahead": queued_ahead, "mode": mode, "voice": voice_name,
-            "duration_delta": duration_delta, "mpv_speed": mpv_speed, "truncated": truncated,
+            "duration_delta": duration_delta, "mpv_speed": mpv_speed, "window": window, "truncated": truncated,
             "engine_loaded": self.engine.loaded,
         })
         if events is None:
@@ -2917,6 +3033,174 @@ class Daemon:
             with contextlib.suppress(ValueError):
                 job.subscribers.remove(events)
 
+    async def _cmd_stream_start(
+        self, req: JsonDict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+    ) -> bool:
+        cfg = self.cfg
+        try:
+            mode, voice_name, voice_file, duration_delta, mpv_speed, gain_db, window, env, client = (
+                self._parse_speak_params(req)
+            )
+        except (VoiceError, ValueError, TypeError) as exc:
+            await self._send(writer, {"ok": False, "error": str(exc)})
+            return True
+
+        if mode == "enqueue" and self.jobs.qsize() >= cfg.daemon.max_queue:
+            await self._send(writer, {"ok": False, "error": f"queue full ({cfg.daemon.max_queue})"})
+            return True
+
+        if mode == "interrupt":
+            self.stop_all("superseded by a new request")
+        if self.jobs.qsize() >= cfg.daemon.max_queue:
+            await self._send(writer, {"ok": False, "error": f"queue full ({cfg.daemon.max_queue})"})
+            return True
+
+        self._job_counter += 1
+        stream_queue: asyncio.Queue[tuple[int | None, str] | None] = asyncio.Queue()
+        events: asyncio.Queue[JsonDict] = asyncio.Queue()
+        job = Job(
+            id=f"{self._job_counter:04d}-stream",
+            preview="",
+            title="stream",
+            digest="",
+            segments=[],
+            chars=0,
+            voice=voice_name,
+            voice_file=voice_file,
+            duration_delta=duration_delta,
+            mpv_speed=mpv_speed,
+            gain_db=gain_db,
+            mode=mode,
+            env=env,
+            client=client,
+            bit_depth=cfg.archive.bit_depth,
+            window=window,
+            streaming=True,
+            stream_queue=stream_queue,
+            subscribers=[events],
+        )
+        queued_ahead = self.jobs.qsize() + (1 if self.current else 0)
+        self.jobs.put_nowait(job)
+        self.jobs_total += 1
+        self.last_activity = time.monotonic()
+        self._poke_idle()
+        log.info(
+            "stream job %s accepted: voice=%s, duration_delta=%+.2f, mpv_speed=%.2fx, mode=%s, window=%s, client=%s",
+            job.id, voice_name, duration_delta, mpv_speed, mode, window, job.client,
+        )
+        try:
+            await self._send(writer, {
+                "ok": True, "event": "accepted", "job": job.id, "queued_ahead": queued_ahead, "mode": mode,
+                "voice": voice_name, "duration_delta": duration_delta, "mpv_speed": mpv_speed,
+                "window": window, "streaming": True, "engine_loaded": self.engine.loaded,
+            })
+        except BaseException:
+            with contextlib.suppress(ValueError):
+                job.subscribers.remove(events)
+            self.cancel_job(job, "client disconnected")
+            raise
+        await self._serve_stream_session(job, reader, writer, events)
+        return False
+
+    async def _serve_stream_session(
+        self,
+        job: Job,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        events: asyncio.Queue[JsonDict],
+    ) -> None:
+        stream_queue = job.stream_queue
+        assert stream_queue is not None
+        cfg = self.cfg
+        raw_chars = 0
+
+        async def _read_cmds() -> None:
+            nonlocal raw_chars
+            while not self._shutdown.is_set():
+                try:
+                    line = await reader.readline()
+                except ValueError, asyncio.LimitOverrunError:
+                    events.put_nowait({"ok": False, "error": "request exceeds daemon.max_request_bytes"})
+                    self.cancel_job(job, "request too large")
+                    return
+                except ConnectionError, BrokenPipeError:
+                    if not job.stream_ended:
+                        self.cancel_job(job, "client disconnected")
+                    return
+                if not line:
+                    if not job.stream_ended:
+                        self.cancel_job(job, "client disconnected")
+                    return
+                try:
+                    msg = json.loads(line)
+                    if not isinstance(msg, dict):
+                        raise ValueError("request must be a JSON object")
+                except ValueError as exc:
+                    events.put_nowait({"ok": False, "error": f"invalid JSON request: {exc}"})
+                    continue
+                cmd = msg.get("cmd")
+                match cmd:
+                    case "stream_chunk":
+                        if job.stream_ended:
+                            events.put_nowait({"ok": False, "error": "stream_chunk received after stream_end"})
+                            continue
+                        text = msg.get("text")
+                        if not isinstance(text, str):
+                            events.put_nowait({"ok": False, "error": "stream_chunk text must be a string"})
+                            continue
+                        raw_seq = msg.get("seq")
+                        if raw_seq is not None and (isinstance(raw_seq, bool) or not isinstance(raw_seq, int)):
+                            events.put_nowait({"ok": False, "error": "stream_chunk seq must be an integer"})
+                            continue
+                        if not text.strip():
+                            continue
+                        if cfg.text.max_chars > 0:
+                            remaining = cfg.text.max_chars - raw_chars
+                            if remaining <= 0:
+                                job.truncated = True
+                                continue
+                            if len(text) > remaining:
+                                text = text[:remaining]
+                                job.truncated = True
+                        raw_chars += len(text)
+                        self.last_activity = time.monotonic()
+                        stream_queue.put_nowait((raw_seq, text))
+                    case "stream_end":
+                        if not job.stream_ended:
+                            job.stream_ended = True
+                            self.last_activity = time.monotonic()
+                            stream_queue.put_nowait(None)
+                    case "stream_abort":
+                        self.cancel_job(job, "stream aborted")
+                        return
+                    case _:
+                        events.put_nowait({"ok": False, "error": f"unknown stream command {cmd!r}"})
+
+        async def _write_events() -> None:
+            try:
+                while True:
+                    message = await events.get()
+                    await self._send(writer, message)
+                    if message.get("event") in TERMINAL_EVENTS:
+                        return
+            except ConnectionError, BrokenPipeError:
+                self.cancel_job(job, "client disconnected")
+
+        read_task = asyncio.create_task(_read_cmds(), name=f"stream-read-{job.id}")
+        write_task = asyncio.create_task(_write_events(), name=f"stream-write-{job.id}")
+        try:
+            await write_task
+        finally:
+            if not read_task.done():
+                read_task.cancel()
+            if not write_task.done():
+                write_task.cancel()
+            await asyncio.gather(read_task, write_task, return_exceptions=True)
+            with contextlib.suppress(ValueError):
+                job.subscribers.remove(events)
+            if not job.terminal_emitted and not job.stream_ended:
+                self.cancel_job(job, "client disconnected")
+
     async def _status(self) -> JsonDict:
         job = self.current
         current: JsonDict | None = None
@@ -2924,6 +3208,7 @@ class Daemon:
             current = job.summary()
             if job.player is not None:
                 current["paused"] = job.player.paused
+                current["paused_for_cache"] = job.player.paused_for_cache
                 current["time_pos"] = await job.player.time_pos()
         st = self.engine.stats
         return {
@@ -2996,6 +3281,27 @@ class Daemon:
         }
 
     # ---- job control --------------------------------------------------------
+    def cancel_job(self, job: Job, reason: str) -> bool:
+        """Cancel a single specific job without disturbing newer queued or active jobs."""
+        if job.terminal_emitted or job.cancelling:
+            return False
+        if job is self.current:
+            job.cancelling = True
+            job.cancel_reason = reason
+            self.engine.interrupt()
+            if self._job_task is not None and not self._job_task.done():
+                self._job_task.cancel()
+            return True
+        if job.cancel_reason is not None:
+            return False
+        job.cancel_reason = reason
+        job.state = "cancelled"
+        if job.stream_queue is not None:
+            with contextlib.suppress(asyncio.QueueFull):
+                job.stream_queue.put_nowait(None)
+        self._emit(job, "cancelled", reason=reason)
+        return True
+
     def stop_all(self, reason: str) -> int:
         self._prepare_generation += 1
         self._last_raw_digest = ""
@@ -3004,11 +3310,8 @@ class Daemon:
         self._last_digest_at = 0.0
         flushed = self._clear_queue(reason)
         job = self.current
-        if job is not None and self._job_task is not None and not self._job_task.done() and not job.cancelling:
-            job.cancelling = True
-            job.cancel_reason = reason
-            self.engine.interrupt()
-            self._job_task.cancel()
+        if job is not None:
+            self.cancel_job(job, reason)
         return flushed
 
     def _clear_queue(self, reason: str) -> int:
@@ -3018,18 +3321,25 @@ class Daemon:
                 job = self.jobs.get_nowait()
             except asyncio.QueueEmpty, asyncio.QueueShutDown:
                 break
-            job.cancel_reason = reason
-            job.state = "cancelled"
-            self._emit(job, "cancelled", reason=reason)
+            if not job.terminal_emitted:
+                job.cancel_reason = job.cancel_reason or reason
+                job.state = "cancelled"
+                self._emit(job, "cancelled", reason=job.cancel_reason)
+                flushed += 1
             self.jobs.task_done()
-            flushed += 1
         return flushed
 
     def _emit(self, job: Job, event: str, **fields_: Any) -> None:
+        if event in TERMINAL_EVENTS:
+            if job.terminal_emitted:
+                return
+            job.terminal_emitted = True
         message = {"ok": event != "error", "event": event, "job": job.id, **fields_}
         for queue in job.subscribers:
             queue.put_nowait(message)
-        if event != "started":
+        if event in ("chunk_started", "paused"):
+            log.debug("job %s %s %s", job.id, event, json.dumps(fields_, ensure_ascii=False) if fields_ else "")
+        elif event != "started":
             log.info("job %s %s %s", job.id, event, json.dumps(fields_, ensure_ascii=False) if fields_ else "")
 
     def _notify_degraded_warnings(self, env: dict[str, str]) -> None:
@@ -3064,7 +3374,7 @@ class Daemon:
                 self._set_status("Idle (model loaded)" if self.engine.loaded else "Idle (model not loaded)")
                 self._poke_idle()
 
-    async def _produce(self, job: Job, chunks: asyncio.Queue[bytes | None]) -> None:
+    async def _produce(self, job: Job, chunks: asyncio.Queue[_ChunkItem]) -> None:
         sample_width = sample_width_for(job.bit_depth)
         trim_silence = self.cfg.text.trim_silence
 
@@ -3083,8 +3393,112 @@ class Daemon:
                     bit_depth=job.bit_depth,
                     trim_silence=trim_silence,
                 )
+                job.ended_with_silence = segment.pause_ms > 0
                 job.segments_done = index + 1
                 self._notify_degraded_warnings(job.env)
+        except asyncio.CancelledError:
+            with contextlib.suppress(asyncio.QueueFull):
+                chunks.put_nowait(None)
+            raise
+        except Exception as exc:
+            job.error = f"{type(exc).__name__}: {exc}"
+            await chunks.put(None)
+            raise
+        else:
+            await chunks.put(None)
+
+    async def _produce_stream(self, job: Job, chunks: asyncio.Queue[_ChunkItem]) -> None:
+        stream_queue = job.stream_queue
+        assert stream_queue is not None
+        cfg = self.cfg
+        sample_width = sample_width_for(job.bit_depth)
+        trim_silence = cfg.text.trim_silence
+        stream_ready_sent = False
+        is_first_batch = True
+        eof_reached = False
+        lookahead: tuple[int | None, str] | None = None
+
+        try:
+            while not eof_reached:
+                if lookahead is not None:
+                    first_item: tuple[int | None, str] | None = lookahead
+                    lookahead = None
+                else:
+                    first_item = await stream_queue.get()
+                if first_item is None:
+                    break
+
+                batch_seqs: list[int] = []
+                batch_texts: list[str] = []
+                seq0, text0 = first_item
+                if seq0 is not None:
+                    batch_seqs.append(seq0)
+                batch_texts.append(text0)
+                batch_len = len(text0)
+
+                # Synthesize chunk 0 immediately for minimum TTFA; coalesce queued chunks 1+ up to
+                # target_segment_chars while peeking for an already-queued stream_end sentinel.
+                while True:
+                    try:
+                        nxt = stream_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if nxt is None:
+                        eof_reached = True
+                        break
+                    nseq, ntext = nxt
+                    if is_first_batch or (batch_len + 1 + len(ntext) > cfg.text.target_segment_chars):
+                        lookahead = (nseq, ntext)
+                        break
+                    if nseq is not None:
+                        batch_seqs.append(nseq)
+                    batch_texts.append(ntext)
+                    batch_len += 1 + len(ntext)
+
+                combined_text = " ".join(batch_texts)
+                paragraphs, segments = await asyncio.to_thread(prepare_text, combined_text, cfg.text)
+                if not segments:
+                    continue
+
+                # Non-final streaming batches append sentence_pause_ms (140 ms) so mpv always drains
+                # into silence on mid-stream pauses and clears --cache-pause-wait=0.16 on resume.
+                is_final_batch = eof_reached and lookahead is None
+                if not is_final_batch and cfg.text.sentence_pause_ms > 0:
+                    segments[-1] = Segment(segments[-1].text, cfg.text.sentence_pause_ms)
+
+                flat = flatten_paragraphs(paragraphs)
+                job.chars += len(flat)
+                if not stream_ready_sent:
+                    job.title = make_slug(paragraphs)
+                    job.preview = flat[:80].replace("\n", " ")
+                    stream_ready_sent = True
+                    await chunks.put(_StreamReady())
+
+                batch_start_s = job.audio_s
+                marker_emitted = False
+
+                async def _emit_chunk(pcm: bytes) -> None:
+                    nonlocal marker_emitted
+                    if not marker_emitted and batch_seqs:
+                        marker_emitted = True
+                        await chunks.put(_BatchMarker(seqs=tuple(batch_seqs), start_s=batch_start_s))
+                    job.chunks_done += 1
+                    job.audio_s += len(pcm) / (sample_width * SAMPLE_RATE)
+                    await chunks.put(pcm)
+
+                for segment in segments:
+                    await self.engine.synthesize_stream(
+                        segment.text, job.voice, job.duration_delta, segment.pause_ms,
+                        _emit_chunk,
+                        voice_file=job.voice_file,
+                        gain_db=job.gain_db,
+                        bit_depth=job.bit_depth,
+                        trim_silence=trim_silence,
+                    )
+                    job.ended_with_silence = segment.pause_ms > 0
+                    job.segments_done += 1
+                    self._notify_degraded_warnings(job.env)
+                is_first_batch = False
         except asyncio.CancelledError:
             with contextlib.suppress(asyncio.QueueFull):
                 chunks.put_nowait(None)
@@ -3104,6 +3518,32 @@ class Daemon:
         archive_buf = bytearray()
         outcome = "error"
         detail: JsonDict = {}
+
+        def _on_pause_change(paused: bool, paused_for_cache: bool) -> None:
+            self._emit(
+                job,
+                "paused",
+                paused=paused,
+                paused_for_cache=paused_for_cache,
+                effective_paused=paused or paused_for_cache,
+            )
+
+        async def _launch_player_and_archive() -> None:
+            nonlocal player, archive
+            player = MpvPlayer(
+                cfg.playback, self._player_env(job.env), job.title,
+                bit_depth=job.bit_depth, mpv_speed=job.mpv_speed,
+                window=job.window, on_pause_change=_on_pause_change,
+            )
+            job.player = player
+            if cfg.archive.enabled:
+                try:
+                    archive = await asyncio.to_thread(
+                        ArchiveWriter.create, self.paths.archive_dir, job.title, job.bit_depth,
+                    )
+                except OSError as exc:
+                    log.warning("archive disabled for this job: %s", exc)
+            await player.start()
 
         async def _flush_archive() -> None:
             nonlocal archive
@@ -3126,25 +3566,28 @@ class Daemon:
             self._notify_degraded_warnings(job.env)
 
             job.state = "synthesizing"
-            player = MpvPlayer(
-                cfg.playback, self._player_env(job.env), job.title,
-                bit_depth=job.bit_depth, mpv_speed=job.mpv_speed,
-            )
-            job.player = player
-            if cfg.archive.enabled:
-                try:
-                    archive = await asyncio.to_thread(ArchiveWriter.create, self.paths.archive_dir, job.title, job.bit_depth)
-                except OSError as exc:
-                    log.warning("archive disabled for this job: %s", exc)
-
-            # Start first-frame synthesis concurrently with mpv Wayland/PipeWire launch.
-            chunks: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=cfg.playback.prefetch_chunks)
+            chunks: asyncio.Queue[_ChunkItem] = asyncio.Queue(maxsize=cfg.playback.prefetch_chunks)
             self.is_synthesizing = True
-            producer = asyncio.create_task(self._produce(job, chunks), name=f"synth-{job.id}")
+            prod_coro = self._produce_stream(job, chunks) if job.streaming else self._produce(job, chunks)
+            producer = asyncio.create_task(prod_coro, name=f"synth-{job.id}")
             first = True
+            pending_markers: list[_BatchMarker] = []
             try:
-                await player.start()
-                while (pcm := await chunks.get()) is not None:
+                # Static jobs start mpv concurrently with first-frame synthesis; streaming jobs launch
+                # lazily on _StreamReady (also concurrently with chunk-0 synthesis) so empty streams never flash mpv.
+                if not job.streaming:
+                    await _launch_player_and_archive()
+                while (item := await chunks.get()) is not None:
+                    if isinstance(item, _StreamReady):
+                        if player is None:
+                            await _launch_player_and_archive()
+                        continue
+                    if isinstance(item, _BatchMarker):
+                        if first:
+                            pending_markers.append(item)
+                        else:
+                            self._emit(job, "chunk_started", seqs=list(item.seqs), start_s=round(item.start_s, 3))
+                        continue
                     if first:
                         first = False
                         job.started_at = time.monotonic()
@@ -3152,12 +3595,18 @@ class Daemon:
                         self._emit(
                             job, "started", ttfa_ms=job.ttfa_ms,
                             device=self.engine.active_device, quant=self.engine.active_quant,
+                            mpv_speed=job.mpv_speed,
                         )
-                        self._set_status(f"Speaking ({job.id}, {len(job.segments)} segments)")
+                        for marker in pending_markers:
+                            self._emit(job, "chunk_started", seqs=list(marker.seqs), start_s=round(marker.start_s, 3))
+                        pending_markers.clear()
+                        seg_label = "streaming" if job.streaming else f"{len(job.segments)} segments"
+                        self._set_status(f"Speaking ({job.id}, {seg_label})")
                         log.info("job %s first audio after %d ms", job.id, job.ttfa_ms or 0)
-                    await player.write(pcm)
+                    assert player is not None
+                    await player.write(item)
                     if archive is not None:
-                        archive_buf.extend(pcm)
+                        archive_buf.extend(item)
                         if len(archive_buf) >= ARCHIVE_COALESCE_BYTES:
                             await _flush_archive()
                 await _flush_archive()
@@ -3168,13 +3617,21 @@ class Daemon:
                 self._poke_idle()
 
             if first:
+                if job.streaming:
+                    outcome = "finished"
+                    return
                 raise EngineError("no audio produced")
+
+            assert player is not None
+            if not job.ended_with_silence and MPV_FLUSH_SILENCE_MS > 0:
+                flush_samples = SAMPLE_RATE * MPV_FLUSH_SILENCE_MS // 1000
+                await player.write(b"\x00" * (flush_samples * sample_width_for(job.bit_depth)))
 
             if self.jobs.empty() and self.cfg.engine.model_idle_timeout_s == 0.0:
                 await self.engine.unload("synthesis complete (model_idle_timeout_s = 0)")
 
             await player.end_input()
-            if cfg.playback.use_user_mpv_config:
+            if cfg.playback.use_user_mpv_config or cfg.playback.extra_args:
                 with contextlib.suppress(Exception):
                     await player.command("set_property", "keep-open", "no", timeout=0.5)
                 if player.eof_reached or await player.is_eof():
@@ -3223,6 +3680,7 @@ class Daemon:
             job.finished_at = time.monotonic()
             job.state = outcome
             job.player = None
+            job.stream_queue = None
             match outcome:
                 case "finished":
                     detail = {
@@ -3234,7 +3692,7 @@ class Daemon:
                 case "cancelled":
                     detail = {"reason": job.cancel_reason, "segments_done": job.segments_done}
                 case _:
-                    if self._last_digest == job.digest:
+                    if job.digest and self._last_digest == job.digest:
                         self._last_raw_digest = ""
                         self._last_raw_digest_at = 0.0
                         self._last_digest = ""

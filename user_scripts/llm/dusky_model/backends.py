@@ -5,8 +5,9 @@
   - LlamaLLMClient: stdlib http.client SSE streaming + race-free SHUT_RDWR barge-in + interruptible
                     503 retry + <think>/reasoning separation (streamed to terminal, isolated from TTS/history) +
                     full/streaming TTS delivery modes + provisional conversation history
-  - PhononTTSClient: dusky_phonon SOCK_STREAM bounded lookahead multiplexer + fenced async stop RPC +
-                     stage-aware watchdogs + ResetResponse flush + clean mpv window-close handling +
+  - PhononTTSClient: dusky_phonon single-socket SOCK_STREAM streaming session (shared by streaming/full) +
+                     non-blocking outbound buffering + fenced async stop RPC + pause-aware watchdogs +
+                     audio-timeline barge-in history + ResetResponse flush + clean mpv window-close handling +
                      strict _active_lock/response_playing invariant + cross-turn preservation
 """
 
@@ -1010,11 +1011,12 @@ class ThinkStripper:
 class SpokenSentenceChunker:
     """Zero-NLTK deterministic sentence/clause chunker tuned for smooth, low-TTFA TTS."""
 
-    _SUBSEQUENT_MIN_CHARS = 12
+    _SUBSEQUENT_MIN_CHARS = 48
 
     def __init__(self, *, first_chunk_min_chars: int = 32, max_chunk_chars: int = 220) -> None:
         self._first_min = max(8, first_chunk_min_chars)
         self._max_chars = max(self._first_min, max_chunk_chars)
+        self._first_clause_min = min(self._max_chars, max(96, self._first_min * 2))
         self._buf = ""
         self._emitted_first = False
 
@@ -1051,7 +1053,11 @@ class SpokenSentenceChunker:
         if n == 0:
             return None
 
-        min_sentence_chars = self._first_min if not self._emitted_first else self._SUBSEQUENT_MIN_CHARS
+        min_sentence_chars = (
+            self._first_min
+            if not self._emitted_first
+            else min(self._SUBSEQUENT_MIN_CHARS, self._max_chars)
+        )
 
         # 1. Paragraph / explicit newline break once minimum substantive length is reached.
         nl = buf.find("\n")
@@ -1074,9 +1080,9 @@ class SpokenSentenceChunker:
             if len(buf[:nxt_idx].strip()) >= min_sentence_chars:
                 return nxt_idx
 
-        # 3. Fast first-chunk clause boundary (, ; : —) once first_chunk_min_chars is reached.
-        if not self._emitted_first and n >= self._first_min:
-            for idx in range(self._first_min - 1, n - 1):
+        # 3. Fallback first-chunk clause boundary (, ; : —) only if the opening sentence runs long.
+        if not self._emitted_first and n >= self._first_clause_min:
+            for idx in range(n - 2, self._first_min - 2, -1):
                 ch = buf[idx]
                 if ch in ",;:—" and buf[idx + 1].isspace():
                     return idx + 1
@@ -1579,7 +1585,7 @@ class LlamaLLMClient:
         )
 
 
-# === Phonon TTS Client (SOCK_STREAM Multiplexer + Fenced Async Stop + Stage-Aware Watchdogs) ===
+# === Phonon TTS Client (Single-Socket Streaming Session + Fenced Async Stop + Pause-Aware Watchdogs) ===
 
 
 _TERMINAL_TTS_EVENTS = frozenset(
@@ -1596,9 +1602,6 @@ _TERMINAL_TTS_EVENTS = frozenset(
         "rejected",
     }
 )
-_SYNTH_TTS_EVENTS = frozenset({"accepted", "queued", "synthesizing"})
-_PLAYING_TTS_EVENTS = frozenset({"playing", "started", "speaking"})
-_ACTIVE_TTS_EVENTS = _SYNTH_TTS_EVENTS | _PLAYING_TTS_EVENTS
 _PLAYER_CLOSED_TOKENS = (
     "playerclosed",
     "player_closed",
@@ -1609,6 +1612,19 @@ _PLAYER_CLOSED_TOKENS = (
     "window closed",
     "closed by user",
 )
+_PHONON_ENV_KEYS = (
+    "WAYLAND_DISPLAY",
+    "HYPRLAND_INSTANCE_SIGNATURE",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "PULSE_SERVER",
+    "PIPEWIRE_REMOTE",
+    "PIPEWIRE_RUNTIME_DIR",
+)
+
+_TTS_PRE_ACK_TIMEOUT_S = 30.0
+_TTS_LOAD_TIMEOUT_S = 125.0
+_TTS_MIN_PLAYBACK_TIMEOUT_S = 45.0
 
 
 def _is_player_closed_msg(msg: dict[str, Any]) -> bool:
@@ -1625,18 +1641,8 @@ def _is_player_closed_msg(msg: dict[str, Any]) -> bool:
     return any(tok in combined for tok in _PLAYER_CLOSED_TOKENS)
 
 
-@dataclass(slots=True)
-class _ActiveSpeakReq:
-    sock: socket.socket
-    chunk: TTSChunk
-    buf: bytearray = field(default_factory=bytearray)
-    deadline: float = 0.0
-    queued_chars_ahead: int = 0
-    acknowledged_playing: bool = False
-
-
 class PhononTTSClient:
-    """Integrates with untouched socket-activated dusky_phonon over AF_UNIX SOCK_STREAM JSON."""
+    """Integrates with socket-activated dusky_phonon over one persistent AF_UNIX SOCK_STREAM per turn."""
 
     def __init__(
         self,
@@ -1649,10 +1655,11 @@ class PhononTTSClient:
         self.response_playing = response_playing
         self._history = history
         self._active_lock = threading.Lock()
-        self._active_reqs: dict[int, _ActiveSpeakReq] = {}
+        self._active_sock: socket.socket | None = None
+        self._active_stop_sent: bool = False
 
         # Dedicated non-blocking stop-RPC dispatcher with fence so barge-in never blocks
-        # vad-worker or daemon loop while preventing a delayed stop from killing a newer speak.
+        # vad-worker or daemon loop while preventing a delayed stop from killing a newer turn.
         self._stop_cond = threading.Condition()
         self._stop_gen: int = 0
         self._stop_done_gen: int = 0
@@ -1739,11 +1746,13 @@ class PhononTTSClient:
     def stop_playback(self, *, force: bool = False) -> None:
         """Immediately halt local TTS state and asynchronously flush dusky_phonon without blocking callers."""
         with self._active_lock:
-            was_active = self.response_playing.is_set() or bool(self._active_reqs)
-            # Shut down active sockets under _active_lock (never closing fds cross-thread).
-            for req in self._active_reqs.values():
+            has_unstopped_sock = self._active_sock is not None and not self._active_stop_sent
+            was_active = self.response_playing.is_set() or has_unstopped_sock
+            # Shut down active socket under _active_lock (never closing fds cross-thread).
+            if self._active_sock is not None:
+                self._active_stop_sent = True
                 try:
-                    req.sock.shutdown(socket.SHUT_RDWR)
+                    self._active_sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
             self.response_playing.clear()
@@ -1777,131 +1786,41 @@ class PhononTTSClient:
         if thread is not None and thread.is_alive():
             thread.join(timeout=1.0)
 
-    def _close_all_active(self) -> None:
-        """Close all tracked speak sockets (called exclusively by TTSWorker's finally block)."""
+    def _close_active_sock(self, sel: selectors.BaseSelector | None = None) -> None:
+        """Close the active stream socket (called exclusively by TTSWorker)."""
         with self._active_lock:
-            reqs = list(self._active_reqs.values())
-            self._active_reqs.clear()
-        for req in reqs:
+            sock = self._active_sock
+            self._active_sock = None
+            self._active_stop_sent = False
+        if sock is None:
+            return
+        if sel is not None:
             try:
-                req.sock.close()
-            except OSError:
+                sel.unregister(sock)
+            except (KeyError, ValueError):
                 pass
+        try:
+            sock.close()
+        except OSError:
+            pass
 
-    def _open_speak_request(self, chunk: TTSChunk, queued_chars_ahead: int) -> tuple[_ActiveSpeakReq | None, str | None]:
+    @staticmethod
+    def _connect_stream_socket() -> tuple[socket.socket | None, str | None]:
         sock_path = phonon_socket_path()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
         try:
             sock.settimeout(5.0)
             sock.connect(str(sock_path))
-            payload = {
-                "cmd": "speak",
-                "text": chunk.text,
-                "mode": "enqueue",
-                "wait": "done",
-                "window": self._cfg.tts.mpv_window,
-                "client": "dusky_model",
-            }
-            sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
             sock.setblocking(False)
+            return sock, None
         except OSError as exc:
-            err = f"Failed to send speak chunk to dusky_phonon: {exc}"
+            err = f"Failed to connect to dusky_phonon stream socket: {exc}"
             logger.error("%s", err)
             try:
                 sock.close()
             except OSError:
                 pass
             return None, err
-
-        # Stage 1 pre-ack watchdog: fail fast if dusky_phonon never acknowledges, accounting for lookahead ahead.
-        pre_ack_s = max(25.0, queued_chars_ahead * 0.20)
-        return (
-            _ActiveSpeakReq(
-                sock=sock,
-                chunk=chunk,
-                deadline=time.monotonic() + pre_ack_s,
-                queued_chars_ahead=queued_chars_ahead,
-            ),
-            None,
-        )
-
-    def _handle_json_line(
-        self,
-        req: _ActiveSpeakReq,
-        line: str,
-        *,
-        is_aborted: Callable[[], bool],
-    ) -> str:
-        """Process one newline-delimited JSON event from dusky_phonon.
-
-        Returns:
-          - "continue": request remains active
-          - "done": this chunk finished normally or errored
-          - "player_closed": user closed mpv / player exited cleanly; stop reading remaining chunks
-        """
-        if not line:
-            return "continue"
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            logger.debug("Ignoring non-JSON line from dusky_phonon: %r", line)
-            return "continue"
-
-        if not isinstance(msg, dict):
-            return "continue"
-
-        if _is_player_closed_msg(msg):
-            logger.info("dusky_phonon player closed by user (chunk %d); finishing response cleanly", req.chunk.chunk_index)
-            return "player_closed"
-
-        event = str(msg.get("event") or msg.get("status") or "").casefold()
-        ok = msg.get("ok")
-
-        if ok is False or "error" in msg:
-            logger.warning("dusky_phonon chunk %d error: %s", req.chunk.chunk_index, msg)
-            return "done"
-
-        if event == "deduplicated":
-            logger.debug("dusky_phonon deduplicated chunk %d: %r", req.chunk.chunk_index, req.chunk.text)
-            return "done"
-
-        if event in _ACTIVE_TTS_EVENTS or (ok is True and event not in _TERMINAL_TTS_EVENTS):
-            now = time.monotonic()
-            text_len = len(req.chunk.text)
-            if event in _PLAYING_TTS_EVENTS:
-                # Stage 3 playback watchdog: ~2.85 chars/s (>3x normal speech headroom) for long full-mode stories.
-                req.deadline = max(req.deadline, now + max(30.0, text_len * 0.35))
-            else:
-                # Stage 2 queue/synthesis watchdog: accommodates cold-start or CPU synthesis of large replies.
-                req.deadline = max(req.deadline, now + max(45.0, text_len * 0.15 + req.queued_chars_ahead * 0.15))
-
-            with self._active_lock:
-                if is_aborted():
-                    return "done"
-                if not req.acknowledged_playing:
-                    req.acknowledged_playing = True
-                    self.response_playing.set()
-                    self._history.record_spoken_chunk(
-                        req.chunk.turn_id,
-                        req.chunk.turn_revision,
-                        req.chunk.cancel_generation,
-                        req.chunk.text,
-                    )
-
-        if event in _TERMINAL_TTS_EVENTS:
-            if event in {"done", "finished", "completed"}:
-                with self._active_lock:
-                    if not is_aborted() and not req.acknowledged_playing:
-                        req.acknowledged_playing = True
-                        self._history.record_spoken_chunk(
-                            req.chunk.turn_id,
-                            req.chunk.turn_revision,
-                            req.chunk.cancel_generation,
-                            req.chunk.text,
-                        )
-            return "done"
-
-        return "continue"
 
     def serve_response(
         self,
@@ -1914,8 +1833,9 @@ class PhononTTSClient:
         on_turn_complete: Callable[[str, str, float], None] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> Any | None:
-        """Consume one full LLM response (TTSChunks + ResetResponse + EndOfResponse), multiplexing up to lookahead_chunks.
+        """Consume one full LLM response (TTSChunks + ResetResponse + EndOfResponse) over a single stream socket.
 
+        Shared by both streaming and full delivery modes so mpv launches at most once per turn.
         Returns PIPELINE_END OR any non-stale item belonging to a newer turn encountered while
         reading/draining, so newer turns are never dropped. Guarantees response_playing is cleared
         in finally on every exit path.
@@ -1955,29 +1875,287 @@ class PhononTTSClient:
             end_item = first_item
 
         committed = False
-        first_audio_logged = False
         aborted = False
         player_closed = False
-        dispatched_count = 0
-        dispatch_failures = 0
+        stream_failed = False
         tts_error_emitted = False
+        dispatch_failures = 0
+
+        # Per-stream state (reset cleanly if ResetResponse arrives after an unopened </think>)
+        stream_opened = False
+        stream_accepted = False
+        started_playing = False
+        terminal_received = False
+        first_audio_logged = False
+        end_queued = False
+        end_sent = False
+        mpv_speed = 1.0
+        user_paused = False
+        cache_paused = False
+        played_audio_s = 0.0
+        play_resumed_at: float | None = None
+        stage_deadline = 0.0
+        last_tick_at = time.monotonic()
+        sel_events = 0
+        out_buf = bytearray()
+        in_buf = bytearray()
+        first_chunk: TTSChunk | None = None
+        sent_chunks: dict[int, TTSChunk] = {}
+        chunk_timeline: list[tuple[float, int]] = []
+        recorded_seqs: set[int] = set()
+
         sel = selectors.DefaultSelector()
 
-        def unregister_and_close(fd: int) -> None:
-            try:
-                sel.unregister(fd)
-            except (KeyError, ValueError):
-                pass
+        def current_played_audio_s(now: float) -> float:
+            if not started_playing:
+                return 0.0
+            if user_paused or cache_paused or play_resumed_at is None:
+                return played_audio_s
+            return played_audio_s + max(0.0, now - play_resumed_at) * mpv_speed
+
+        def record_heard_chunks(now: float, *, include_all: bool = False) -> None:
+            if not started_playing:
+                return
+            elapsed = current_played_audio_s(now)
+            for start_s, seq in chunk_timeline:
+                if seq in recorded_seqs:
+                    continue
+                if include_all or elapsed >= start_s:
+                    chunk = sent_chunks.get(seq)
+                    if chunk is not None:
+                        self._history.record_spoken_chunk(
+                            chunk.turn_id,
+                            chunk.turn_revision,
+                            chunk.cancel_generation,
+                            chunk.text,
+                        )
+                    recorded_seqs.add(seq)
+
+        def playback_budget_s() -> float:
+            unplayed_chars = sum(
+                len(c.text) for seq, c in sent_chunks.items() if seq not in recorded_seqs
+            )
+            if first_chunk is not None and unplayed_chars == 0:
+                unplayed_chars = len(first_chunk.text)
+            return max(_TTS_MIN_PLAYBACK_TIMEOUT_S, (unplayed_chars * 0.35) / max(0.5, mpv_speed))
+
+        def close_stream() -> None:
+            nonlocal stream_opened, sel_events
+            self._close_active_sock(sel)
+            stream_opened = False
+            sel_events = 0
+            out_buf.clear()
+            in_buf.clear()
+
+        def update_selector() -> None:
+            nonlocal sel_events
             with self._active_lock:
-                req = self._active_reqs.pop(fd, None)
-            if req is not None:
+                sock = self._active_sock
+            if sock is None:
+                sel_events = 0
+                return
+            want = selectors.EVENT_READ | (selectors.EVENT_WRITE if out_buf else 0)
+            if want != sel_events:
+                if sel_events == 0:
+                    sel.register(sock, want)
+                else:
+                    sel.modify(sock, want)
+                sel_events = want
+
+        def queue_cmd(payload: dict[str, Any]) -> None:
+            out_buf.extend((json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
+
+        def flush_out() -> bool:
+            """Non-blocking flush of out_buf. Returns False if the stream socket broke."""
+            nonlocal end_sent, stage_deadline
+            with self._active_lock:
+                sock = self._active_sock
+            if sock is None:
+                return False
+            while out_buf:
                 try:
-                    req.sock.close()
-                except OSError:
-                    pass
+                    sent = sock.send(out_buf)
+                except BlockingIOError:
+                    break
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        break
+                    if not is_aborted():
+                        logger.warning("dusky_phonon stream write failed: %s", exc)
+                    return False
+                if sent <= 0:
+                    return False
+                del out_buf[:sent]
+            if not out_buf and end_queued and not end_sent:
+                end_sent = True
+                if started_playing:
+                    stage_deadline = max(stage_deadline, time.monotonic() + playback_budget_s())
+            return True
+
+        def emit_tts_error(message: str) -> None:
+            nonlocal tts_error_emitted
+            if not tts_error_emitted and on_event is not None:
+                tts_error_emitted = True
+                on_event(
+                    {
+                        "event": "error",
+                        "ts": time.time(),
+                        "stage": "tts",
+                        "message": message,
+                    }
+                )
+
+        def handle_stream_line(line: str) -> str:
+            """Handle one NDJSON event line from dusky_phonon.
+
+            Returns: "continue" | "done" | "player_closed" | "cancelled" | "error"
+            """
+            nonlocal stream_accepted, started_playing, terminal_received, first_audio_logged
+            nonlocal mpv_speed, user_paused, cache_paused, played_audio_s, play_resumed_at
+            nonlocal stage_deadline, dispatch_failures
+            if not line:
+                return "continue"
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                logger.debug("Ignoring non-JSON line from dusky_phonon: %r", line)
+                return "continue"
+            if not isinstance(msg, dict):
+                return "continue"
+
+            now = time.monotonic()
+            if _is_player_closed_msg(msg):
+                logger.info("dusky_phonon player closed by user (turn=%s rev=%d); finishing response cleanly", turn_id, turn_rev)
+                terminal_received = True
+                return "player_closed"
+
+            event = str(msg.get("event") or msg.get("status") or "").casefold()
+            ok = msg.get("ok")
+
+            if ok is False or "error" in msg:
+                err_text = str(msg.get("error") or msg)
+                logger.warning("dusky_phonon stream error (turn=%s rev=%d): %s", turn_id, turn_rev, err_text)
+                dispatch_failures += 1
+                emit_tts_error(err_text)
+                terminal_received = True
+                return "error"
+
+            if event == "accepted":
+                stream_accepted = True
+                stage_deadline = max(stage_deadline, now + _TTS_LOAD_TIMEOUT_S)
+                return "continue"
+
+            if event == "started":
+                raw_speed = msg.get("mpv_speed")
+                if isinstance(raw_speed, (int, float)) and not isinstance(raw_speed, bool) and raw_speed > 0:
+                    mpv_speed = max(0.5, min(2.0, float(raw_speed)))
+                started_playing = True
+                played_audio_s = 0.0
+                play_resumed_at = now
+                user_paused = False
+                cache_paused = False
+                stage_deadline = now + playback_budget_s()
+                with self._active_lock:
+                    if is_aborted():
+                        return "cancelled"
+                    self.response_playing.set()
+                if not first_audio_logged and first_chunk is not None:
+                    first_audio_logged = True
+                    ttfa_ms = (time.perf_counter() - first_chunk.speech_end_at_s) * 1000.0
+                    logger.info(
+                        "TTS playback started (turn=%s rev=%d, ttfa=%.0fms): %r",
+                        turn_id,
+                        turn_rev,
+                        ttfa_ms,
+                        first_chunk.text[:80],
+                    )
+                    if on_event is not None:
+                        on_event(
+                            {
+                                "event": "tts_start",
+                                "ts": time.time(),
+                                "turn_id": turn_id,
+                                "turn_revision": turn_rev,
+                                "chunk_index": first_chunk.chunk_index,
+                                "text": first_chunk.text,
+                                "ttfa_ms": round(ttfa_ms, 1),
+                            }
+                        )
+                record_heard_chunks(now)
+                return "continue"
+
+            if event == "chunk_started":
+                raw_seqs = msg.get("seqs")
+                raw_start = msg.get("start_s", 0.0)
+                start_s = float(raw_start) if isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool) else 0.0
+                if isinstance(raw_seqs, list):
+                    for raw_seq in raw_seqs:
+                        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
+                            chunk_timeline.append((start_s, raw_seq))
+                if started_playing:
+                    stage_deadline = max(stage_deadline, now + playback_budget_s())
+                    record_heard_chunks(now)
+                return "continue"
+
+            if event == "paused":
+                new_user_paused = bool(msg.get("paused", user_paused))
+                new_cache_paused = bool(msg.get("paused_for_cache", cache_paused))
+                was_eff = user_paused or cache_paused
+                now_eff = new_user_paused or new_cache_paused
+                if started_playing:
+                    if not was_eff and now_eff:
+                        if play_resumed_at is not None:
+                            played_audio_s += max(0.0, now - play_resumed_at) * mpv_speed
+                        play_resumed_at = None
+                    elif was_eff and not now_eff:
+                        play_resumed_at = now
+                user_paused = new_user_paused
+                cache_paused = new_cache_paused
+                if started_playing:
+                    record_heard_chunks(now)
+                return "continue"
+
+            if event in _TERMINAL_TTS_EVENTS:
+                terminal_received = True
+                if event in {"done", "finished", "completed"}:
+                    record_heard_chunks(now, include_all=True)
+                    return "done"
+                return "cancelled"
+
+            return "continue"
+
+        def reset_stream_state() -> None:
+            nonlocal stream_accepted, started_playing, terminal_received, first_audio_logged
+            nonlocal end_queued, end_sent, mpv_speed, user_paused, cache_paused
+            nonlocal played_audio_s, play_resumed_at, stage_deadline
+            nonlocal first_chunk, dispatch_failures, stream_failed, tts_error_emitted
+            pending_chunks.clear()
+            if stream_opened:
+                self.stop_playback()
+                close_stream()
+            self._history.clear_staged_spoken(turn_id, turn_rev, gen)
+            stream_accepted = False
+            started_playing = False
+            terminal_received = False
+            first_audio_logged = False
+            end_queued = False
+            end_sent = False
+            mpv_speed = 1.0
+            user_paused = False
+            cache_paused = False
+            played_audio_s = 0.0
+            play_resumed_at = None
+            stage_deadline = 0.0
+            first_chunk = None
+            sent_chunks.clear()
+            chunk_timeline.clear()
+            recorded_seqs.clear()
+            dispatch_failures = 0
+            stream_failed = False
+            tts_error_emitted = False
 
         try:
-            # Gate chunk 0 behind speculative reopen grace BEFORE sending anything to dusky_phonon.
+            # Gate chunk 0 behind speculative reopen grace BEFORE opening a stream to dusky_phonon.
             if pending_chunks:
                 allowed = speculative_turns.wait_for_gate(
                     turn_id,
@@ -1991,16 +2169,14 @@ class PhononTTSClient:
                 else:
                     committed = True
 
-            while not aborted and not player_closed:
-                # 1. Pull queued chunks / ResetResponse / EndOfResponse from LLMWorker without dropping newer turns.
+            while not aborted and not player_closed and not stream_failed:
+                # 1. Pull queued chunks / ResetResponse / EndOfResponse without dropping newer turns.
                 while end_item is None and deferred_item is None:
-                    with self._active_lock:
-                        has_active = bool(self._active_reqs)
                     try:
                         nxt = (
                             queue_in.get_nowait()
-                            if (has_active or pending_chunks)
-                            else queue_in.get(timeout=0.05)
+                            if (stream_opened or pending_chunks)
+                            else queue_in.get(timeout=0.03)
                         )
                     except Empty:
                         break
@@ -2019,17 +2195,7 @@ class PhononTTSClient:
                                     turn_id,
                                     turn_rev,
                                 )
-                                pending_chunks.clear()
-                                self.stop_playback()
-                                with self._active_lock:
-                                    reset_fds = list(self._active_reqs.keys())
-                                for fd in reset_fds:
-                                    unregister_and_close(fd)
-                                self._history.clear_staged_spoken(turn_id, turn_rev, gen)
-                                first_audio_logged = False
-                                dispatched_count = 0
-                                dispatch_failures = 0
-                                tts_error_emitted = False
+                                reset_stream_state()
                             else:
                                 end_item = nxt
                                 break
@@ -2056,39 +2222,20 @@ class PhononTTSClient:
                         break
                     committed = True
 
-                # 2. Dispatch up to lookahead_chunks concurrent speak requests.
-                lookahead = max(1, self._cfg.tts.lookahead_chunks)
-                while pending_chunks:
-                    if is_aborted():
-                        aborted = True
-                        break
-                    with self._active_lock:
-                        active_count = len(self._active_reqs)
-                        queued_chars = sum(len(r.chunk.text) for r in self._active_reqs.values())
-                    if active_count >= lookahead:
-                        break
-
-                    # Fence against any prior async stop RPC before opening a new speak socket.
+                # 2. Lazily open the single persistent stream socket when chunk 0 is ready.
+                if pending_chunks and not stream_opened:
                     self._wait_for_stop_fence(0.6)
                     if is_aborted():
                         aborted = True
                         break
 
-                    chunk = pending_chunks.popleft()
-                    req, err_msg = self._open_speak_request(chunk, queued_chars)
-                    if req is None:
+                    sock, err_msg = self._connect_stream_socket()
+                    if sock is None:
                         dispatch_failures += 1
-                        if not tts_error_emitted and on_event is not None:
-                            tts_error_emitted = True
-                            on_event(
-                                {
-                                    "event": "error",
-                                    "ts": time.time(),
-                                    "stage": "tts",
-                                    "message": err_msg or "Failed to dispatch TTS chunk",
-                                }
-                            )
-                        continue
+                        stream_failed = True
+                        pending_chunks.clear()
+                        emit_tts_error(err_msg or "Failed to connect to dusky_phonon")
+                        break
 
                     # Close TOCTOU window: re-check abort under _active_lock before registering.
                     raced_abort = False
@@ -2096,133 +2243,186 @@ class PhononTTSClient:
                         if is_aborted():
                             raced_abort = True
                         else:
-                            fd = req.sock.fileno()
-                            self._active_reqs[fd] = req
-                            sel.register(fd, selectors.EVENT_READ)
-                            self.response_playing.set()
+                            self._active_sock = sock
+                            self._active_stop_sent = False
 
                     if raced_abort:
                         try:
-                            req.sock.close()
+                            sock.close()
                         except OSError:
                             pass
-                        self.stop_playback(force=True)
                         aborted = True
                         break
 
-                    dispatched_count += 1
-                    if not first_audio_logged:
-                        first_audio_logged = True
-                        ttfa_ms = (time.perf_counter() - chunk.speech_end_at_s) * 1000.0
-                        logger.info(
-                            "TTS dispatched first chunk (turn=%s rev=%d, ttfa=%.0fms): %r",
-                            turn_id,
-                            turn_rev,
-                            ttfa_ms,
-                            chunk.text[:80],
+                    stream_opened = True
+                    now = time.monotonic()
+                    last_tick_at = now
+                    stage_deadline = now + _TTS_PRE_ACK_TIMEOUT_S
+                    queue_cmd(
+                        {
+                            "cmd": "stream_start",
+                            "mode": "interrupt",
+                            "window": self._cfg.tts.mpv_window,
+                            "client": "dusky_model",
+                            "env": {k: os.environ[k] for k in _PHONON_ENV_KEYS if k in os.environ},
+                        }
+                    )
+
+                # 3. Enqueue newly arrived chunks and stream_end onto the open stream socket.
+                if stream_opened:
+                    while pending_chunks:
+                        chunk = pending_chunks.popleft()
+                        if first_chunk is None:
+                            first_chunk = chunk
+                        sent_chunks[chunk.chunk_index] = chunk
+                        queue_cmd(
+                            {
+                                "cmd": "stream_chunk",
+                                "seq": chunk.chunk_index,
+                                "text": chunk.text,
+                            }
                         )
-                        if on_event is not None:
-                            on_event(
-                                {
-                                    "event": "tts_start",
-                                    "ts": time.time(),
-                                    "turn_id": turn_id,
-                                    "turn_revision": turn_rev,
-                                    "chunk_index": chunk.chunk_index,
-                                    "text": chunk.text,
-                                    "ttfa_ms": round(ttfa_ms, 1),
-                                }
-                            )
+                        if started_playing:
+                            stage_deadline = max(stage_deadline, time.monotonic() + playback_budget_s())
 
-                if aborted:
-                    break
+                    if end_item is not None and not pending_chunks and not end_queued:
+                        if end_item.cancelled:
+                            aborted = True
+                            break
+                        queue_cmd({"cmd": "stream_end"})
+                        end_queued = True
 
-                # 3. Check completion condition.
-                with self._active_lock:
-                    active_fds = list(self._active_reqs.keys())
-                if end_item is not None and not pending_chunks and not active_fds:
-                    break
-
-                if not active_fds:
-                    continue
-
-                # 4. Poll active dusky_phonon sockets & enforce per-chunk watchdogs.
-                events = sel.select(timeout=0.05)
-                for key, _ in events:
-                    fd = int(key.fd)
-                    with self._active_lock:
-                        req = self._active_reqs.get(fd)
-                    if req is None:
-                        unregister_and_close(fd)
-                        continue
-
-                    done = False
-                    try:
-                        data = req.sock.recv(4096)
-                    except BlockingIOError:
-                        continue
-                    except OSError as exc:
-                        if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
-                            done = True
-                        data = b""
-
-                    if data:
-                        req.buf.extend(data)
-                        while b"\n" in req.buf:
-                            raw_line, _, rest = req.buf.partition(b"\n")
-                            req.buf = bytearray(rest)
-                            outcome = self._handle_json_line(
-                                req,
-                                raw_line.decode("utf-8", errors="replace").strip(),
-                                is_aborted=is_aborted,
-                            )
-                            if outcome == "player_closed":
-                                player_closed = True
-                                done = True
-                                break
-                            if outcome == "done":
-                                done = True
-                                break
-                    elif not done:
-                        tail = req.buf.decode("utf-8", errors="replace").strip()
-                        if tail:
-                            if self._handle_json_line(req, tail, is_aborted=is_aborted) == "player_closed":
-                                player_closed = True
-                        done = True
-
-                    if done:
-                        unregister_and_close(fd)
-                    if player_closed:
+                    if not flush_out():
+                        if is_aborted():
+                            aborted = True
+                        else:
+                            dispatch_failures += 1
+                            stream_failed = True
+                        close_stream()
                         break
 
-                if player_closed:
-                    pending_chunks.clear()
-                    with self._active_lock:
-                        rem_fds = list(self._active_reqs.keys())
-                    if rem_fds:
-                        self.stop_playback()
-                    for fd in rem_fds:
-                        unregister_and_close(fd)
-                    self.response_playing.clear()
+                    update_selector()
+
+                # 4. Exit when response is complete and no active stream remains.
+                if end_item is not None and not pending_chunks and not stream_opened:
                     break
+                if not stream_opened:
+                    continue
+
+                # 5. Poll socket for read/write readiness and enforce pause-aware stage watchdogs.
+                events = sel.select(timeout=0.03)
+                for _key, mask in events:
+                    if mask & selectors.EVENT_WRITE:
+                        if not flush_out():
+                            if is_aborted():
+                                aborted = True
+                            else:
+                                dispatch_failures += 1
+                                stream_failed = True
+                            close_stream()
+                            break
+                        update_selector()
+
+                    if mask & selectors.EVENT_READ:
+                        with self._active_lock:
+                            sock = self._active_sock
+                        if sock is None:
+                            break
+                        eof = False
+                        try:
+                            data = sock.recv(4096)
+                        except BlockingIOError:
+                            continue
+                        except OSError as exc:
+                            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                continue
+                            eof = True
+                            data = b""
+
+                        outcome = "continue"
+                        if data:
+                            in_buf.extend(data)
+                            while b"\n" in in_buf:
+                                raw_line, _, rest = in_buf.partition(b"\n")
+                                in_buf = bytearray(rest)
+                                outcome = handle_stream_line(raw_line.decode("utf-8", errors="replace").strip())
+                                if outcome != "continue":
+                                    break
+                        else:
+                            eof = True
+                            tail = in_buf.decode("utf-8", errors="replace").strip()
+                            in_buf.clear()
+                            if tail:
+                                outcome = handle_stream_line(tail)
+
+                        if outcome == "player_closed":
+                            player_closed = True
+                            pending_chunks.clear()
+                            close_stream()
+                            self.response_playing.clear()
+                            break
+                        if outcome == "error":
+                            stream_failed = True
+                            pending_chunks.clear()
+                            close_stream()
+                            break
+                        if outcome == "cancelled":
+                            aborted = True
+                            close_stream()
+                            break
+                        if outcome == "done" or eof:
+                            if eof and is_aborted():
+                                aborted = True
+                            elif eof and not terminal_received:
+                                logger.warning("dusky_phonon closed stream socket unexpectedly (turn=%s rev=%d)", turn_id, turn_rev)
+                                dispatch_failures += 1
+                                stream_failed = True
+                            close_stream()
+                            break
+
+                if aborted or player_closed or stream_failed or not stream_opened:
+                    continue
 
                 now = time.monotonic()
-                with self._active_lock:
-                    expired = [fd for fd, req in self._active_reqs.items() if now >= req.deadline]
-                for fd in expired:
-                    logger.warning("dusky_phonon speak socket watchdog expired (fd=%d); closing", fd)
-                    unregister_and_close(fd)
+                dt = max(0.0, now - last_tick_at)
+                last_tick_at = now
+                if started_playing:
+                    record_heard_chunks(now)
+                    # Freeze Stage 3 watchdog while user paused mpv or while mpv awaits slow LLM chunks.
+                    if user_paused or (cache_paused and not end_sent):
+                        stage_deadline += dt
+                if now >= stage_deadline:
+                    stage_name = "pre-ack" if not stream_accepted else ("load" if not started_playing else "playback")
+                    logger.warning(
+                        "dusky_phonon %s watchdog expired (turn=%s rev=%d); closing stream",
+                        stage_name,
+                        turn_id,
+                        turn_rev,
+                    )
+                    self.stop_playback()
+                    close_stream()
+                    if not started_playing:
+                        dispatch_failures += 1
+                    stream_failed = True
+                    break
+
+            # Ensure dusky_phonon halts if aborted after stream_end was already transmitted.
+            if aborted and stream_opened and not terminal_received:
+                self.stop_playback()
+                close_stream()
 
             # Drain remaining items for THIS response while preserving newer turns:
-            # - If player_closed in streaming mode while LLM is still finishing, absorb remaining
-            #   TTSChunks quietly until EndOfResponse arrives so mpv is never re-spawned.
+            # - If player_closed (or stream_failed) while LLM is still finishing, absorb remaining
+            #   TTSChunks quietly until EndOfResponse arrives so mpv is never re-spawned mid-turn.
+            absorb_turn = player_closed or stream_failed
             while end_item is None and deferred_item is None:
-                if player_closed and is_aborted():
+                if absorb_turn and is_aborted():
+                    aborted = True
                     break
                 try:
-                    nxt = queue_in.get(timeout=0.05) if player_closed else queue_in.get_nowait()
+                    nxt = queue_in.get(timeout=0.05) if absorb_turn else queue_in.get_nowait()
                 except Empty:
-                    if player_closed:
+                    if absorb_turn:
                         continue
                     break
                 if nxt == PIPELINE_END:
@@ -2237,8 +2437,10 @@ class PhononTTSClient:
                         deferred_item = nxt
                         break
         finally:
+            if started_playing:
+                record_heard_chunks(time.monotonic())
+            close_stream()
             sel.close()
-            self._close_all_active()
             # Invariant: response_playing is ALWAYS cleared when a response exits.
             self.response_playing.clear()
             if first_audio_logged and on_event is not None:
@@ -2253,7 +2455,7 @@ class PhononTTSClient:
                     }
                 )
 
-            all_tts_failed = dispatch_failures > 0 and dispatched_count == 0
+            all_tts_failed = dispatch_failures > 0 and not started_playing
             if aborted or all_tts_failed or (end_item is not None and (end_item.cancelled or end_item.error)):
                 pair = self._history.abort_turn(
                     turn_id,

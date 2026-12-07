@@ -985,12 +985,13 @@ timeout_s = 60.0
 busy_wait_s = 15.0
 
 [tts]
-# "full" (wait for full reply and spawn mpv once per turn) or "streaming" (sentence chunks for low TTFA)
+# "full" (wait for full reply) or "streaming" (stream sentence chunks into one persistent mpv per turn for low TTFA)
 delivery_mode = "full"
 # true = floating Wayland mpv window (space = pause, q = stop); false = headless (--vo=null)
 mpv_window = true
 first_chunk_min_chars = 32
 max_chunk_chars = 220
+# Retained for config compatibility; streaming prefetch is managed natively inside dusky_phonon
 lookahead_chunks = 2
 
 [timeouts]

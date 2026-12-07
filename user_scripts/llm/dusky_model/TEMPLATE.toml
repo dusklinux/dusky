@@ -231,17 +231,19 @@ busy_wait_s = 15.0
 
 [tts]
 # THE dial for speaking while the model is still generating:
-#   "full"       wait for the entire reply, then spawn mpv once per turn.
-#   "streaming"  speak sentence-sized chunks as they arrive (low TTFA).
-# This does not change model generation; it changes when audio starts.
+#   "full"       wait for the entire reply, then stream it into one mpv instance per turn.
+#   "streaming"  stream sentence-sized chunks as they arrive into one persistent mpv per turn (low TTFA).
+# Both modes use dusky_phonon's single-connection streaming session so mpv opens once per turn.
 delivery_mode = "full"
 
-# Chunking for streaming mode (also used to bound sentence chunks in full mode):
-first_chunk_min_chars = 32  # >= 8 and <= max_chunk_chars; lower = speaks sooner,
-                            # but too low can cut words mid-phrase.
-max_chunk_chars = 220       # >= 40; upper bound per spoken chunk.
-lookahead_chunks = 2        # 1-4; chunks dispatched to TTS concurrently.
-                            # Lower = earlier speech, higher = smoother cadence.
+# true = floating Wayland mpv window (space = pause, q = stop); false = headless (--vo=null).
+mpv_window = true
+
+# Chunking for streaming mode:
+first_chunk_min_chars = 32  # >= 8 and <= max_chunk_chars; minimum length for chunk 0 sentence split
+                            # (falls back to clause punctuation only on long run-on opening sentences).
+max_chunk_chars = 220       # >= 40; upper bound per streamed chunk.
+lookahead_chunks = 2        # 1-4; retained for config compatibility (prefetch is managed natively by dusky_phonon).
 
 [timeouts]
 # Evict llama-server after this many idle seconds to free VRAM and let a dGPU sleep.
