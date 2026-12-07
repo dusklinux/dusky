@@ -845,6 +845,8 @@ class VoicePipeline:
                             cancelled=out.cancelled,
                             error=out.error,
                             timings=out.timings,
+                            usage=out.usage,
+                            ctx_size=out.ctx_size,
                         )
                     self._tts_q.put(out)
         except Exception:

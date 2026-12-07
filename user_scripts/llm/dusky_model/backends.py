@@ -98,6 +98,8 @@ class EndOfResponse:
     error: str | None = None
     cancelled: bool = False
     timings: dict[str, Any] | None = None
+    usage: dict[str, Any] | None = None
+    ctx_size: int = 0
 
 
 # === Reversible Provisional Conversation History ===
@@ -1572,6 +1574,8 @@ class LlamaLLMClient:
             error=error_msg,
             cancelled=cancelled,
             timings=timings_summary,
+            usage=usage_summary,
+            ctx_size=cfg_snap.llama.ctx_size,
         )
 
 

@@ -605,6 +605,7 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                         elif kind == "llm_done":
                             close_streams(interrupted=bool(ev.get("cancelled")))
                             timings = ev.get("timings")
+                            parts: list[str] = []
                             if isinstance(timings, dict):
                                 p_tps = timings.get("prompt_per_second")
                                 g_tps = timings.get("predicted_per_second")
@@ -612,15 +613,43 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                                     p_tps = float(timings.get("prompt_n", 0)) / (float(timings["prompt_ms"]) / 1000.0)
                                 if g_tps is None and timings.get("predicted_ms"):
                                     g_tps = float(timings.get("predicted_n", 0)) / (float(timings["predicted_ms"]) / 1000.0)
-                                parts: list[str] = []
                                 if isinstance(p_tps, (int, float)):
                                     parts.append(f"Prompt: {float(p_tps):.1f} t/s")
                                 if isinstance(g_tps, (int, float)):
                                     parts.append(f"Generation: {float(g_tps):.1f} t/s")
-                                if parts:
-                                    clear_status()
-                                    speed_line = f"[ {' | '.join(parts)} ]"
-                                    print(f"\033[2m{speed_line}\033[0m" if is_tty else speed_line, flush=True)
+                            usage = ev.get("usage")
+                            ctx_size = ev.get("ctx_size")
+                            if isinstance(ctx_size, int) and not isinstance(ctx_size, bool) and ctx_size > 0:
+                                total_tok: int | None = None
+                                if isinstance(usage, dict):
+                                    raw_total = usage.get("total_tokens")
+                                    if isinstance(raw_total, int) and not isinstance(raw_total, bool):
+                                        total_tok = raw_total
+                                    else:
+                                        p_tok = usage.get("prompt_tokens")
+                                        c_tok = usage.get("completion_tokens")
+                                        if (
+                                            isinstance(p_tok, int)
+                                            and not isinstance(p_tok, bool)
+                                            and isinstance(c_tok, int)
+                                            and not isinstance(c_tok, bool)
+                                        ):
+                                            total_tok = p_tok + c_tok
+                                if total_tok is None and isinstance(timings, dict):
+                                    t_vals = [
+                                        timings.get(k)
+                                        for k in ("cache_n", "prompt_n", "predicted_n")
+                                        if isinstance(timings.get(k), int) and not isinstance(timings.get(k), bool)
+                                    ]
+                                    if t_vals:
+                                        total_tok = sum(t_vals)
+                                if total_tok is not None and total_tok >= 0:
+                                    pct = (total_tok / ctx_size) * 100.0
+                                    parts.append(f"Ctx: {total_tok:,}/{ctx_size:,} ({pct:.1f}%)")
+                            if parts:
+                                clear_status()
+                                speed_line = f"[ {' | '.join(parts)} ]"
+                                print(f"\033[2m{speed_line}\033[0m" if is_tty else speed_line, flush=True)
                             cur_phase = idle_phase()
                             if listen_mode == "ptt" and not tts_playing:
                                 draw_status(f"[{cur_phase:13}] ready")
