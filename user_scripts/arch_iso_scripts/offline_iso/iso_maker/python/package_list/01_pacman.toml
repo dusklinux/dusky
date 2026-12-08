@@ -122,6 +122,7 @@ appearance = [
     "python-regex",
     "python-pillow",
     "papirus-icon-theme",
+    "breeze-icons",
 ]
 
 desktop = [

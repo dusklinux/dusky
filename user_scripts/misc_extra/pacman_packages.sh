@@ -24,6 +24,7 @@ declare -ar pkgs_misc=(
     "python-pyudev"
     "python-textual"
     "papirus-icon-theme"
+    "breeze-icons"
     "ufw"
 )
 

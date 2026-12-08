@@ -75,7 +75,7 @@ update_qt_config() {
         printf "[Appearance]\n"
         printf "color_scheme_path=%s/colors/matugen.conf\n" "$config_dir"
         printf "custom_palette=true\n"
-        printf "icon_theme=Papirus-Dark\n"
+        printf "icon_theme=breeze-dark\n"
         printf "standard_dialogs=%s\n" "$dialog_val"
         printf "style=%s\n\n" "$widget_style"
     } > "$TEMP_FILE"

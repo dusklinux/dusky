@@ -14,6 +14,7 @@ python-textual
 python-pillow
 python-opengl
 papirus-icon-theme
+breeze-icons
 ttf-dejavu
 ufw
 wayvnc

@@ -35,7 +35,7 @@ post_hook   = '''
 input_path  = '/dev/null'
 output_path = '/dev/null'
 post_hook   = '''
-  gsettings set org.gnome.desktop.interface icon-theme "Papirus-Dark" || :
+  gsettings set org.gnome.desktop.interface icon-theme "breeze-dark" || :
 '''
 
 # [templates.papirus-folders]

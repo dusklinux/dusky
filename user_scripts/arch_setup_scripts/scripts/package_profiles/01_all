@@ -68,6 +68,7 @@ python-evdev
 python-pyudev
 fontconfig
 papirus-icon-theme
+breeze-icons
 python-pyquery
 python-textual
 python-rich
