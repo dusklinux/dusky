@@ -215,7 +215,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="dusky_cursor",
             scope="DEFAULT",
             type_="bool",
-            default=False,
+            default=True,
             group="Compositor",
             extended_help="**Dusky Cursor (Accent-Themed Bibata)**\n\nRecolors Bibata-Modern-Classic bitmaps with the Matugen accent (fill) + mode-aware outline into the `Dusky` XCursor theme and applies it live (`hyprctl setcursor`, gsettings, D-Bus env, Hyprland Lua env, GTK settings). Rebuilds automatically on every theme switch; disable to keep your current cursor untouched."
         ),
@@ -587,7 +587,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             confirm_message="Apply Standard Workstation profile? This will enable the curated Dusky desktop suite and disable optional extras.",
             preset_payload={
                 "alacritty": False, "beeper": False, "btop": True, "cava": True,
-                "dusky_cursor": False,
+                "dusky_cursor": True,
                 "dusky_sites": True, "dusky": True, "dusky_visualizer_colors": True,
                 "fastfetch": True, "foot": True, "gtk3": True, "gtk4": True,
                 "gtksourceview": True, "hyprland": True, "hyprlock": True,
