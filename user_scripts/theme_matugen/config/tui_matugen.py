@@ -383,7 +383,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
             key="zathura",
             scope="DEFAULT",
             type_="bool",
-            default=False,
+            default=True,
             group="Document Viewers",
             extended_help="**Zathura PDF Viewer**\n\nGenerates `zathura-colors` for zathurarc."
         ),
@@ -601,7 +601,7 @@ SCHEMA: dict[int, list[ConfigItem]] = {
                 "spicetify": False, "standalone_commands": True, "starship": False,
                 "steam": False, "theme_notify": True, "tmux": False, "vesktop": False,
                 "vscode": False, "waybar": True, "wlogout": True, "yazi": True,
-                "zathura": False, "zed": False, "zellij": False
+                "zathura": True, "zed": False, "zellij": False
             },
             extended_help="**Standard Workstation**\n\nCurated Dusky suite: GTK 3/4, Icons, Qt5/6, KDE (kdeglobals + kate_syntax + konsole), Hyprland stack (hyprland, hyprlock, waybar, wlogout, rofi, mako), theme_notify, dusky_tui/visualizer, kitty/foot, neovim/yazi, cava/btop/fastfetch, pywalfox/dusky_sites, standalone_commands. Heavy rebuilders (dusky_cursor, papirus-folders) default to off for instant theme switching."
         ),
