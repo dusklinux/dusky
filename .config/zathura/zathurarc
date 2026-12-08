@@ -1,1 +1,78 @@
-/home/dusk/.config/matugen/generated/zathura-colors
+# -----------------------------------------------------------------------------
+# Zathura Configuration
+# -----------------------------------------------------------------------------
+
+# Dynamic Material 3 palette (XDG/ISO-portable relative include)
+include ../matugen/generated/zathura-colors
+
+# Recoloring
+set recolor               true
+set recolor-keephue       true
+set recolor-reverse-video true
+
+# Wayland / Hyprland UI & Typography
+set window-decoration     false
+set guioptions            ""
+set font                  "FiraCode Nerd Font 12"
+set statusbar-h-padding   10
+set statusbar-v-padding   4
+set page-h-padding        6
+set page-v-padding        6
+
+# Clipboard & Search
+set selection-clipboard    clipboard
+set selection-notification false
+set incremental-search     true
+
+# Navigation & Window Titles
+set adjust-open            width
+set zoom-center            true
+set scroll-full-overlap    0.05
+set window-title-basename  true
+set window-title-page      true
+set statusbar-home-tilde   true
+set statusbar-page-percent true
+
+# -----------------------------------------------------------------------------
+# Keybindings
+# -----------------------------------------------------------------------------
+
+# Zoom in/out
+map [normal]     z zoom in
+map [normal]     Z zoom out
+map [fullscreen] z zoom in
+map [fullscreen] Z zoom out
+
+# Scroll half-page
+map [normal]     u scroll half-up
+map [normal]     d scroll half-down
+map [fullscreen] u scroll half-up
+map [fullscreen] d scroll half-down
+
+# Dual-page layout & first-column alignment
+map [normal]     D toggle_page_mode
+map [fullscreen] D toggle_page_mode
+map [normal]     C cycle_first_column
+map [fullscreen] C cycle_first_column
+
+# Fullscreen
+map [normal]     f toggle_fullscreen
+map [fullscreen] f toggle_fullscreen
+
+# Reload document
+map [normal]     <C-r> reload
+map [fullscreen] <C-r> reload
+
+# Toggle statusbar
+map [normal]     b toggle_statusbar
+map [fullscreen] b toggle_statusbar
+
+# Window adjustment (MuPDF style)
+map [normal]     H adjust_window best-fit
+map [normal]     W adjust_window width
+map [fullscreen] H adjust_window best-fit
+map [fullscreen] W adjust_window width
+
+# Toggle recoloring
+map [normal]     i recolor
+map [fullscreen] i recolor

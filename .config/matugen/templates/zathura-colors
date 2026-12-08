@@ -1,92 +1,49 @@
-" -----------------------------------------------------------------------------
-" Zathura settings
-" -----------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
+# Zathura Matugen Color Palette (Material 3)
+# Generated dynamically by Matugen 4.2.0 — included by ~/.config/zathura/zathurarc
+# -----------------------------------------------------------------------------
 
-" Colors
-set default-bg              "{{colors.on_primary.default.rgba | set_alpha: 1.0}}"
-set default-fg              "{{colors.primary.default.hex}}"
+# Backdrop & Recolored Page
+set default-bg              "{{colors.surface_container_lowest.default.hex}}"
+set default-fg              "{{colors.on_surface.default.hex}}"
+set recolor-lightcolor      "{{colors.surface.default.hex}}"
+set recolor-darkcolor       "{{colors.on_surface.default.hex}}"
 
-set statusbar-bg            "{{colors.on_primary.default.hex}}"
-set statusbar-fg            "{{colors.primary.default.hex}}"
+# Statusbar & Inputbar
+set statusbar-bg            "{{colors.surface_container.default.hex}}"
+set statusbar-fg            "{{colors.on_surface_variant.default.hex}}"
+set inputbar-bg             "{{colors.surface_container.default.hex}}"
+set inputbar-fg             "{{colors.on_surface.default.hex}}"
 
-set inputbar-bg             "{{colors.on_primary.default.hex}}"
-set inputbar-fg             "{{colors.primary.default.hex}}"
+# Completion Menu
+set completion-bg           "{{colors.surface_container.default.hex}}"
+set completion-fg           "{{colors.on_surface.default.hex}}"
+set completion-group-bg     "{{colors.surface_container_high.default.hex}}"
+set completion-group-fg     "{{colors.primary.default.hex}}"
+set completion-highlight-bg "{{colors.primary_container.default.hex}}"
+set completion-highlight-fg "{{colors.on_primary_container.default.hex}}"
 
-set notification-error-bg   "{{colors.on_error.default.hex}}"
-set notification-error-fg   "{{colors.error.default.hex}}"
+# Index / Table of Contents
+set index-bg                "{{colors.surface.default.hex}}"
+set index-fg                "{{colors.on_surface.default.hex}}"
+set index-active-bg         "{{colors.primary_container.default.hex}}"
+set index-active-fg         "{{colors.on_primary_container.default.hex}}"
 
-set notification-warning-bg "{{colors.primary_fixed.default.hex}}"
-set notification-warning-fg "{{colors.error_container.default.hex}}"
+# Notifications
+set notification-bg         "{{colors.surface_container_high.default.hex}}"
+set notification-fg         "{{colors.on_surface.default.hex}}"
+set notification-warning-bg "{{colors.tertiary_container.default.hex}}"
+set notification-warning-fg "{{colors.on_tertiary_container.default.hex}}"
+set notification-error-bg   "{{colors.error_container.default.hex}}"
+set notification-error-fg   "{{colors.on_error_container.default.hex}}"
 
-set highlight-color         "{{colors.primary_fixed.default.hex}}"
-set highlight-active-color  "{{colors.primary_fixed_dim.default.hex}}"
+# Highlights
+set highlight-color         "{{colors.secondary.default.rgba | set_alpha: 0.35}}"
+set highlight-active-color  "{{colors.primary.default.rgba | set_alpha: 0.45}}"
+set highlight-fg            "{{colors.on_surface.default.hex}}"
 
-set completion-highlight-fg "{{colors.on_primary.default.hex}}"
-set completion-highlight-bg {{colors.primary.default.hex}}""
-
-set completion-bg           "{{colors.on_primary.default.hex}}"
-set completion-fg           "{{colors.primary.default.hex}}"
-
-set notification-bg         "{{colors.on_primary.default.hex}}"
-set notification-fg         "{{colors.primary.default.hex}}"
-
-set recolor                 "true"
-set recolor-lightcolor      "{{colors.on_primary.default.rgba | set_alpha: 1.0}}"
-set recolor-darkcolor       "{{colors.primary.default.hex}}"
-set recolor-reverse-video   "true"
-set recolor-keephue         "true"
-
-" Clipboard
-set selection-clipboard clipboard
-
-" Search
-set incremental-search true
-set search-hadjust true
-
-" Autoadjust
-set adjust-open width
-
-" Typography
-set font "FiraCode Nerd Font 12"
-
-" -----------------------------------------------------------------------------
-" Zathura mappings
-" -----------------------------------------------------------------------------
-" remove status bar
-set guioptions none
-" Zoom in/out
-map [normal]     z zoom in
-map [normal]     Z zoom out
-map [fullscreen] z zoom in
-map [fullscreen] Z zoom out
-
-" Toggle mode
-map [normal]     D toggle_page_mode
-map [fullscreen] D toggle_page_mode
-
-" Scroll
-map [normal]     u scroll half-up
-map [normal]     d scroll half-down
-map [fullscreen] u scroll half-up
-map [fullscreen] d scroll half-down
-
-" Fullscreen
-map [normal]     f toggle_fullscreen
-map [fullscreen] f toggle_fullscreen
-
-" Reload
-map [normal]     <C-r> reload
-map [fullscreen] <C-r> reload
-
-" Status bar
-map [normal]     b toggle_statusbar
-map [fullscreen] b toggle_statusbar
-
-" Set width as in mupdf
-map [normal]     H adjust_window best-fit
-map [normal]     W adjust_window width
-map [fullscreen] H adjust_window best-fit
-map [fullscreen] W adjust_window width
-
-map [normal]     i set recolor
-map [fullscreen] i set recolor
+# Page Loading Screen & Scrollbars
+set render-loading-bg       "{{colors.surface.default.hex}}"
+set render-loading-fg       "{{colors.on_surface_variant.default.hex}}"
+set scrollbar-bg            "{{colors.surface_container_lowest.default.hex}}"
+set scrollbar-fg            "{{colors.outline_variant.default.hex}}"

@@ -285,12 +285,11 @@ post_hook   = '''
   cp "$HOME/.config/matugen/generated/luciole-colors.toml" "$tmp" && mv -f "$tmp" "$HOME/.config/luciole/colors.toml" || rm -f "$tmp"
 '''
 
+# Zathura loads this generated palette via relative include in ~/.config/zathura/zathurarc.
+# No post-hook: works with both Matugen and the offline vivid palette publisher.
 [templates.zathura]
 input_path  = '~/.config/matugen/templates/zathura-colors'
 output_path = '~/.config/matugen/generated/zathura-colors'
-post_hook   = '''
-  ln -nfs "$HOME/.config/matugen/generated/zathura-colors" "$HOME/.config/zathura/zathurarc"
-'''
 
 # [templates.starship]
 # input_path  = '~/.config/matugen/templates/starship-colors.toml'
