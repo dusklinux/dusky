@@ -93,9 +93,9 @@ ARCHIVE_COALESCE_BYTES: Final = 65_536
 
 TERMINAL_EVENTS: Final = frozenset({"finished", "cancelled", "error", "deduplicated"})
 CLIENT_ENV_KEYS: Final = (
-    "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "XDG_SESSION_TYPE",
-    "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER",
-    "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR",
+    "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "DBUS_SESSION_BUS_ADDRESS",
+    "PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR",
 )
 MODEL_ALIASES: Final[dict[str, tuple[str, str]]] = {
     "31m-en": ("phonon_31m_en", "hf://gradium/phonon-31m-en"),
@@ -1369,6 +1369,7 @@ class MpvPlayer:
         bit_depth: int = 16,
         mpv_speed: float | None = None,
         window: bool | None = None,
+        streaming: bool = False,
         on_pause_change: Callable[[bool, bool], None] | None = None,
     ) -> None:
         self.cfg = cfg
@@ -1378,6 +1379,7 @@ class MpvPlayer:
         self.bit_depth = bit_depth
         self.mpv_speed = cfg.mpv_speed if mpv_speed is None else mpv_speed
         self.window = cfg.window if window is None else window
+        self.streaming = streaming
         self._on_pause_change = on_pause_change
         self.proc: asyncio.subprocess.Process | None = None
         self.paused = False
@@ -1401,7 +1403,7 @@ class MpvPlayer:
         cmd += [
             "--no-terminal", "--msg-level=all=warn", "--idle=no", "--keep-open=no", "--loop-file=no",
             "--pause=no", "--ytdl=no", "--no-resume-playback", "--no-save-position-on-quit", "--no-sub",
-            "--input-ipc-server=", "--load-auto-profiles=no", "--load-scripts=no",
+            "--input-ipc-server=", "--load-auto-profiles=no",
             "--video-sync=audio", "--interpolation=no",
             f"--input-ipc-client=fd://{ipc_fd}",
             "--demuxer=rawaudio", f"--demuxer-rawaudio-rate={SAMPLE_RATE}",
@@ -1409,10 +1411,14 @@ class MpvPlayer:
             f"--audio-buffer={c.audio_buffer_s:g}",
             "--cache=yes", f"--demuxer-max-bytes={c.cache_max_mb}MiB", "--demuxer-max-back-bytes=8MiB",
             "--demuxer-readahead-secs=36000", "--cache-secs=36000",
-            "--cache-pause=yes", "--cache-pause-initial=no", "--cache-pause-wait=0.16",
+            "--cache-pause-initial=no",
             f"--speed={self.mpv_speed:g}", f"--volume={c.volume}", "--audio-pitch-correction=yes",
             f"--force-media-title={self.title}",
         ]
+        if self.streaming:
+            cmd += ["--cache-pause=yes", "--cache-pause-wait=0.16"]
+        else:
+            cmd.append("--cache-pause=no")
         if self.window:
             cmd += [
                 "--force-window=yes", f"--geometry={c.window_geometry}",
@@ -1420,7 +1426,7 @@ class MpvPlayer:
                 f"--wayland-app-id={APP_NAME}", "--osd-level=1", "--gpu-context=auto",
             ]
         else:
-            cmd += ["--force-window=no", "--vo=null"]
+            cmd += ["--force-window=no", "--vo=null", "--load-scripts=no", "--osc=no", "--osd-level=0"]
         if c.audio_device:
             cmd.append(f"--audio-device={c.audio_device}")
         cmd += list(c.extra_args)
@@ -1450,12 +1456,15 @@ class MpvPlayer:
             asyncio.create_task(self._stderr_loop(), name="mpv-stderr"),
         ]
         with contextlib.suppress(Exception):
-            await self.command("observe_property", 1, "pause")
-            await self.command("observe_property", 2, "eof-reached")
-            await self.command("observe_property", 3, "paused-for-cache")
+            self._send_nowait("observe_property", 1, "pause")
+            self._send_nowait("observe_property", 2, "eof-reached")
+            if self.streaming:
+                self._send_nowait("observe_property", 3, "paused-for-cache")
+            if self._ipc_writer is not None:
+                await self._ipc_writer.drain()
         log.info(
-            "mpv started (pid %d, %s, speed=%.2fx, window=%s)",
-            self.proc.pid, pcm_format_for(self.bit_depth), self.mpv_speed, self.window,
+            "mpv started (pid %d, %s, speed=%.2fx, window=%s, streaming=%s)",
+            self.proc.pid, pcm_format_for(self.bit_depth), self.mpv_speed, self.window, self.streaming,
         )
 
     def _send_nowait(self, *args: Any) -> None:
@@ -1517,9 +1526,17 @@ class MpvPlayer:
                             if self._on_pause_change is not None:
                                 self._on_pause_change(self.paused, self.paused_for_cache)
                     case "property-change" if msg.get("name") == "eof-reached":
-                        self.eof_reached = bool(msg.get("data"))
+                        val = msg.get("data")
+                        if val is True:
+                            self.eof_reached = True
+                            if self._input_ended:
+                                self._send_nowait("quit")
+                        elif val is False:
+                            self.eof_reached = False
                     case "end-file":
                         self.end_reason = msg.get("reason")
+                        if self.end_reason == "eof" and self._input_ended:
+                            self._send_nowait("quit")
                     case _:
                         pass
         except asyncio.CancelledError:
@@ -3533,7 +3550,8 @@ class Daemon:
             player = MpvPlayer(
                 cfg.playback, self._player_env(job.env), job.title,
                 bit_depth=job.bit_depth, mpv_speed=job.mpv_speed,
-                window=job.window, on_pause_change=_on_pause_change,
+                window=job.window, streaming=job.streaming,
+                on_pause_change=_on_pause_change,
             )
             job.player = player
             if cfg.archive.enabled:
@@ -3588,6 +3606,7 @@ class Daemon:
                         else:
                             self._emit(job, "chunk_started", seqs=list(item.seqs), start_s=round(item.start_s, 3))
                         continue
+                    assert player is not None
                     if first:
                         first = False
                         job.started_at = time.monotonic()
@@ -3596,6 +3615,7 @@ class Daemon:
                             job, "started", ttfa_ms=job.ttfa_ms,
                             device=self.engine.active_device, quant=self.engine.active_quant,
                             mpv_speed=job.mpv_speed,
+                            paused=player.paused, paused_for_cache=player.paused_for_cache,
                         )
                         for marker in pending_markers:
                             self._emit(job, "chunk_started", seqs=list(marker.seqs), start_s=round(marker.start_s, 3))
@@ -3603,7 +3623,6 @@ class Daemon:
                         seg_label = "streaming" if job.streaming else f"{len(job.segments)} segments"
                         self._set_status(f"Speaking ({job.id}, {seg_label})")
                         log.info("job %s first audio after %d ms", job.id, job.ttfa_ms or 0)
-                    assert player is not None
                     await player.write(item)
                     if archive is not None:
                         archive_buf.extend(item)

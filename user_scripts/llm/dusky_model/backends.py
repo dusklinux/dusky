@@ -2051,9 +2051,9 @@ class PhononTTSClient:
                     mpv_speed = max(0.5, min(2.0, float(raw_speed)))
                 started_playing = True
                 played_audio_s = 0.0
-                play_resumed_at = now
-                user_paused = False
-                cache_paused = False
+                user_paused = bool(msg.get("paused", user_paused))
+                cache_paused = bool(msg.get("paused_for_cache", cache_paused))
+                play_resumed_at = None if (user_paused or cache_paused) else now
                 stage_deadline = now + playback_budget_s()
                 with self._active_lock:
                     if is_aborted():
