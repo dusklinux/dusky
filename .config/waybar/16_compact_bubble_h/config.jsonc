@@ -201,6 +201,7 @@
           "class<discord>": "",
           "class<vlc>": "󰕼",
           "class<Code>": "󰨞",
+          "class<dev\\.noctalia\\.luciole.*>": "󰝰",
           "class<thunar>": "󰝰",
           "class<spotify>": "",
           "class<obsidian>": "󰎞"

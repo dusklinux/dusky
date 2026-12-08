@@ -99,8 +99,9 @@ CATEGORIES: MappingProxyType[str, Category] = MappingProxyType({
         "File Manager",
         "SUPER + E",
         "filemanager_switch",
-        ("yazi", "nemo"),
+        ("yazi", "luciole"),
         (
+            App("luciole", "dev.noctalia.luciole.desktop", "Luciole (GUI)", False),
             App("nemo", "nemo.desktop", "Nemo (GUI)", False),
             App("yazi", "yazi.desktop", "Yazi (Terminal)", True),
             App("thunar", "thunar.desktop", "Thunar (GUI)", False),
@@ -903,6 +904,20 @@ def file_manager_service(app: App, data_home: Path) -> bytes | None:
     return None
 
 
+def service_exec_installed(path: Path) -> bool:
+    """Return True if a D-Bus FileManager1 service exists and its Exec binary is installed."""
+    if not path.is_file():
+        return False
+    parser = make_ini_parser()
+    try:
+        parser.read(path, encoding="utf-8")
+        exec_raw = parser.get("D-BUS Service", "Exec", fallback="").strip()
+    except (ConfigError, OSError, UnicodeDecodeError):
+        return False
+    exe = safe_first_word(exec_raw, fallback="")
+    return bool(exe and shutil.which(exe))
+
+
 class Switcher:
     def __init__(self, home: Path | None = None) -> None:
         base_home = home or Path.home()
@@ -969,10 +984,11 @@ class Switcher:
         kinds: Sequence[str],
         *,
         strict: bool = True,
+        if_current: str | None = None,
     ) -> list[str]:
         try:
             with config_lock(self.settings):
-                return self._apply_locked(requested, kinds, strict=strict)
+                return self._apply_locked(requested, kinds, strict=strict, if_current=if_current)
         except (OSError, ValueError) as error:
             if strict:
                 raise
@@ -984,6 +1000,7 @@ class Switcher:
         kinds: Sequence[str],
         *,
         strict: bool,
+        if_current: str | None = None,
     ) -> list[str]:
         warnings: list[str] = []
 
@@ -1005,8 +1022,29 @@ class Switcher:
         persist_state_kinds: set[str] = set()
 
         if requested is not None:
-            effective_requests.update(requested)
-            persist_state_kinds.update(requested)
+            if if_current is not None:
+                filtered_requests: dict[str, str] = {}
+                skipped: list[str] = []
+                for kind, target_key in requested.items():
+                    cat = CATEGORIES[kind]
+                    expected_app = cat.find_app(if_current)
+                    expected_key = expected_app.key if expected_app else if_current.strip()
+                    had_smart = (self.settings / f"{cat.state}.smart").is_file()
+                    saved_key = self.saved(kind, strict=False)
+                    active_key = saved_key if saved_key is not None else previous.get(kind, "unknown")
+                    if active_key in (expected_key, "unknown") or (
+                        not had_smart and previous.get(kind) == expected_key
+                    ):
+                        filtered_requests[kind] = target_key
+                    else:
+                        skipped.append(f"{cat.description}: kept {active_key} (not {expected_key}).")
+                if not filtered_requests:
+                    return skipped
+                effective_requests.update(filtered_requests)
+                persist_state_kinds.update(filtered_requests)
+            else:
+                effective_requests.update(requested)
+                persist_state_kinds.update(requested)
         else:
             for kind in ordered_kinds:
                 cat = CATEGORIES[kind]
@@ -1181,19 +1219,21 @@ class Switcher:
             fm_app = selected["file-manager"]
             destination = self.data_home / "dbus-1/services/org.freedesktop.FileManager1.service"
             if fm_app.terminal:
-                # The activation entry remembers the last GUI; selecting a terminal manager must not overwrite it.
-                if not destination.is_file():
-                    prior_app = next(
-                        (
-                            candidate
-                            for candidate in CATEGORIES["file-manager"].apps
-                            if not candidate.terminal and candidate.key == previous.get("file-manager")
-                        ),
-                        None,
-                    )
-                    if prior_app is not None:
-                        provider = file_manager_service(prior_app, self.data_home)
-                notes.append("Show in Folder retains the existing GUI provider.")
+                # Retain a working GUI provider; heal missing or uninstalled providers automatically.
+                if not service_exec_installed(destination):
+                    gui_candidates = [
+                        candidate
+                        for candidate in CATEGORIES["file-manager"].apps
+                        if not candidate.terminal and candidate.is_installed
+                    ]
+                    prior_key = previous.get("file-manager")
+                    gui_candidates.sort(key=lambda c: 0 if c.key == prior_key else 1)
+                    for candidate in gui_candidates:
+                        provider = file_manager_service(candidate, self.data_home)
+                        if provider is not None:
+                            break
+                if provider is None:
+                    notes.append("Show in Folder retains the existing GUI provider.")
             else:
                 provider = file_manager_service(fm_app, self.data_home)
                 if provider is None:
@@ -1497,6 +1537,11 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
         group.add_argument(*aliases, dest="category", action="store_const", const=kind)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--set", metavar="NAME", help="Set a catalog choice in the selected category")
+    parser.add_argument(
+        "--if-current",
+        metavar="NAME",
+        help="Only apply --set if the saved or active choice matches NAME (or is unset)",
+    )
     actions.add_argument(
         "--apply-state",
         "--auto",
@@ -1506,6 +1551,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.set and not args.category:
         parser.error("--set requires a category flag")
+    if args.if_current and not args.set:
+        parser.error("--if-current requires --set")
     return args
 
 
@@ -1526,7 +1573,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.apply_state or args.set:
             kinds = [args.category] if args.category else list(CATEGORIES)
             requested = {args.category: args.set} if args.set else None
-            for message in switcher.apply(requested, kinds, strict=not is_auto):
+            for message in switcher.apply(
+                requested,
+                kinds,
+                strict=not is_auto,
+                if_current=args.if_current,
+            ):
                 stream = sys.stderr if message.startswith("Warning:") else sys.stdout
                 print(message, file=stream)
             return 0

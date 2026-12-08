@@ -39,7 +39,7 @@ end
 -- -------------------------------------------------------------------------------------------------
 --
 -- terminal    = "foot"
--- fileManager = "thunar"
+-- fileManager = "luciole"
 -- menu        = "rofi -show drun"
 -- browser     = "firefox"
 -- textEditor  = "mousepad"

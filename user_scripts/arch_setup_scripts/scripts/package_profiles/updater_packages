@@ -23,5 +23,14 @@ pamixer
 rtkit
 archlinux-xdg-menu
 
+# Luciole file manager & optional dependencies
+luciole
+7zip
+ffmpegthumbnailer
+poppler
+glib-networking
+xdg-terminal-exec
+xdg-desktop-portal
+
 # CPU-native builds for Dusky Rust apps; rust supplies cargo and rustc.
 rust

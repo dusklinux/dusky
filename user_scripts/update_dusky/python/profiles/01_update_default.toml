@@ -80,7 +80,6 @@ tasks = [
     # ================= CUSTOM =======================
     # "U | once | paru_packages.sh",
     # ================= Scripts =====================
-    "U | once | 015_set_thunar_terminal.py -t foot",
     "U | 020_desktop_entries.py",
     "U | once | 025_configure_keyboard.sh",
     # "U | 040_long_sleep_timeout.sh",
@@ -90,6 +89,7 @@ tasks = [
     "S | ignore-fail | 055_pacman_reflector.sh",
     # "S | 058_aur_paru_fallback_yay.sh",
     "S | 060_package_installation.py -p updater_packages --no-upgrade --auto-exit",
+    "U | once | 235_default_apps.py --file-manager --set luciole --if-current thunar",
     "S | once | 064_boot_speed_optimization.py",
     # "S | 070_openssh_setup.sh",
     # "U | 075_changing_shell_zsh.sh",

@@ -156,7 +156,7 @@ application/smil+xml=mpv.desktop
 application/x-cue=mpv.desktop
 
 application/pdf=org.pwmt.zathura.desktop
-inode/directory=thunar.desktop
+inode/directory=dev.noctalia.luciole.desktop
 x-scheme-handler/antigravity=antigravity.desktop
 
 # Archives and additional document formats supported by installed applications.

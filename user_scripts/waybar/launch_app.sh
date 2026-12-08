@@ -59,7 +59,7 @@ case "$APP_TYPE" in
         fi
         ;;
     file-manager)
-        FM=$(get_setting "filemanager" "thunar")
+        FM=$(get_setting "filemanager" "luciole")
         IS_TERM=$(get_is_terminal "filemanager" "false")
         if [[ "$IS_TERM" == "true" ]]; then
             exec dusky-run -- "$TERMINAL" "$FM"

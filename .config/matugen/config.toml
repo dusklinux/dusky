@@ -276,6 +276,15 @@ post_hook   = '''
   ln -nfs "$HOME/.config/matugen/generated/yazi-theme.toml" "$HOME/.config/yazi/theme.toml"
 '''
 
+[templates.luciole]
+input_path  = '~/.config/matugen/templates/luciole-colors.toml'
+output_path = '~/.config/matugen/generated/luciole-colors.toml'
+post_hook   = '''
+  mkdir -p "$HOME/.config/luciole"
+  tmp="$(mktemp "$HOME/.config/luciole/.colors.toml.XXXXXX")"
+  cp "$HOME/.config/matugen/generated/luciole-colors.toml" "$tmp" && mv -f "$tmp" "$HOME/.config/luciole/colors.toml" || rm -f "$tmp"
+'''
+
 [templates.zathura]
 input_path  = '~/.config/matugen/templates/zathura-colors'
 output_path = '~/.config/matugen/generated/zathura-colors'

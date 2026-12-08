@@ -139,15 +139,21 @@ sg3_utils
 cpupower
 dust
 dkms
+# luciole
+luciole
+poppler
+glib-networking
+xdg-terminal-exec
+xdg-desktop-portal
 # thunar
-thunar
-thunar-archive-plugin
+# thunar
+# thunar-archive-plugin
 file-roller
-thunar-volman
-thunar-media-tags-plugin
-thunar-shares-plugin
-thunar-vcs-plugin
-tumbler
+# thunar-volman
+# thunar-media-tags-plugin
+# thunar-shares-plugin
+# thunar-vcs-plugin
+# tumbler
 ffmpegthumbnailer
 webp-pixbuf-loader
 poppler-glib

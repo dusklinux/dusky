@@ -163,7 +163,7 @@ def main() -> int:
     data_home = xdg_directory("XDG_DATA_HOME", home / ".local" / "share")
     bookmarks, failed = prepare_bookmarks(configured_bookmarks(config_home))
     for name, update, destination in (
-        ("GTK (Thunar)", update_gtk_bookmarks, config_home / "gtk-3.0" / "bookmarks"),
+        ("GTK (Luciole)", update_gtk_bookmarks, config_home / "gtk-3.0" / "bookmarks"),
         ("KDE (Dolphin)", update_kde_bookmarks, data_home / "user-places.xbel"),
     ):
         try:

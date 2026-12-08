@@ -159,7 +159,7 @@ SCHEMA[3].append(ConfigItem(
     type_="bool",
     default=True,
     extended_help=(
-        "**Show in File Manager (GVfs):** Toggles visibility of this mount in your file manager (like Thunar/Nautilus).\n\n"
+        "**Show in File Manager (GVfs):** Toggles visibility of this mount in your file manager (like Luciole/Nautilus).\n\n"
         "- **ON**: Adds `x-gvfs-show`. Mount permissions and existing `user` options are preserved.\n"
         "- **OFF**: Adds `x-gvfs-hide`. Does not apply to swap."
     )

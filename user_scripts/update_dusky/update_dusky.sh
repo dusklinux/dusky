@@ -71,7 +71,7 @@
 # ==============================================================================
 #
 #  1. Standard user script:
-#     "U | 015_set_thunar_terminal.sh"
+#     "U | 020_desktop_entries.py"
 #
 #  2. Sudo script (will halt the whole updater if it fails):
 #     "S | 060_package_installation.py"
@@ -210,7 +210,6 @@ declare -ra UPDATE_SEQUENCE=(
     "U | paru_packages.sh"
 #================= Scripts =====================
 
-    "U | 015_set_thunar_terminal.py -t foot"
     "U | 020_desktop_entries.py"
     "U | 025_configure_keyboard.sh"
 #    "U | 040_long_sleep_timeout.sh"

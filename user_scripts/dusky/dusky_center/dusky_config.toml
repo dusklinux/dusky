@@ -371,7 +371,7 @@ icon = "system-file-manager-symbolic"
 style = "suggested"
 [pages.layout.items.layout.items.properties.buttons.on_press]
 type = "exec"
-command = "thunar \"$HOME/Documents/dusky_backups/\""
+command = "luciole \"$HOME/Documents/dusky_backups/\""
 
 [[pages.layout.items.layout.items]]
 type = "button"
@@ -1219,18 +1219,18 @@ terminal = false
 type = "selection"
 [pages.layout.items.properties]
 title = "File Manager Switch"
-description = "Choose Default: thunar (GUI) vs Yazi (TUI)"
+description = "Choose Default: Luciole (GUI) vs Yazi (TUI)"
 icon = "system-file-manager-symbolic"
 key = "filemanager_switch"
 persistence = "action"
-options = ["Yazi", "thunar"]
-options_map = { "false" = "thunar", "true" = "Yazi" }
+options = ["Yazi", "Luciole"]
+options_map = { "false" = "Luciole", "true" = "Yazi" }
 [pages.layout.items.on_change.Yazi]
 type = "exec"
 command = "$HOME/user_scripts/arch_setup_scripts/scripts/235_default_apps.py --file-manager --set yazi"
-[pages.layout.items.on_change.thunar]
+[pages.layout.items.on_change.Luciole]
 type = "exec"
-command = "$HOME/user_scripts/arch_setup_scripts/scripts/235_default_apps.py --file-manager --set thunar"
+command = "$HOME/user_scripts/arch_setup_scripts/scripts/235_default_apps.py --file-manager --set luciole"
 
 [[pages.layout.items]]
 type = "button"

@@ -113,7 +113,7 @@ tertiary_fixed_dim = "rgba(8cd2d9ff)"
 
 
 terminal    = "foot"
-fileManager = "thunar"
+fileManager = "luciole"
 menu        = "rofi -show drun"
 browser     = "firefox"
 textEditor  = "mousepad"
