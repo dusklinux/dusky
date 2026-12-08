@@ -11,7 +11,7 @@ packages = [
     "tray-tui",
     "xdg-terminal-exec",
     "paru",
-    "papirus-folders",
+    # "papirus-folders",
     "bibata-cursor-theme-bin",
 ]
 

@@ -80,7 +80,7 @@ declare -ar PACKAGES=(
   "peaclock"
   "tray-tui"
   "xdg-terminal-exec"
-  "papirus-folders"
+  # "papirus-folders"
   "bibata-cursor-theme-bin"
 )
 
