@@ -31,6 +31,7 @@
 #include <spa/param/latency-utils.h>
 
 #include "protocol.h"
+#include "dusky_nc.h"
 #include <rnnoise.h>
 
 /* ---------------------------------------------------------------------------
@@ -42,6 +43,12 @@
 #define RING_CAP 8192 /* per-direction ring buffer (samples)  */
 #define FRAME_EMIT_HZ 60
 #define FRAME_EMIT_SAMPLES (SAMPLE_RATE / FRAME_EMIT_HZ)
+#define DUSKY_NC_HIST_SLOTS 32
+#define DUSKY_NC_HIST_MASK (DUSKY_NC_HIST_SLOTS - 1)
+#define DUSKY_NC_FB_WINDOW_FRAMES 100   /* 1.0 s rolling miss-rate window */
+#define DUSKY_NC_FB_MAX_MISSES 3        /* misses in window before cooldown */
+#define DUSKY_NC_FB_COOLDOWN_FRAMES 200 /* 2.0 s cooldown on RNNoise */
+#define DUSKY_NC_FB_LATCH_FRAMES 200    /* 2.0 s fallback telemetry latch */
 
 /* ---------------------------------------------------------------------------
  *   Atomic parameter bag (UI -> RT thread)
@@ -58,6 +65,7 @@ struct eq_band
 static struct
 {
     _Atomic int rnnoise_on;
+    _Atomic int dusky_nc_on; /* 0=RNNoise, 1=48 kHz Dusky Noise Cancellation */
     _Atomic int out_rnnoise_on; /* Two-Way Output Noise Cancellation (Speakers/Headphones) */
     _Atomic int out_rnn_aggressiveness; /* 0..1000 */
     _Atomic int eq_on;
@@ -188,6 +196,7 @@ static struct
 static void params_init(void)
 {
     atomic_store(&g_params.rnnoise_on, 1);
+    atomic_store(&g_params.dusky_nc_on, 0); /* Dusky NC off by default */
     atomic_store(&g_params.out_rnnoise_on, 0); /* Default OFF */
     atomic_store(&g_params.out_rnn_aggressiveness, 700);
     atomic_store(&g_params.out_eq_on, 0);      /* Output EQ default OFF */
@@ -1054,6 +1063,8 @@ struct snapshot
     _Atomic uint32_t flags;
     _Atomic float vad_prob;
     _Atomic float tracked_pitch_hz; /* latest pitch tracker output */
+    _Atomic int nc_active;          /* mic is currently on Dusky NC path */
+    _Atomic int nc_fallback;        /* recent Dusky NC deadline miss */
     float rms_in_sum[2];
     float rms_out_sum[2];
     /* Aligned dry versus processed signal difference per emit window.
@@ -1093,6 +1104,14 @@ struct post_ring
 struct eq_settings
 {
     int type, freq_hz, q_mille, gain_centidb;
+};
+
+enum nc_state
+{
+    NC_OFF = 0,
+    NC_WARMUP,
+    NC_ACTIVE,
+    NC_COOLDOWN,
 };
 
 struct rt_state
@@ -1139,8 +1158,30 @@ struct rt_state
     /* rnnoise 480-sample input buffer */
     float rn_in[RNN_FRAME];
     int rn_fill;
-    float raw_frame[3][RNN_FRAME];
-    int raw_frame_index;
+
+    /* Denoise history indexed by exact dry-frame sequence number
+     * (slot = seq & DUSKY_NC_HIST_MASK). Raw input, RNNoise output, and
+     * RNNoise VAD share the same slot so Dusky Noise Cancellation can read
+     * time-aligned history across any pipeline lead and model delay. */
+    float raw_frame[DUSKY_NC_HIST_SLOTS][RNN_FRAME];
+    float rnn_wet_frame[DUSKY_NC_HIST_SLOTS][RNN_FRAME];
+    float vad_hist[DUSKY_NC_HIST_SLOTS];
+    uint64_t frame_seq;
+    uint64_t nc_hist_valid_from;
+
+    /* Optional 48 kHz Dusky Noise Cancellation state machine. RNNoise keeps
+     * running for VAD telemetry and aligned low-latency fallback. */
+    enum nc_state nc_state;
+    uint32_t nc_gen;
+    uint64_t nc_gen_start_seq;
+    int nc_pipe_depth;   /* worker lead in frames (3..DUSKY_NC_MAX_PIPE_DEPTH) */
+    int nc_delay_frames; /* streaming frame delay queried from model metadata */
+    int nc_warmup_left;  /* valid outputs to discard while model fills */
+    int nc_fb_latch;     /* frames left to advertise fallback telemetry */
+    int nc_fb_misses;    /* misses in current rolling window */
+    int nc_fb_window;    /* frames elapsed in current rolling window */
+    int nc_fb_cooldown;  /* frames remaining in overload cooldown */
+    _Atomic int mic_reset_pending; /* capture stream was recreated */
 
     /* rnnoise output ring (samples ready for downstream chain) */
     float rn_out_ring[RING_CAP];
@@ -1481,10 +1522,44 @@ static void cb_in_process(void *userdata)
     const uint8_t *in = buf->datas[0].data;
     uint32_t pos = offset;
 
+    if (atomic_exchange(&g_rt.mic_reset_pending, 0))
+    {
+        /* The capture device was recreated; flush RNNoise, output ring, and
+         * history so stale audio from the old source is never spliced in. */
+        memset(g_rt.raw_frame, 0, sizeof(g_rt.raw_frame));
+        memset(g_rt.rnn_wet_frame, 0, sizeof(g_rt.rnn_wet_frame));
+        memset(g_rt.vad_hist, 0, sizeof(g_rt.vad_hist));
+        rnnoise_init(g_rt.rn, NULL);
+        g_rt.rnn_hpf.z1 = g_rt.rnn_hpf.z2 = 0.0f;
+        g_rt.rn_fill = 0;
+        g_rt.rn_out_head = g_rt.rn_out_tail = 0;
+        g_rt.nc_hist_valid_from = g_rt.frame_seq;
+        g_rt.nc_pipe_depth = DUSKY_NC_DEFAULT_PIPE_DEPTH;
+        g_rt.nc_gen++;
+        dusky_nc_cancel_mic(g_rt.nc_gen);
+        g_rt.nc_gen_start_seq = g_rt.frame_seq;
+        g_rt.nc_warmup_left = 0;
+        g_rt.nc_state = NC_OFF;
+        g_rt.nc_fb_latch = 0;
+        g_rt.nc_fb_misses = 0;
+        g_rt.nc_fb_window = 0;
+        g_rt.nc_fb_cooldown = 0;
+        atomic_store(&g_snap.nc_active, 0);
+        atomic_store(&g_snap.nc_fallback, 0);
+    }
+
     rt_refresh_eq();
     rt_refresh_voice_bpf();
 
     int rnn_on = atomic_load(&g_params.rnnoise_on);
+    int nc_on_param = atomic_load(&g_params.dusky_nc_on);
+    int nc_avail = dusky_nc_is_available();
+    int nc_want = rnn_on && nc_on_param && nc_avail;
+    int needed_p = (int)((n_samples + RNN_FRAME - 1u) / RNN_FRAME);
+    if (needed_p < DUSKY_NC_DEFAULT_PIPE_DEPTH)
+        needed_p = DUSKY_NC_DEFAULT_PIPE_DEPTH;
+    if (needed_p > DUSKY_NC_MAX_PIPE_DEPTH)
+        needed_p = DUSKY_NC_MAX_PIPE_DEPTH;
     int voc_on = atomic_load(&g_params.vocoder_on);
     int eq_on = atomic_load(&g_params.eq_on);
     int delay_on = atomic_load(&g_params.delay_on);
@@ -1622,34 +1697,299 @@ static void cb_in_process(void *userdata)
          * the raw mic path when the user has deliberately bypassed the
          * whole denoise stage. */
         float rn_input_sample = rnn_on ? biquad_tick(&g_rt.rnn_hpf, x) : x;
-        g_rt.raw_frame[g_rt.raw_frame_index][g_rt.rn_fill] = x;
+        g_rt.raw_frame[g_rt.frame_seq & DUSKY_NC_HIST_MASK][g_rt.rn_fill] = x;
         g_rt.rn_in[g_rt.rn_fill++] = rn_input_sample * 32768.0f;
         if (g_rt.rn_fill == RNN_FRAME)
         {
+            const uint64_t seq = g_rt.frame_seq;
+            const int seq_slot = (int)(seq & DUSKY_NC_HIST_MASK);
             float denoised[RNN_FRAME];
             float vad = rnnoise_process_frame(g_rt.rn, denoised, g_rt.rn_in);
-            const float *dry = g_rt.raw_frame[(g_rt.raw_frame_index + 1) % 3];
+
+            /* RNNoise output and VAD correspond to the dry frame two hops
+             * back. Store them in the shared 32-slot history ring so Dusky NC
+             * can read perfectly time-aligned dry/wet/VAD frames. */
+            float boot_wet[RNN_FRAME];
+            const float *rn_wet;
+            int d_rn;
+            const int have_rn_hist = (seq >= g_rt.nc_hist_valid_from + 2u);
+            if (have_rn_hist)
+            {
+                d_rn = (int)((seq - 2u) & DUSKY_NC_HIST_MASK);
+                for (int k = 0; k < RNN_FRAME; k++)
+                    g_rt.rnn_wet_frame[d_rn][k] = denoised[k] * (1.0f / 32768.0f);
+                g_rt.vad_hist[d_rn] = vad;
+                rn_wet = g_rt.rnn_wet_frame[d_rn];
+            }
+            else
+            {
+                d_rn = (int)((seq + 1u) & DUSKY_NC_HIST_MASK);
+                for (int k = 0; k < RNN_FRAME; k++)
+                    boot_wet[k] = denoised[k] * (1.0f / 32768.0f);
+                rn_wet = boot_wet;
+            }
+
+            /* ---- Explicit 4-state Dusky Noise Cancellation controller ---- */
+            const int p_cur = g_rt.nc_pipe_depth;
+            const int d_cur = g_rt.nc_delay_frames;
+            const int have_nn_hist =
+                seq >= g_rt.nc_hist_valid_from + (uint64_t)(p_cur + d_cur);
+            const int d_nn = have_nn_hist
+                ? (int)((seq - (uint64_t)(p_cur + d_cur)) & DUSKY_NC_HIST_MASK)
+                : d_rn;
+
+            float nn_frame[RNN_FRAME];
+            int nn_ok = 0;
+            int use_nn_timeline = 0;
+            int fade_d_rn_to_d_nn = 0;
+            int fade_d_nn_to_d_rn = 0;
+            int nc_output_active = 0;
+            const float *rn_wet_rn = rn_wet;
+
+            if (!rnn_on)
+            {
+                if (g_rt.nc_state != NC_OFF)
+                {
+                    g_rt.nc_gen++;
+                    dusky_nc_cancel_mic(g_rt.nc_gen);
+                    g_rt.nc_state = NC_OFF;
+                }
+                g_rt.nc_warmup_left = 0;
+                g_rt.nc_fb_misses = 0;
+                g_rt.nc_fb_window = 0;
+                g_rt.nc_fb_cooldown = 0;
+            }
+            else if (!nc_want)
+            {
+                if (g_rt.nc_state == NC_ACTIVE)
+                {
+                    if (seq >= g_rt.nc_gen_start_seq + (uint64_t)p_cur &&
+                        dusky_nc_poll_mic(seq - (uint64_t)p_cur, g_rt.nc_gen, nn_frame))
+                        nn_ok = 1;
+                    if (have_nn_hist)
+                        fade_d_nn_to_d_rn = 1;
+                }
+                if (g_rt.nc_state != NC_OFF)
+                {
+                    g_rt.nc_gen++;
+                    dusky_nc_cancel_mic(g_rt.nc_gen);
+                    g_rt.nc_state = NC_OFF;
+                }
+                g_rt.nc_warmup_left = 0;
+                g_rt.nc_fb_misses = 0;
+                g_rt.nc_fb_window = 0;
+                g_rt.nc_fb_cooldown = 0;
+            }
+            else
+            {
+                switch (g_rt.nc_state)
+                {
+                case NC_OFF:
+                    if (needed_p > g_rt.nc_pipe_depth)
+                        g_rt.nc_pipe_depth = needed_p;
+                    g_rt.nc_gen++;
+                    dusky_nc_cancel_mic(g_rt.nc_gen);
+                    g_rt.nc_gen_start_seq = seq;
+                    g_rt.nc_warmup_left = d_cur;
+                    g_rt.nc_fb_misses = 0;
+                    g_rt.nc_fb_window = 0;
+                    g_rt.nc_fb_cooldown = 0;
+                    g_rt.nc_state = NC_WARMUP;
+                    dusky_nc_submit_mic(seq, g_rt.nc_gen, g_rt.raw_frame[seq_slot]);
+                    break;
+
+                case NC_WARMUP:
+                    if (needed_p > g_rt.nc_pipe_depth)
+                    {
+                        g_rt.nc_pipe_depth = needed_p;
+                        g_rt.nc_gen++;
+                        dusky_nc_cancel_mic(g_rt.nc_gen);
+                        g_rt.nc_gen_start_seq = seq;
+                        g_rt.nc_warmup_left = d_cur;
+                        g_rt.nc_fb_misses = 0;
+                        g_rt.nc_fb_window = 0;
+                        dusky_nc_submit_mic(seq, g_rt.nc_gen, g_rt.raw_frame[seq_slot]);
+                        break;
+                    }
+                    dusky_nc_submit_mic(seq, g_rt.nc_gen, g_rt.raw_frame[seq_slot]);
+                    if (seq >= g_rt.nc_gen_start_seq + (uint64_t)p_cur)
+                    {
+                        uint64_t j = seq - (uint64_t)p_cur;
+                        if (dusky_nc_poll_mic(j, g_rt.nc_gen, nn_frame))
+                        {
+                            if (g_rt.nc_fb_window > 0)
+                            {
+                                g_rt.nc_fb_window++;
+                                if (g_rt.nc_fb_window >= DUSKY_NC_FB_WINDOW_FRAMES)
+                                {
+                                    g_rt.nc_fb_window = 0;
+                                    g_rt.nc_fb_misses = 0;
+                                }
+                            }
+                            if (g_rt.nc_warmup_left > 0)
+                            {
+                                /* Discard initial D valid outputs (j = S0..S0+D-1). */
+                                g_rt.nc_warmup_left--;
+                            }
+                            else if (have_nn_hist)
+                            {
+                                /* Fade in at j = S0+D (dry frame S0 >= nc_hist_valid_from). */
+                                nn_ok = 1;
+                                fade_d_rn_to_d_nn = 1;
+                                nc_output_active = 1;
+                                g_rt.nc_state = NC_ACTIVE;
+                            }
+                        }
+                        else
+                        {
+                            g_rt.nc_fb_latch = DUSKY_NC_FB_LATCH_FRAMES;
+                            if (g_rt.nc_fb_window == 0)
+                            {
+                                g_rt.nc_fb_window = 1;
+                                g_rt.nc_fb_misses = 1;
+                            }
+                            else
+                            {
+                                g_rt.nc_fb_window++;
+                                g_rt.nc_fb_misses++;
+                            }
+                            if (g_rt.nc_fb_misses >= DUSKY_NC_FB_MAX_MISSES)
+                            {
+                                g_rt.nc_gen++;
+                                dusky_nc_cancel_mic(g_rt.nc_gen);
+                                g_rt.nc_state = NC_COOLDOWN;
+                                g_rt.nc_fb_cooldown = DUSKY_NC_FB_COOLDOWN_FRAMES;
+                                g_rt.nc_fb_misses = 0;
+                                g_rt.nc_fb_window = 0;
+                                g_rt.nc_warmup_left = 0;
+                            }
+                            else if (g_rt.nc_fb_window >= DUSKY_NC_FB_WINDOW_FRAMES)
+                            {
+                                g_rt.nc_fb_window = 0;
+                                g_rt.nc_fb_misses = 0;
+                            }
+                        }
+                    }
+                    break;
+
+                case NC_ACTIVE:
+                    if (needed_p > g_rt.nc_pipe_depth)
+                    {
+                        /* Quantum expanded: crossfade d_nn -> d_rn using old
+                         * pipe depth before latching needed_p and re-warming. */
+                        if (seq >= g_rt.nc_gen_start_seq + (uint64_t)p_cur &&
+                            dusky_nc_poll_mic(seq - (uint64_t)p_cur, g_rt.nc_gen, nn_frame))
+                            nn_ok = 1;
+                        if (have_nn_hist)
+                            fade_d_nn_to_d_rn = 1;
+                        g_rt.nc_pipe_depth = needed_p;
+                        g_rt.nc_gen++;
+                        dusky_nc_cancel_mic(g_rt.nc_gen);
+                        g_rt.nc_gen_start_seq = seq;
+                        g_rt.nc_warmup_left = d_cur;
+                        g_rt.nc_fb_misses = 0;
+                        g_rt.nc_fb_window = 0;
+                        g_rt.nc_state = NC_WARMUP;
+                        dusky_nc_submit_mic(seq, g_rt.nc_gen, g_rt.raw_frame[seq_slot]);
+                        break;
+                    }
+                    dusky_nc_submit_mic(seq, g_rt.nc_gen, g_rt.raw_frame[seq_slot]);
+                    if (have_nn_hist &&
+                        dusky_nc_poll_mic(seq - (uint64_t)p_cur, g_rt.nc_gen, nn_frame))
+                    {
+                        nn_ok = 1;
+                        use_nn_timeline = 1;
+                        nc_output_active = 1;
+                        if (g_rt.nc_fb_window > 0)
+                        {
+                            g_rt.nc_fb_window++;
+                            if (g_rt.nc_fb_window >= DUSKY_NC_FB_WINDOW_FRAMES)
+                            {
+                                g_rt.nc_fb_window = 0;
+                                g_rt.nc_fb_misses = 0;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        g_rt.nc_fb_latch = DUSKY_NC_FB_LATCH_FRAMES;
+                        if (g_rt.nc_fb_window == 0)
+                        {
+                            g_rt.nc_fb_window = 1;
+                            g_rt.nc_fb_misses = 1;
+                        }
+                        else
+                        {
+                            g_rt.nc_fb_window++;
+                            g_rt.nc_fb_misses++;
+                        }
+                        if (g_rt.nc_fb_misses >= DUSKY_NC_FB_MAX_MISSES)
+                        {
+                            /* 3rd miss in window: immediate 1-frame d_nn -> d_rn
+                             * fade, cancel worker generation, enter cooldown. */
+                            if (have_nn_hist)
+                                fade_d_nn_to_d_rn = 1;
+                            g_rt.nc_gen++;
+                            dusky_nc_cancel_mic(g_rt.nc_gen);
+                            g_rt.nc_state = NC_COOLDOWN;
+                            g_rt.nc_fb_cooldown = DUSKY_NC_FB_COOLDOWN_FRAMES;
+                            g_rt.nc_fb_misses = 0;
+                            g_rt.nc_fb_window = 0;
+                            g_rt.nc_warmup_left = 0;
+                        }
+                        else
+                        {
+                            /* Transient miss: stay on d_nn substituting RNNoise. */
+                            if (have_nn_hist)
+                                use_nn_timeline = 1;
+                            if (g_rt.nc_fb_window >= DUSKY_NC_FB_WINDOW_FRAMES)
+                            {
+                                g_rt.nc_fb_window = 0;
+                                g_rt.nc_fb_misses = 0;
+                            }
+                        }
+                    }
+                    break;
+
+                case NC_COOLDOWN:
+                    if (needed_p > g_rt.nc_pipe_depth)
+                        g_rt.nc_pipe_depth = needed_p;
+                    if (g_rt.nc_fb_cooldown > 0)
+                        g_rt.nc_fb_cooldown--;
+                    if (g_rt.nc_fb_cooldown == 0)
+                        g_rt.nc_state = NC_OFF;
+                    break;
+                }
+            }
+
+            const float *dry_rn = g_rt.raw_frame[d_rn];
+            const float *dry_nn = g_rt.raw_frame[d_nn];
+            float vad_use;
+            if (use_nn_timeline)
+            {
+                rn_wet = g_rt.rnn_wet_frame[d_nn];
+                vad_use = g_rt.vad_hist[d_nn];
+            }
+            else
+            {
+                rn_wet = rn_wet_rn;
+                vad_use = have_rn_hist ? g_rt.vad_hist[d_rn] : vad;
+            }
 
             /* Asymmetric EMA on VAD: snap up so onsets are not chopped,
              * decay slowly so brief gaps between syllables do not trip
-             * the gate closed. alpha_up ~= 0.6 corresponds to one-frame
-             * rise; alpha_dn ~= 0.05 corresponds to ~200 ms decay at
-             * the 10 ms RNNoise frame rate. */
+             * the gate closed. */
             const float alpha_up = 0.6f;
             const float alpha_dn = 0.05f;
             float prev = g_rt.vad_ema;
-            g_rt.vad_ema = (vad > prev)
-                               ? prev + alpha_up * (vad - prev)
-                               : prev + alpha_dn * (vad - prev);
+            g_rt.vad_ema = (vad_use > prev)
+                               ? prev + alpha_up * (vad_use - prev)
+                               : prev + alpha_dn * (vad_use - prev);
             atomic_store(&g_snap.vad_prob, g_rt.vad_ema);
 
-            /* Soft post-RNNoise gate. Aggressiveness picks how deep the
-             * attenuation goes during sustained silence (target gain at
-             * full close = 1 - 0.94 * aggro -> aggro 1.0 yields -24 dB).
-             * Two thresholds form hysteresis so the gate does not chatter
-             * around a single boundary; a 250 ms hangover keeps it open
-             * after VAD drops. The gain itself is single-pole-smoothed
-             * per sample so transitions never click. */
+            /* Soft post-RNNoise gate. Runs continuously so transitions
+             * between RNNoise and Dusky NC are click-free; bypassed on
+             * valid Dusky NC frames so quiet speech is never clipped. */
             float aggro = atomic_load(&g_params.rnn_aggressiveness) * 0.001f;
             if (aggro < 0.0f)
                 aggro = 0.0f;
@@ -1659,23 +1999,16 @@ static void cb_in_process(void *userdata)
             const float close_th = 0.15f;
             const int hangover_samples = SAMPLE_RATE / 4; /* 250 ms */
             const float close_target = 1.0f - 0.98f * aggro;
-            /* One-pole coefficient for a ~5 ms time constant: gain
-             * reaches 63% of its new target in 5 ms, fully there in
-             * ~20 ms. Short enough to feel instant, long enough to
-             * eliminate audible clicks. */
             const float gain_coeff = 1.0f - expf(-1.0f / (SAMPLE_RATE * 0.005f));
 
             float diff_sum = 0.0f;
             for (int k = 0; k < RNN_FRAME; k++)
             {
-                float s = denoised[k] * (1.0f / 32768.0f);
+                float dry_k = use_nn_timeline ? dry_nn[k] : dry_rn[k];
+                float s;
 
                 if (rnn_on)
                 {
-                    /* Hysteresis state machine: open above the high
-                     * threshold, close only after hangover expires
-                     * below the low threshold. Avoids fluttering on
-                     * borderline-voiced segments. */
                     float v = g_rt.vad_ema;
                     float target;
                     if (v >= open_th)
@@ -1695,20 +2028,43 @@ static void cb_in_process(void *userdata)
                     }
                     g_rt.gate_gain += gain_coeff * (target - g_rt.gate_gain);
 
-                    /* Continuous dry/wet blend: at aggro=0, 100% raw audio passes through.
-                     * At aggro=1.0, 100% denoised + gated audio passes through. */
-                    float processed = s * g_rt.gate_gain;
-                    s = (1.0f - aggro) * dry[k] + aggro * processed;
+                    float processed;
+                    if (use_nn_timeline && nn_ok)
+                    {
+                        processed = nn_frame[k];
+                    }
+                    else if (fade_d_rn_to_d_nn && nn_ok)
+                    {
+                        float alpha = (float)(k + 1) / (float)RNN_FRAME;
+                        float rn_proc = rn_wet_rn[k] * g_rt.gate_gain;
+                        processed = (1.0f - alpha) * rn_proc + alpha * nn_frame[k];
+                        dry_k = (1.0f - alpha) * dry_rn[k] + alpha * dry_nn[k];
+                    }
+                    else if (fade_d_nn_to_d_rn)
+                    {
+                        float alpha = 1.0f - (float)(k + 1) / (float)RNN_FRAME;
+                        float nn_proc = nn_ok
+                            ? nn_frame[k]
+                            : (g_rt.rnn_wet_frame[d_nn][k] * g_rt.gate_gain);
+                        float rn_proc = rn_wet_rn[k] * g_rt.gate_gain;
+                        processed = (1.0f - alpha) * rn_proc + alpha * nn_proc;
+                        dry_k = (1.0f - alpha) * dry_rn[k] + alpha * dry_nn[k];
+                    }
+                    else
+                    {
+                        processed = rn_wet[k] * g_rt.gate_gain;
+                    }
+
+                    /* Continuous dry/wet blend: aggro=0 passes 100% raw audio;
+                     * aggro=1.0 passes 100% denoised audio. */
+                    s = (1.0f - aggro) * dry_k + aggro * processed;
+
+                    float d = (dry_k - s) * 32768.0f;
+                    diff_sum += d * d;
                 }
                 else
-                    s = dry[k];
-
-                /* Measure the final blend against its aligned dry input.
-                 * This reports signal change, not isolated noise removal. */
-                if (rnn_on)
                 {
-                    float d = (dry[k] - s) * 32768.0f;
-                    diff_sum += d * d;
+                    s = dry_k;
                 }
 
                 int next = (g_rt.rn_out_head + 1) % RING_CAP;
@@ -1724,7 +2080,14 @@ static void cb_in_process(void *userdata)
                 g_rt.rnn_diff_n += RNN_FRAME;
             }
             g_rt.rn_fill = 0;
-            g_rt.raw_frame_index = (g_rt.raw_frame_index + 1) % 3;
+            if (g_rt.nc_fb_latch > 0)
+                g_rt.nc_fb_latch--;
+            if (g_rt.nc_fb_cooldown > 0 &&
+                g_rt.nc_fb_latch < g_rt.nc_fb_cooldown)
+                g_rt.nc_fb_latch = g_rt.nc_fb_cooldown;
+            atomic_store(&g_snap.nc_active, nc_output_active);
+            atomic_store(&g_snap.nc_fallback, g_rt.nc_fb_latch > 0);
+            g_rt.frame_seq = seq + 1;
         }
 
         float y = 0.0f;
@@ -1868,7 +2231,10 @@ static void cb_in_process(void *userdata)
                              (mon_on ? GHA_FLAG_MONITOR_ON : 0u) |
                              (voc_on ? GHA_FLAG_VOCODER_ON : 0u) |
                              (out_rnn ? GHA_FLAG_OUT_RNNOISE_ON : 0u) |
-                             (atomic_load(&g_params.out_eq_on) ? GHA_FLAG_OUT_EQ_ON : 0u);
+                             (atomic_load(&g_params.out_eq_on) ? GHA_FLAG_OUT_EQ_ON : 0u) |
+                             (dusky_nc_is_available() ? GHA_FLAG_DUSKY_NC_AVAIL : 0u) |
+                             (atomic_load(&g_snap.nc_active) ? GHA_FLAG_DUSKY_NC_ACTIVE : 0u) |
+                             (atomic_load(&g_snap.nc_fallback) ? GHA_FLAG_DUSKY_NC_FALLBACK : 0u);
             atomic_store(&g_snap.flags, flags);
             atomic_store(&g_snap.slot_state[slot], 1);
             atomic_store(&g_snap.published_slot, slot);
@@ -2499,6 +2865,7 @@ static void apply_pending_source(struct app *app)
         fprintf(stderr, "[ghelper-audio] reconnect to '%s' failed\n", target);
     else
     {
+        atomic_store(&g_rt.mic_reset_pending, 1);
         snprintf(app->current_source, sizeof(app->current_source), "%s", target);
         fprintf(stderr, "[ghelper-audio] capture target set to '%s'\n",
                 target[0] ? target : "default");
@@ -2759,6 +3126,24 @@ static void parse_cmd(char *line)
     if (!strncmp(line, "RNN ", 4))
     {
         atomic_store(&g_params.rnnoise_on, atoi(line + 4) ? 1 : 0);
+    }
+    else if (!strncmp(line, "DUSKY_NC ", 9))
+    {
+        /* Select RNNoise (0) or 48 kHz Dusky Noise Cancellation (1) for
+         * the microphone denoise stage. Ignored when the model failed to
+         * load so the UI can never strand the mic. */
+        int on = atoi(line + 9) ? 1 : 0;
+        if (on && !dusky_nc_is_available())
+        {
+            atomic_store(&g_params.dusky_nc_on, 0);
+            fprintf(stderr, "[ghelper-audio] DUSKY_NC ignored: model unavailable, using RNNoise\n");
+        }
+        else
+        {
+            atomic_store(&g_params.dusky_nc_on, on);
+            fprintf(stderr, "[ghelper-audio] microphone denoiser: %s\n",
+                    on ? "Dusky Noise Cancellation (48 kHz)" : "RNNoise");
+        }
     }
     else if (!strncmp(line, "OUT_NOISE ", 10))
     {
@@ -3322,11 +3707,26 @@ int main(int argc, char *argv[])
     pw_init(&argc, &argv);
     params_init();
 
+    int rc = 0;
+    struct app *app = &g_app;
+    memset(app, 0, sizeof(*app));
+
+    /* Optional 48 kHz Dusky Noise Cancellation engine. Failure is non-fatal:
+     * the studio keeps running with RNNoise and telemetry reports AVAIL=0.
+     * The model session and worker are created here, before any PipeWire
+     * stream, so the first capture callback never waits on ONNX startup. */
+    g_rt.nc_pipe_depth = DUSKY_NC_DEFAULT_PIPE_DEPTH;
+    g_rt.nc_gen = 1;
+    g_rt.nc_state = NC_OFF;
+    (void)dusky_nc_init();
+    g_rt.nc_delay_frames = dusky_nc_delay_frames();
+
     g_rt.rn = rnnoise_create(NULL);
     if (!g_rt.rn)
     {
         fprintf(stderr, "rnnoise_create failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     /* Pre-design EQ defaults */
     rt_refresh_eq();
@@ -3367,7 +3767,8 @@ int main(int argc, char *argv[])
     if (!g_sink_ch_l.rn || !g_sink_ch_r.rn)
     {
         fprintf(stderr, "rnnoise_create failed for output sink channels\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     biquad_design(&g_sink_ch_l.rnn_hpf, 3 /* HPF */, (float)SAMPLE_RATE,
                   70.0f, 0.707f, 0.0f);
@@ -3396,13 +3797,12 @@ int main(int argc, char *argv[])
                    atomic_load(&g_params.out_vocoder_attack_ms),
                    atomic_load(&g_params.out_vocoder_release_ms));
 
-    struct app *app = &g_app;
-    memset(app, 0, sizeof(*app));
     app->loop = pw_main_loop_new(NULL);
     if (!app->loop)
     {
         fprintf(stderr, "PipeWire main loop creation failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     pw_loop_add_signal(pw_main_loop_get_loop(app->loop), SIGINT, do_quit, app);
@@ -3416,7 +3816,8 @@ int main(int argc, char *argv[])
     if (create_capture_stream(app, NULL) < 0)
     {
         fprintf(stderr, "in_stream connect failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     snprintf(app->current_source, sizeof(app->current_source), "default");
 
@@ -3446,7 +3847,8 @@ int main(int argc, char *argv[])
     if (!app->out_stream)
     {
         fprintf(stderr, "virtual source creation failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     g_out_ctx.stream = app->out_stream;
 
@@ -3466,7 +3868,8 @@ int main(int argc, char *argv[])
                           out_params, 1) < 0)
     {
         fprintf(stderr, "out_stream connect failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     /* ---- Monitor playback stream: created on-demand by apply_pending_monitor()
@@ -3512,7 +3915,8 @@ int main(int argc, char *argv[])
     if (!app->sink_in_stream)
     {
         fprintf(stderr, "virtual sink creation failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     g_sink_in_ctx.stream = app->sink_in_stream;
 
@@ -3532,7 +3936,8 @@ int main(int argc, char *argv[])
                           sink_in_params, 1) < 0)
     {
         fprintf(stderr, "sink_in_stream connect failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     /* Sink playback stream: routes cleaned audio to real speakers/headphones.
@@ -3541,7 +3946,8 @@ int main(int argc, char *argv[])
     if (create_sink_out_stream(app, "default") < 0)
     {
         fprintf(stderr, "sink_out_stream connect failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     snprintf(app->current_sink, sizeof(app->current_sink), "default");
 
@@ -3552,7 +3958,8 @@ int main(int argc, char *argv[])
     if (!app->timer)
     {
         fprintf(stderr, "PipeWire timer creation failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
     pw_loop_update_timer(pw_main_loop_get_loop(app->loop),
                          app->timer, &interval, &interval, false);
@@ -3566,7 +3973,8 @@ int main(int argc, char *argv[])
     if (!app->stdin_src)
     {
         fprintf(stderr, "PipeWire command input creation failed\n");
-        return 1;
+        rc = 1;
+        goto cleanup;
     }
 
     fprintf(stderr, "[ghelper-audio] ready (proto v%u, fs=%d Hz, frame=%d)\n",
@@ -3574,15 +3982,15 @@ int main(int argc, char *argv[])
 
     pw_main_loop_run(app->loop);
 
+cleanup:
     if (app->stdin_src)
         pw_loop_destroy_source(pw_main_loop_get_loop(app->loop), app->stdin_src);
     if (app->timer)
         pw_loop_destroy_source(pw_main_loop_get_loop(app->loop), app->timer);
 
-    /* Guard every destroy: mon_stream (and in pathological startup-failure
-     * paths, others) may legitimately be NULL, and pw_stream_destroy(NULL)
-     * faults on PipeWire 1.6.x - the old unguarded sequence SIGSEGV'd on
-     * every clean shutdown where the monitor was never enabled. */
+    /* Guard every destroy: mon_stream (and in early startup-failure paths,
+     * others) may legitimately be NULL, and pw_stream_destroy(NULL) faults
+     * on PipeWire 1.6.x. */
     if (app->sink_out_stream)
         pw_stream_destroy(app->sink_out_stream);
     if (app->sink_in_stream)
@@ -3593,10 +4001,17 @@ int main(int argc, char *argv[])
         pw_stream_destroy(app->out_stream);
     if (app->in_stream)
         pw_stream_destroy(app->in_stream);
-    pw_main_loop_destroy(app->loop);
-    rnnoise_destroy(g_sink_ch_r.rn);
-    rnnoise_destroy(g_sink_ch_l.rn);
-    rnnoise_destroy(g_rt.rn);
+    /* All PipeWire callbacks are stopped; it is now safe to join the neural
+     * worker and release the ONNX Runtime session. */
+    dusky_nc_shutdown();
+    if (app->loop)
+        pw_main_loop_destroy(app->loop);
+    if (g_sink_ch_r.rn)
+        rnnoise_destroy(g_sink_ch_r.rn);
+    if (g_sink_ch_l.rn)
+        rnnoise_destroy(g_sink_ch_l.rn);
+    if (g_rt.rn)
+        rnnoise_destroy(g_rt.rn);
     pw_deinit();
-    return 0;
+    return rc;
 }

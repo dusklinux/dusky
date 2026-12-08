@@ -50,11 +50,15 @@ SOCK_PATH: Final[Path] = STATE_DIR / "dusky_audio.sock"
 PID_FILE: Final[Path] = STATE_DIR / "daemon.pid"
 GUI_PID_FILE: Final[Path] = STATE_DIR / "gui.pid"
 
-# Frame Protocol v4 specification
+# Frame Protocol v5 specification
 FRAME_SIZE: Final[int] = 36
 MAGIC: Final[int] = 0x47484146  # "GHAF"
-PROTOCOL_VERSION: Final[int] = 4
+PROTOCOL_VERSION: Final[int] = 5
 HEADER_STRUCT: Final[struct.Struct] = struct.Struct("<IIIIfffff")  # 36 bytes
+FLAG_RNNOISE_ON: Final[int] = 1 << 0
+FLAG_DUSKY_NC_AVAIL: Final[int] = 1 << 8
+FLAG_DUSKY_NC_ACTIVE: Final[int] = 1 << 9
+FLAG_DUSKY_NC_FALLBACK: Final[int] = 1 << 10
 NO_HARDWARE_TARGET: Final[str] = "dusky-no-hardware-device"
 APP_NODE_NAMES: Final[frozenset[str]] = frozenset({
     "ghelper-audio", "ghelper-audio-sink", "ghelper-audio-capture",
@@ -415,6 +419,7 @@ class AudioConfig:
 
     # Noise Suppression - Input / Microphone (Enabled by default on fresh install)
     rnnoise_on: bool = True
+    dusky_nc_on: bool = False
     aggressiveness: int = 100  # 0..100%
 
     # Noise Suppression - Output / Speaker & Headphone (Two-Way, OFF by default)
@@ -511,6 +516,26 @@ class AudioTelemetry:
     rms_out_db: float = -80.0
     processing_delta_dbfs: float = -80.0
     tracked_pitch_hz: float = 0.0
+
+
+def describe_active_nc_engine(cfg: AudioConfig, tele: AudioTelemetry | None) -> str:
+    if tele is None:
+        return "—"
+    flags = tele.flags
+    if not (flags & FLAG_RNNOISE_ON):
+        return "Bypassed"
+    avail = bool(flags & FLAG_DUSKY_NC_AVAIL)
+    active = bool(flags & FLAG_DUSKY_NC_ACTIVE)
+    fallback = bool(flags & FLAG_DUSKY_NC_FALLBACK)
+    if active:
+        return "Dusky's Noise Cancellation (48 kHz)"
+    if cfg.dusky_nc_on:
+        if not avail:
+            return "Model Unavailable (RNNoise)"
+        if fallback:
+            return "Dusky's Noise Cancellation (Fallback → RNNoise)"
+        return "Dusky's Noise Cancellation (Warming Up)"
+    return "RNNoise (Low Latency)"
 
 
 CONFIG_BASELINES: dict[int, tuple[weakref.ReferenceType[AudioConfig], dict[str, Any]]] = {}
@@ -869,7 +894,10 @@ def _find_helper_binary_unlocked() -> Path | None:
     script_dir = Path(__file__).resolve().parent
     helper_dir = script_dir / "audio-helper"
     local_bin = helper_dir / "dusky_audio_dsp"
-    sources = [helper_dir / name for name in ("main.c", "protocol.h", "Makefile")]
+    sources = [
+        helper_dir / name
+        for name in ("main.c", "dusky_nc.c", "dusky_nc.h", "protocol.h", "Makefile")
+    ]
     if (local_bin.is_file() and os.access(local_bin, os.X_OK)
             and all(src.is_file() for src in sources)
             and all(local_bin.stat().st_mtime_ns >= src.stat().st_mtime_ns for src in sources)
@@ -937,12 +965,18 @@ def check_system_dependencies() -> list[str]:
             missing_pkgs.append("gcc")
         if not shutil.which("make"):
             missing_pkgs.append("make")
-        try:
-            res = subprocess.run(["pkg-config", "--exists", "rnnoise"], capture_output=True)
-            if res.returncode != 0:
-                missing_pkgs.append("rnnoise")
-        except Exception:
-            pass
+        for pc_name, pkg_name in (
+            ("libpipewire-0.3", "pipewire"),
+            ("rnnoise", "rnnoise"),
+            ("libonnxruntime", "onnxruntime-cpu"),
+            ("fftw3f", "fftw"),
+        ):
+            try:
+                res = subprocess.run(["pkg-config", "--exists", pc_name], capture_output=True)
+                if res.returncode != 0:
+                    missing_pkgs.append(pkg_name)
+            except Exception:
+                pass
 
         unique_pkgs = list(dict.fromkeys(missing_pkgs))
         if unique_pkgs:
@@ -1211,7 +1245,7 @@ def set_dusky_devices_as_default() -> bool:
                                         cfg.pre_sink, snapshot)
 
     last_error = "audio nodes or links did not become ready"
-    for _ in range(40):
+    for _ in range(60):
         try:
             graph = json.loads(subprocess.check_output(
                 ["pw-dump", "--no-colors"], text=True, stderr=subprocess.DEVNULL,
@@ -1573,8 +1607,9 @@ class AudioDspServer:
         self.send_cmd(f"VOL {cfg.volume * 10}")
         self.send_cmd(f"MON {1 if cfg.monitor else 0}")
 
-        # RNNoise Suppression - Input / Microphone
+        # Noise Suppression - Input / Microphone (RNNoise + optional 48 kHz Dusky NC)
         self.send_cmd(f"RNN {1 if (cfg.enabled and cfg.rnnoise_on) else 0}")
+        self.send_cmd(f"DUSKY_NC {1 if (cfg.enabled and cfg.dusky_nc_on) else 0}")
         self.send_cmd(f"AGG {cfg.aggressiveness * 10}")
 
         # RNNoise Suppression - Output / Speaker & Headphone (Two-Way)
@@ -2223,9 +2258,9 @@ def run_gtk_app(*, open_only: bool = False) -> None:
             self.vol_row.set_tooltip_text("Boosts above 100% may clip in recording apps or at the output device.")
             vbox.pack_start(self.vol_row, False, False, 0)
 
-            # RNNoise Neural Toggle
+            # Microphone Noise Suppression Toggle
             rnn_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            rnn_lbl = Gtk.Label(label="RNNoise Neural Suppression", xalign=0)
+            rnn_lbl = Gtk.Label(label="Microphone Noise Suppression", xalign=0)
             rnn_lbl.get_style_context().add_class("section-label")
             self.rnn_switch = Gtk.Switch()
             self.rnn_switch.get_style_context().add_class("compact-switch")
@@ -2234,6 +2269,30 @@ def run_gtk_app(*, open_only: bool = False) -> None:
             rnn_hdr.pack_start(rnn_lbl, True, True, 0)
             rnn_hdr.pack_end(self.rnn_switch, False, False, 0)
             vbox.pack_start(rnn_hdr, False, False, 0)
+
+            # Dusky's Noise Cancellation (48 kHz Neural) Toggle
+            nc_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            nc_lbl = Gtk.Label(label="Dusky's Noise Cancellation (48 kHz Neural)", xalign=0)
+            nc_lbl.get_style_context().add_class("section-label")
+            self.dusky_nc_switch = Gtk.Switch()
+            self.dusky_nc_switch.get_style_context().add_class("compact-switch")
+            self.dusky_nc_switch.set_active(self.cfg.dusky_nc_on)
+            self.dusky_nc_switch.set_sensitive(self.cfg.rnnoise_on)
+            self.dusky_nc_switch.connect("notify::active", self.on_dusky_nc_toggled)
+            nc_hdr.pack_start(nc_lbl, True, True, 0)
+            nc_hdr.pack_end(self.dusky_nc_switch, False, False, 0)
+            vbox.pack_start(nc_hdr, False, False, 0)
+
+            nc_desc = Gtk.Label(
+                label=(
+                    "Studio-grade 48 kHz neural voice isolation; falls back to "
+                    "RNNoise automatically if the model is unavailable or overloaded."
+                ),
+                xalign=0,
+                wrap=True,
+            )
+            nc_desc.get_style_context().add_class("dim-label")
+            vbox.pack_start(nc_desc, False, False, 0)
 
             # Aggressiveness
             self.agg_row = self.create_slider_row(
@@ -2356,6 +2415,14 @@ def run_gtk_app(*, open_only: bool = False) -> None:
             grid.attach(out_lbl, 0, 3, 1, 1)
             grid.attach(self.out_bar, 1, 3, 1, 1)
             grid.attach(self.out_val_lbl, 2, 3, 1, 1)
+
+            # Active Denoiser Engine Status
+            eng_lbl = Gtk.Label(label="Active Engine", xalign=0)
+            eng_lbl.get_style_context().add_class("meter-label")
+            self.engine_val_lbl = Gtk.Label(label="—", xalign=1)
+            self.engine_val_lbl.get_style_context().add_class("meter-val")
+            grid.attach(eng_lbl, 0, 4, 1, 1)
+            grid.attach(self.engine_val_lbl, 1, 4, 2, 1)
 
             self.vad_bar.set_hexpand(True)
             self.red_bar.set_hexpand(True)
@@ -2817,6 +2884,12 @@ def run_gtk_app(*, open_only: bool = False) -> None:
                 self.out_bar.set_fraction(out_frac)
                 self.out_val_lbl.set_text(f"{tele.rms_out_db:.1f} dB" if tele.rms_out_db > -79.0 else "-inf dB")
 
+                # Active Denoiser Engine & switch availability
+                self.engine_val_lbl.set_text(describe_active_nc_engine(self.cfg, tele))
+                self.dusky_nc_switch.set_sensitive(
+                    self.cfg.rnnoise_on and bool(tele.flags & FLAG_DUSKY_NC_AVAIL)
+                )
+
                 # Tracked Pitch Hz
                 if self.current_voice_target == "out":
                     self.lbl_pitch_track.set_text("Playback pitch: unavailable")
@@ -2833,6 +2906,8 @@ def run_gtk_app(*, open_only: bool = False) -> None:
                 self.vad_val_lbl.set_text("—")
                 self.in_val_lbl.set_text("—")
                 self.out_val_lbl.set_text("—")
+                self.engine_val_lbl.set_text("—")
+                self.dusky_nc_switch.set_sensitive(self.cfg.rnnoise_on)
                 self.lbl_pitch_track.set_text("Tracked: —")
 
             return True
@@ -2907,8 +2982,20 @@ def run_gtk_app(*, open_only: bool = False) -> None:
                 return
             active = switch.get_active()
             self.cfg.rnnoise_on = active
+            tele = self._latest_telemetry
+            self.dusky_nc_switch.set_sensitive(
+                active and (tele is None or bool(tele.flags & FLAG_DUSKY_NC_AVAIL))
+            )
             save_config(self.cfg)
             self._queue_command(f"RNN {1 if (self.cfg.enabled and active) else 0}")
+
+        def on_dusky_nc_toggled(self, switch: Gtk.Switch, _g: Any) -> None:
+            if self._updating_ui:
+                return
+            active = switch.get_active()
+            self.cfg.dusky_nc_on = active
+            save_config(self.cfg)
+            self._queue_command(f"DUSKY_NC {1 if (self.cfg.enabled and active) else 0}")
 
         def on_agg_changed(self, scale: Gtk.Scale) -> None:
             if self._updating_ui:
@@ -2924,7 +3011,7 @@ def run_gtk_app(*, open_only: bool = False) -> None:
             active = switch.get_active()
             self.cfg.out_rnnoise_on = active
             save_config(self.cfg)
-            self._queue_command(f"OUT_NOISE {1 if active else 0}")
+            self._queue_command(f"OUT_NOISE {1 if (self.cfg.enabled and active) else 0}")
 
         def on_out_agg_changed(self, scale: Gtk.Scale) -> None:
             if self._updating_ui:
@@ -3473,6 +3560,11 @@ def run_gtk_app(*, open_only: bool = False) -> None:
             try:
                 self.vol_row._scale.set_value(self.cfg.volume)  # type: ignore
                 self.rnn_switch.set_active(self.cfg.rnnoise_on)
+                self.dusky_nc_switch.set_active(self.cfg.dusky_nc_on)
+                tele = self._latest_telemetry
+                self.dusky_nc_switch.set_sensitive(
+                    self.cfg.rnnoise_on and (tele is None or bool(tele.flags & FLAG_DUSKY_NC_AVAIL))
+                )
                 self.agg_row._scale.set_value(self.cfg.aggressiveness)  # type: ignore
                 self.out_rnn_switch.set_active(self.cfg.out_rnnoise_on)
                 self.out_agg_row._scale.set_value(self.cfg.out_aggressiveness)  # type: ignore
@@ -3760,7 +3852,10 @@ def main() -> None:
                     if resolve_hardware_node("Audio/Sink", "sink", cfg.sink,
                                              cfg.pre_sink, snapshot) == NO_HARDWARE_TARGET:
                         missing.append("output")
-                tele_str = f", VAD: {int(tele.vad_prob * 100)}%, Denoiser change: {tele.processing_delta_dbfs:.1f} dBFS" if tele else ""
+                tele_str = (
+                    f", Engine: {describe_active_nc_engine(cfg, tele)}, VAD: {int(tele.vad_prob * 100)}%, Denoiser change: {tele.processing_delta_dbfs:.1f} dBFS"
+                    if tele else ""
+                )
                 condition = "DEGRADED, missing " + ", ".join(missing) if missing else "ON"
                 print(f"{condition} (PID {pid}, Suppression: {cfg.aggressiveness}%, Volume: {cfg.volume}%, Vocoder: {'ON' if cfg.vocoder_on else 'OFF'}{tele_str})")
             elif pid:
@@ -3841,6 +3936,28 @@ def main() -> None:
             else:
                 print("Usage: --noise <on|off|toggle>", file=sys.stderr)
                 raise SystemExit(2)
+        case "--dusky-nc" if len(args) > 1:
+            action = args[1].lower()
+            if action == "on":
+                cfg.dusky_nc_on = True
+                save_config(cfg)
+                send_daemon_cmd(f"DUSKY_NC {1 if cfg.enabled else 0}")
+                print("Dusky's Noise Cancellation: ON")
+            elif action == "off":
+                cfg.dusky_nc_on = False
+                save_config(cfg)
+                send_daemon_cmd("DUSKY_NC 0")
+                print("Dusky's Noise Cancellation: OFF")
+            elif action == "toggle":
+                cfg.dusky_nc_on = not cfg.dusky_nc_on
+                save_config(cfg)
+                send_daemon_cmd(f"DUSKY_NC {1 if (cfg.enabled and cfg.dusky_nc_on) else 0}")
+                print(f"Dusky's Noise Cancellation: {'ON' if cfg.dusky_nc_on else 'OFF'}")
+            else:
+                print("Usage: --dusky-nc <on|off|toggle>", file=sys.stderr)
+                raise SystemExit(2)
+        case "--dusky-nc-state" | "--dusky-nc-status":
+            print("yes" if cfg.dusky_nc_on else "no")
         case "--noise-state" | "--noise-status":
             print("yes" if cfg.rnnoise_on else "no")
         case "--out-noise-state" | "--out-noise-status":
@@ -3902,11 +4019,12 @@ Commands:
   --set-sink <node>         Set physical playback output device (speakers/headphones)
   --set-agg <0-100>         Set input RNNoise suppression aggressiveness (0 to 100%)
   --set-vol <0-200>         Set microphone volume/gain (0 to 200%)
-  --noise <on|off|toggle>   Toggle microphone RNNoise
+  --noise <on|off|toggle>   Toggle microphone noise suppression
+  --dusky-nc <on|off|toggle>  Toggle 48 kHz Dusky's Noise Cancellation (Neural)
   --out-eq <on|off|toggle>  Toggle playback EQ
   --out-noise <on|off|toggle>  Toggle output noise cancellation (Two-Way)
   --set-out-agg <0-100>     Set output RNNoise suppression aggressiveness (0 to 100%)
-  --noise-state, --out-noise-state  Show saved noise toggles
+  --noise-state, --dusky-nc-state, --out-noise-state  Show saved noise toggles
   --get-agg, --get-out-agg  Show saved aggressiveness values
   --help, -h                Show this help message
 
