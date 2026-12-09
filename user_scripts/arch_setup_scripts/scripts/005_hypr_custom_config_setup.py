@@ -23,20 +23,20 @@ class Colors:
 
 class ColoredFormatter(logging.Formatter):
     """Custom logging formatter for ANSI colored outputs."""
-    FORMATS = {
-        logging.DEBUG: f"{Colors.BLUE}[DEBUG]{Colors.RESET} %(message)s",
-        logging.INFO: f"{Colors.BLUE}[INFO]{Colors.RESET} %(message)s",
-        logging.WARNING: f"{Colors.YELLOW}[WARN]{Colors.RESET} %(message)s",
-        logging.ERROR: f"{Colors.RED}[ERR]{Colors.RESET}  %(message)s",
-        logging.CRITICAL: f"{Colors.RED}[CRIT]{Colors.RESET} %(message)s",
+    FORMATTERS = {
+        logging.DEBUG: logging.Formatter(f"{Colors.BLUE}[DEBUG]{Colors.RESET} %(message)s"),
+        logging.INFO: logging.Formatter(f"{Colors.BLUE}[INFO]{Colors.RESET} %(message)s"),
+        logging.WARNING: logging.Formatter(f"{Colors.YELLOW}[WARN]{Colors.RESET} %(message)s"),
+        logging.ERROR: logging.Formatter(f"{Colors.RED}[ERR]{Colors.RESET}  %(message)s"),
+        logging.CRITICAL: logging.Formatter(f"{Colors.RED}[CRIT]{Colors.RESET} %(message)s"),
     }
+    SUCCESS_FORMATTER = logging.Formatter(f"{Colors.GREEN}[OK]{Colors.RESET}   %(message)s")
 
     def format(self, record):
-        log_fmt = self.FORMATS.get(record.levelno, self.FORMATS[logging.INFO])
         # Success level is custom handled via an extra dict property
         if getattr(record, 'success', False):
-            log_fmt = f"{Colors.GREEN}[OK]{Colors.RESET}   %(message)s"
-        formatter = logging.Formatter(log_fmt)
+            return self.SUCCESS_FORMATTER.format(record)
+        formatter = self.FORMATTERS.get(record.levelno, self.FORMATTERS[logging.INFO])
         return formatter.format(record)
 
 logger = logging.getLogger(__name__)
@@ -144,6 +144,14 @@ def main_content(content: str) -> str:
     ) + require(OVERLAY_MODULE) + "\n"
 
 
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def atomic_write(path: Path, data: bytes, mode: int | None = None) -> bool:
     """Replace a complete file on the same filesystem; preserve symlink targets."""
     path = path.resolve()
@@ -157,9 +165,12 @@ def atomic_write(path: Path, data: bytes, mode: int | None = None) -> bool:
         temporary = Path(stream.name)
         try:
             stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
             stream.close()
             temporary.chmod(mode if mode is not None else 0o600)
             temporary.replace(path)
+            sync_directory(path.parent)
         finally:
             temporary.unlink(missing_ok=True)
     return True
@@ -193,12 +204,14 @@ def reload_config(*, reload: bool = True) -> None:
 
 def main() -> int:
     home = Path.home()
-    hypr_dir = home / ".config" / "hypr"
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    hypr_dir = config_home / "hypr"
     edit_dir = hypr_dir / "edit_here"
     source_dir = edit_dir / "source"
     main_conf = hypr_dir / "hyprland.lua"
     loader = edit_dir / "hyprland.lua"
-    defaults_dir = home / "user_scripts" / "hypr" / "defaults" / "edit_here"
+    script_defaults = Path(__file__).resolve().parents[2] / "hypr" / "defaults" / "edit_here"
+    defaults_dir = script_defaults if script_defaults.is_dir() else home / "user_scripts" / "hypr" / "defaults" / "edit_here"
     default_files = sorted(path.name for path in defaults_dir.glob("*.lua") if path.is_file())
 
     parser = argparse.ArgumentParser(
