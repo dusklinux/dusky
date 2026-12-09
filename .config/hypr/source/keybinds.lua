@@ -1400,7 +1400,7 @@ hl.bind(
 -- Calculator
 hl.bind(
     "XF86Calculator",
-    hl.dsp.exec_cmd("gnome-calculator"),
+    hl.dsp.exec_cmd("dusky_calculator"),
     { description = "Calculator" }
 )
 
