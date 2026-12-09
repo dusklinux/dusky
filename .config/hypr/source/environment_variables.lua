@@ -164,5 +164,12 @@ local function sync_environment()
   end
   hl.exec_cmd(table.concat(args, " "))
 end
+-- Startup environment propagation is sequenced in autostart.lua before
+-- hyprland-session.target starts; snapshot baseline values here so later
+-- config reloads only sync changed variables.
+hl.on("hyprland.start", function()
+  for key in pairs(managed) do
+    before[key] = getenv(key)
+  end
+end)
 hl.on("config.reloaded", sync_environment)
-hl.on("hyprland.start", sync_environment)
