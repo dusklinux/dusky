@@ -15,7 +15,8 @@ else
     export BROWSER=${BROWSER:-firefox}
 fi
 
-export SEARCH_CONFIG="$HOME/.config/surfraw/custom_searches.conf"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+export SEARCH_CONFIG="${CONFIG_DIR}/surfraw/custom_searches.conf"
 
 add_search() {
     local prefix="$1"
@@ -64,22 +65,22 @@ remove_search() {
         exit 1
     fi
 
-    grep -v "^$prefix|" "$SEARCH_CONFIG" > "${SEARCH_CONFIG}.tmp"
+    grep -v "^$prefix|" "$SEARCH_CONFIG" > "${SEARCH_CONFIG}.tmp" || true
     mv "${SEARCH_CONFIG}.tmp" "$SEARCH_CONFIG"
 
     echo "Removed: $prefix"
     exit 0
 }
 
-case "$1" in
+case "${1:-}" in
     --add)
-        add_search "$2" "$3" "$4"
+        add_search "${2:-}" "${3:-}" "${4:-}"
         ;;
     --list)
         list_searches
         ;;
     --remove)
-        remove_search "$2"
+        remove_search "${2:-}"
         ;;
     --help)
         cat <<EOF
@@ -98,7 +99,7 @@ EOF
         ;;
 esac
 
-pkill rofi 2>/dev/null
+pkill -x rofi 2>/dev/null || true
 
 declare -A CUSTOM_URLS
 declare -A CUSTOM_DESCRIPTIONS
@@ -126,7 +127,7 @@ assign_unique_prefix() {
     local prefix="${name:0:1}"
     local count=1
 
-    while [[ -n "${PREFIX_MAP[$prefix]}" ]]; do
+    while [[ -n "${PREFIX_MAP[$prefix]:-}" ]]; do
         count=$((count+1))
         prefix="${name:0:$count}"
     done
@@ -145,8 +146,8 @@ if [[ -d /usr/lib/surfraw ]]; then
     done
 fi
 
-if [[ -d "$HOME/.config/surfraw/elvi" ]]; then
-    for elvi in "$HOME/.config/surfraw/elvi"/*; do
+if [[ -d "${CONFIG_DIR}/surfraw/elvi" ]]; then
+    for elvi in "${CONFIG_DIR}/surfraw/elvi"/*; do
         [[ -f "$elvi" ]] || continue
 
         name=$(basename "$elvi")
@@ -175,20 +176,22 @@ done
 
 echo ""
 
-input=$(rofi -dmenu -i -p "Search (prefix/query):")
-[[ -z "$input" ]] && exit
+input=$(rofi -dmenu -i -no-show-icons -p "Search (prefix/query):" \
+    -theme-str 'mainbox { children: [ inputbar ]; }' </dev/null)
+[[ -z "$input" ]] && exit 0
 
 prefix="${input%%/*}"
 query="${input#*/}"
 
 query="${query## }"
-[[ -z "$query" ]] && exit
+[[ -z "$query" ]] && exit 0
 
-if [[ -n "${CUSTOM_URLS[$prefix]}" ]]; then
-    url="${CUSTOM_URLS[$prefix]//\{query\}/$(echo "$query" | sed 's/ /+/g')}"
+if [[ -n "$prefix" && -n "${CUSTOM_URLS[$prefix]:-}" ]]; then
+    encoded_query="${query// /+}"
+    url="${CUSTOM_URLS[$prefix]//\{query\}/"$encoded_query"}"
     xdg-open "$url"
 
-elif [[ -n "${PREFIX_MAP[$prefix]}" ]]; then
+elif [[ -n "$prefix" && -n "${PREFIX_MAP[$prefix]:-}" ]]; then
     engine="${PREFIX_MAP[$prefix]}"
     engine="${engine#CUSTOM:}"
 

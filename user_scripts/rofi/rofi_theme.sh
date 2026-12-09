@@ -23,7 +23,7 @@ shopt -s inherit_errexit
 
 # --- CONFIGURATION ---
 readonly THEME_CTL="${HOME:?HOME is not set}/user_scripts/theme_matugen/theme_ctl.sh"
-readonly SETTINGS_DIR="${HOME}/.config/dusky/settings/dusky_theme"
+readonly SETTINGS_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/dusky/settings/dusky_theme"
 readonly PRESETS_FILE="${SETTINGS_DIR}/rofi_theme_presets"
 readonly MEMORY_FILE="${SETTINGS_DIR}/rofi_theme_memory"
 readonly APP_NAME="theme-ui"
@@ -258,7 +258,7 @@ run_menu() {
     local -a options=("$@")
     local selected="" exit_code=0 i
 
-    local -a rofi_cmd=(rofi -dmenu -i -p "$prompt" -theme-str "$ROFI_THEME_STR" -format s)
+    local -a rofi_cmd=(rofi -dmenu -i -no-show-icons -p "$prompt" -theme-str "$ROFI_THEME_STR" -format s)
     [[ "$allow_custom" == "false" ]] && rofi_cmd+=("-no-custom")
 
     if (( ${#options[@]} > 0 )); then

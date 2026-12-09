@@ -18,13 +18,13 @@ else
 fi
 
 # Config file for custom searches
-SEARCH_CONFIG="$HOME/.config/surfraw/custom_searches.conf"
+SEARCH_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/surfraw/custom_searches.conf"
 
 # Prevent surfraw from loading user elvi directory
 export SURFRAW_elvi_path="/usr/lib/surfraw"
 
 # Kill existing rofi menus
-pkill rofi 2>/dev/null
+pkill -x rofi 2>/dev/null || true
 
 # ----------------------------
 # Custom URLs
@@ -54,48 +54,48 @@ CUSTOM_DESCRIPTIONS["a"]="Amazon.in"
 # ----------------------------
 # Build menu
 # ----------------------------
-MENU_ITEMS=""
+MENU_ITEMS=()
 
 # Surfraw engines (only system defaults, skip user directory)
 if command -v sr >/dev/null 2>&1; then
-    while read -r engine; do
-        [[ -n "$engine" ]] && MENU_ITEMS+="$engine\n"
-    done < <(sr -elvi | awk '{print $1}' | grep -v '^$')
+    while IFS= read -r engine; do
+        [[ -n "$engine" ]] && MENU_ITEMS+=("$engine")
+    done < <(sr -elvi | awk 'NF {print $1}')
 fi
 
 # Custom URLs
 for key in "${!CUSTOM_URLS[@]}"; do
     desc="${CUSTOM_DESCRIPTIONS[$key]}"
-    MENU_ITEMS+="$desc ($key)\n"
+    MENU_ITEMS+=("$desc ($key)")
 done
-
-# Remove duplicates and sort, filter empty lines
-MENU_ITEMS=$(echo -e "$MENU_ITEMS" | grep -v '^$' | sort -u)
 
 # ----------------------------
 # Show menu
 # ----------------------------
-CHOICE=$(echo -e "$MENU_ITEMS" | rofi -dmenu -i -p "Choose Search Engine:")
-[[ -z "$CHOICE" ]] && exit
+CHOICE=$(printf '%s\n' "${MENU_ITEMS[@]}" | sort -u | rofi -dmenu -i -no-show-icons -no-custom -p "Choose Search Engine:")
+[[ -z "$CHOICE" ]] && exit 0
 
 # ----------------------------
 # Determine engine type
 # ----------------------------
 # If exact match in Surfraw engines -> use sr
-if sr -elvi | awk '{print $1}' | grep -qx "$CHOICE"; then
+if sr -elvi | awk 'NF {print $1}' | grep -qxF "$CHOICE"; then
     ENGINE="$CHOICE"
     TYPE="surfraw"
 else
-    # Custom URL
-    PREFIX=$(echo "$CHOICE" | awk -F'[()]' '{print $2}')
+    # Extract prefix from trailing "(key)" safely even if description contains parentheses
+    PREFIX="${CHOICE##*\(}"
+    PREFIX="${PREFIX%\)}"
+    [[ -n "$PREFIX" && -n "${CUSTOM_URLS[$PREFIX]:-}" ]] || exit 1
     TYPE="custom"
 fi
 
 # ----------------------------
 # Get query
 # ----------------------------
-QUERY=$(rofi -dmenu -p "Search query:")
-[[ -z "$QUERY" ]] && exit
+QUERY=$(rofi -dmenu -no-show-icons -p "Search query:" \
+    -theme-str 'mainbox { children: [ inputbar ]; }' </dev/null)
+[[ -z "$QUERY" ]] && exit 0
 
 # ----------------------------
 # Execute search
@@ -104,6 +104,7 @@ if [[ "$TYPE" == "surfraw" ]]; then
     sr "$ENGINE" "$QUERY"
 else
     URL_TEMPLATE="${CUSTOM_URLS[$PREFIX]}"
-    FINAL_URL=${URL_TEMPLATE//\{query\}/$(echo "$QUERY" | sed 's/ /+/g')}
+    ENCODED_QUERY="${QUERY// /+}"
+    FINAL_URL="${URL_TEMPLATE//\{query\}/"$ENCODED_QUERY"}"
     xdg-open "$FINAL_URL"
 fi

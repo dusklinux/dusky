@@ -131,7 +131,7 @@ while IFS=$'\t' read -r -d $'\x1e' id app source text; do
 done <<< "$MENU_PAYLOAD"
 
 # 3. Execute Rofi
-SELECTED_INDEX=$(echo -n "$MENU_STRING" | rofi -dmenu -i -p "󰎟 Notifications" \
+SELECTED_INDEX=$(printf '%s' "$MENU_STRING" | rofi -dmenu -i -no-show-icons -no-custom -p "󰎟 Notifications" \
     -mesg "<b>Alt+y</b>: Clear All  |  <b>Alt+t</b>: Toggle DND  |  <b>Click</b>: Action/Dismiss" \
     -markup-rows \
     -sep '\x1e' \
@@ -139,9 +139,6 @@ SELECTED_INDEX=$(echo -n "$MENU_STRING" | rofi -dmenu -i -p "󰎟 Notifications"
     -eh 2 \
     -kb-custom-2 "Alt+y" \
     -kb-custom-3 "Alt+t" \
-    -hover-select \
-    -me-select-entry '' \
-    -me-accept-entry 'MousePrimary' \
     -theme-str 'window {width: 45%;} listview {lines: 6; fixed-height: false;} element {padding: 10px 14px;} element-text {vertical-align: 0.5;}')
 
 ROFI_EXIT=$?

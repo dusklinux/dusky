@@ -8,7 +8,7 @@ set -euo pipefail
 DAEMON_SCRIPT="$HOME/user_scripts/mako_osd/dusky_glance/dusky_glance_daemon.sh"
 
 # --- CONFIGURATION STATE ---
-SETTINGS_DIR="$HOME/.config/dusky/settings/dusky_glance"
+SETTINGS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dusky/settings/dusky_glance"
 mkdir -p "$SETTINGS_DIR"
 TIMER_STATE="$SETTINGS_DIR/timer.state"
 POMO_STATE="$SETTINGS_DIR/pomodoro.state"
@@ -177,9 +177,11 @@ fi
 
 # Width perfectly tuned to wrap the text and icons without dead space.
 declare -a ROFI_CMD=(
-    rofi -dmenu -i -no-custom -location 3
+    rofi -dmenu -i -no-show-icons -no-custom
     -theme-str '
         window {
+            location: northeast;
+            anchor: northeast;
             width: 520px;
             x-offset: -20px;
             y-offset: 20px;
@@ -228,9 +230,11 @@ declare -a ROFI_CMD=(
 
 # Sub-menu styling optimized for single-column exact fits.
 declare -a ROFI_SUB=(
-    rofi -dmenu -i -no-custom -location 3
+    rofi -dmenu -i -no-show-icons -no-custom
     -theme-str '
         window { 
+            location: northeast;
+            anchor: northeast;
             width: 380px; 
             x-offset: -20px;
             y-offset: 20px;
@@ -273,8 +277,9 @@ declare -a ROFI_SUB=(
     '
 )
 
-# Prompt layout strictly for text-entry duration fields.
-PROMPT_STYLE='window { width: 340px; x-offset: -20px; y-offset: 20px; padding: 20px; border-radius: 20px; } mainbox { children: [ inputbar ]; } inputbar { padding: 12px 18px; border-radius: 99px; spacing: 12px; children: [ prompt, entry ]; } prompt { vertical-align: 0.5; font: "JetBrainsMono Nerd Font Bold 12"; } entry { vertical-align: 0.5; placeholder: "Enter duration..."; } listview { lines: 0; }'
+# Prompt layout strictly for text-entry duration/label fields.
+PROMPT_STYLE='window { location: northeast; anchor: northeast; width: 340px; x-offset: -20px; y-offset: 20px; padding: 20px; border-radius: 20px; } mainbox { children: [ inputbar ]; } inputbar { padding: 12px 18px; border-radius: 99px; spacing: 12px; children: [ prompt, entry ]; } prompt { vertical-align: 0.5; font: "JetBrainsMono Nerd Font Bold 12"; } entry { vertical-align: 0.5; placeholder: "Enter duration..."; } listview { lines: 0; }'
+declare -a ROFI_PROMPT=(rofi -dmenu -i -no-show-icons -theme-str "$PROMPT_STYLE")
 
 # Flow is vertical by default (so 0..5 in Col 1, and 6..11 in Col 2)
 # This maps Row 1 Col 1 to Index 0, and Row 1 Col 2 to Index 6.
@@ -671,14 +676,14 @@ while true; do
                                             "$DAEMON_SCRIPT" --timer "$lt_sec" & disown
                                             exit 0
                                         elif [[ "$tchoice" == *"Minutes"* ]]; then
-                                            val=$(rofi -dmenu -i -p "Duration (Mins)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            val=$("${ROFI_PROMPT[@]}" -p "Duration (Mins)" </dev/null) || continue
                                             val=${val//[!0-9]/}; [[ -z "$val" ]] && continue
                                             echo "${val}m" > "$TIMER_STATE"
                                             save_recent "Timer (${val}m)" "--timer $((val*60))"
                                             "$DAEMON_SCRIPT" --timer "$((val*60))" & disown
                                             exit 0
                                         elif [[ "$tchoice" == *"Seconds"* ]]; then
-                                            val=$(rofi -dmenu -i -p "Duration (Secs)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            val=$("${ROFI_PROMPT[@]}" -p "Duration (Secs)" </dev/null) || continue
                                             val=${val//[!0-9]/}; [[ -z "$val" ]] && continue
                                             echo "${val}s" > "$TIMER_STATE"
                                             save_recent "Timer (${val}s)" "--timer $val"
@@ -706,18 +711,18 @@ while true; do
                                             "$DAEMON_SCRIPT" --pomodoro "$lw_sec" "$lb_sec" & disown
                                             exit 0
                                         elif [[ "$pchoice" == *"Minutes"* ]]; then
-                                            w=$(rofi -dmenu -i -p "Work (Mins)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            w=$("${ROFI_PROMPT[@]}" -p "Work (Mins)" </dev/null) || continue
                                             w=${w//[!0-9]/}; [[ -z "$w" ]] && continue
-                                            b=$(rofi -dmenu -i -p "Break (Mins)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            b=$("${ROFI_PROMPT[@]}" -p "Break (Mins)" </dev/null) || continue
                                             b=${b//[!0-9]/}; [[ -z "$b" ]] && b=0
                                             echo "$((w*60)):$((b*60))" > "$POMO_STATE"
                                             save_recent "Pomodoro (${w}m / ${b}m)" "--pomodoro $((w*60)) $((b*60))"
                                             "$DAEMON_SCRIPT" --pomodoro "$((w*60))" "$((b*60))" & disown
                                             exit 0
                                         elif [[ "$pchoice" == *"Seconds"* ]]; then
-                                            w=$(rofi -dmenu -i -p "Work (Secs)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            w=$("${ROFI_PROMPT[@]}" -p "Work (Secs)" </dev/null) || continue
                                             w=${w//[!0-9]/}; [[ -z "$w" ]] && continue
-                                            b=$(rofi -dmenu -i -p "Break (Secs)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            b=$("${ROFI_PROMPT[@]}" -p "Break (Secs)" </dev/null) || continue
                                             b=${b//[!0-9]/}; [[ -z "$b" ]] && b=0
                                             echo "$w:$b" > "$POMO_STATE"
                                             save_recent "Pomodoro (${w}s / ${b}s)" "--pomodoro $w $b"
@@ -746,9 +751,9 @@ while true; do
                                             "$DAEMON_SCRIPT" --alarm "$at_ms" "${at_lbl:-Alarm}" & disown
                                             exit 0
                                         elif [[ "$achoice" == *"Set HH:MM"* ]]; then
-                                            at_ms=$(rofi -dmenu -i -p "Alarm HH:MM (24h)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            at_ms=$("${ROFI_PROMPT[@]}" -p "Alarm HH:MM (24h)" </dev/null) || continue
                                             [[ "$at_ms" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { rofi -e "Use HH:MM, e.g. 07:30"; continue; }
-                                            at_lbl=$(rofi -dmenu -i -p "Label (one word)" -location 3 -theme-str "$PROMPT_STYLE") || continue
+                                            at_lbl=$("${ROFI_PROMPT[@]}" -p "Label (one word)" </dev/null) || continue
                                             at_lbl="${at_lbl// /_}"; [[ -z "$at_lbl" ]] && at_lbl="Alarm"
                                             echo "$at_ms $at_lbl" > "$ALARM_STATE"
                                             save_recent "Alarm ($at_ms $at_lbl)" "--alarm $at_ms $at_lbl"

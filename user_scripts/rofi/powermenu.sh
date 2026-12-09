@@ -8,8 +8,8 @@ shopt -s inherit_errexit
 if [[ "${ROFI_RETV-}" == "" && "${1-}" =~ ^(-h|--help|help)$ ]]; then
     cat <<'EOF'
 Usage: powermenu.sh
-  Launched by rofi as a script-mode modi, e.g.:
-    rofi -show power-menu -modi "power-menu:/path/to/powermenu.sh" -no-fixed-num-lines -i
+  Launched by rofi as a script-mode provider, e.g.:
+    rofi -show power-menu -modes "power-menu:/path/to/powermenu.sh"
 EOF
     exit 0
 fi
@@ -20,7 +20,7 @@ readonly LOCK_FILE="${XDG_RUNTIME_DIR}/rofi-power.lock"
 readonly ACTION_DELAY='0.05'
 readonly SESSION_SCRIPT="$HOME/user_scripts/wlogout/dusky_session.sh"
 
-readonly THEME='window { width: 340px; padding: 16px; } mainbox { spacing: 12px; } inputbar { padding: 10px 12px; } listview { lines: 7; fixed-height: false; dynamic: true; spacing: 6px; } element { padding: 8px 12px; } entry { placeholder: "Filter…"; }'
+readonly THEME='window { width: 340px; padding: 16px; } mainbox { spacing: 12px; } inputbar { padding: 10px 12px; } listview { lines: 7; fixed-height: false; dynamic: true; spacing: 6px; } element { padding: 8px 12px; } element-icon { enabled: false; } entry { placeholder: "Filter…"; }'
 
 exec {lock_fd}> "${LOCK_FILE}"
 flock -n "${lock_fd}" || exit 0

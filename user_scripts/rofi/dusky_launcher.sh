@@ -2,76 +2,135 @@
 # ~/user_scripts/rofi/dusky_launcher.sh
 # Unified All-in-One Launcher & Data Provider
 
+set -uo pipefail
+
 # ==============================================================================
 # 1. DATA PROVIDER MODE (Populates the "Dusky" tab)
 # This executes ONLY when Rofi calls the script back looking for data.
 # ==============================================================================
-if [[ "$1" == "--rofi-mode" ]]; then
+if [[ "${1:-}" == "--rofi-mode" ]]; then
     # ROFI_RETV state: 0 = Initial load, 1 = User selected an item
-    if [[ -z "$ROFI_RETV" || "$ROFI_RETV" -eq 0 ]]; then
-        
+    if [[ -z "${ROFI_RETV:-}" || "${ROFI_RETV}" -eq 0 ]]; then
+
         # Tell Rofi this script provides Pango markup so Combi mode does not escape the tags
-        echo -en "\0markup-rows\x1ftrue\n"
-        
-        # Pure Bash globbing
+        printf '\0markup-rows\x1ftrue\n'
+
+        # Scan XDG application directories in spec priority order (user overrides system)
+        declare -a app_dirs=("${XDG_DATA_HOME:-$HOME/.local/share}/applications")
+        IFS=':' read -r -a xdg_data_dirs <<< "${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+        for data_dir in "${xdg_data_dirs[@]}"; do
+            [[ -n "$data_dir" ]] && app_dirs+=("${data_dir%/}/applications")
+        done
+
+        declare -A seen_ids=()
         shopt -s nullglob nocaseglob
-        for file in ~/.local/share/applications/*dusky*.desktop /usr/share/applications/*dusky*.desktop; do
-            
-            name="" desc="" icon=""
-            
-            # Native, zero-fork line-by-line reading. Bypasses ALL regex quirks.
-            while IFS= read -r line || [[ -n "$line" ]]; do
-                # Strip trailing carriage returns natively
-                line="${line%$'\r'}" 
-                
-                # Use native string prefix matching to extract values perfectly
-                if [[ "$line" == Name=* && -z "$name" ]]; then
-                    name="${line#Name=}"
-                elif [[ "$line" == GenericName=* && -z "$desc" ]]; then
-                    desc="${line#GenericName=}"
-                elif [[ "$line" == Icon=* && -z "$icon" ]]; then
-                    icon="${line#Icon=}"
+        for dir in "${app_dirs[@]}"; do
+            [[ -d "$dir" ]] || continue
+            for file in "$dir"/*dusky*.desktop; do
+                [[ -f "$file" ]] || continue
+
+                desktop_id="${file##*/}"
+                [[ -v "seen_ids[$desktop_id]" ]] && continue
+                seen_ids["$desktop_id"]=1
+
+                name="" desc="" icon="" exec_line="" hidden="" nodisplay=""
+                in_entry=0
+
+                # Parse strictly within the [Desktop Entry] group
+                while IFS= read -r line || [[ -n "$line" ]]; do
+                    line="${line%$'\r'}"
+                    if [[ "$line" == "[Desktop Entry]" ]]; then
+                        in_entry=1
+                        continue
+                    elif [[ "$line" == \[*\] ]]; then
+                        in_entry=0
+                        continue
+                    fi
+                    (( in_entry )) || continue
+
+                    if [[ "$line" == Name=* && -z "$name" ]]; then
+                        name="${line#Name=}"
+                    elif [[ "$line" == GenericName=* && -z "$desc" ]]; then
+                        desc="${line#GenericName=}"
+                    elif [[ "$line" == Icon=* && -z "$icon" ]]; then
+                        icon="${line#Icon=}"
+                    elif [[ "$line" == Exec=* && -z "$exec_line" ]]; then
+                        exec_line="${line#Exec=}"
+                    elif [[ "$line" == Hidden=* && -z "$hidden" ]]; then
+                        hidden="${line#Hidden=}"
+                    elif [[ "$line" == NoDisplay=* && -z "$nodisplay" ]]; then
+                        nodisplay="${line#NoDisplay=}"
+                    fi
+                done < "$file"
+
+                [[ "${hidden,,}" == "true" || "${nodisplay,,}" == "true" ]] && continue
+                [[ -n "$name" && -n "$exec_line" ]] || continue
+
+                # Escape XML entities natively (escape '&' for Bash 5.2+ patsub_replacement)
+                name="${name//&/\&amp;}"
+                name="${name//</\&lt;}"
+                name="${name//>/\&gt;}"
+                desc="${desc//&/\&amp;}"
+                desc="${desc//</\&lt;}"
+                desc="${desc//>/\&gt;}"
+
+                # Format text: "Name (Description)" using Pango markup
+                if [[ -n "$desc" ]]; then
+                    display_text="${name} <span alpha='60%'><i>(${desc})</i></span>"
+                else
+                    display_text="${name}"
                 fi
-            done < "$file"
-            
-            # Escape XML entities natively so the Pango parser does not prematurely terminate strings
-            name="${name//&/&amp;}"
-            name="${name//</&lt;}"
-            desc="${desc//&/&amp;}"
-            desc="${desc//</&lt;}"
-            
-            # Format text: "Name (Description)" using Pango markup
-            if [[ -n "$desc" ]]; then
-                display_text="${name} <span alpha='60%'><i>(${desc})</i></span>"
-            else
-                display_text="${name}"
-            fi
-            
-            # Use printf instead of echo -e to absolutely prevent unintended escape sequence evaluation
-            printf "%s\0icon\x1f%s\x1finfo\x1f%s\n" "$display_text" "$icon" "$file"
+
+                printf '%s\0icon\x1f%s\x1finfo\x1f%s\n' "$display_text" "$icon" "$file"
+            done
         done
         shopt -u nullglob nocaseglob
 
-    elif [[ "$ROFI_RETV" -eq 1 ]]; then
-        # The user hit enter. Extract the hidden file path from ROFI_INFO
-        if [[ -n "$ROFI_INFO" && -f "$ROFI_INFO" ]]; then
-            
-            # Read the file line-by-line natively to find the Exec command
-            exec_cmd=""
+    elif [[ "${ROFI_RETV:-0}" -eq 1 ]]; then
+        # The user hit enter. Extract the desktop file path from ROFI_INFO
+        if [[ -n "${ROFI_INFO:-}" && -f "$ROFI_INFO" ]]; then
+
+            exec_cmd="" work_dir="" terminal=""
+            in_entry=0
             while IFS= read -r line || [[ -n "$line" ]]; do
                 line="${line%$'\r'}"
-                if [[ "$line" == Exec=* ]]; then
+                if [[ "$line" == "[Desktop Entry]" ]]; then
+                    in_entry=1
+                    continue
+                elif [[ "$line" == \[*\] ]]; then
+                    in_entry=0
+                    continue
+                fi
+                (( in_entry )) || continue
+
+                if [[ "$line" == Exec=* && -z "$exec_cmd" ]]; then
                     exec_cmd="${line#Exec=}"
-                    break
+                elif [[ "$line" == Path=* && -z "$work_dir" ]]; then
+                    work_dir="${line#Path=}"
+                elif [[ "$line" == Terminal=* && -z "$terminal" ]]; then
+                    terminal="${line#Terminal=}"
                 fi
             done < "$ROFI_INFO"
-            
-            # Clean standard XDG execution flags natively using parameter expansion globbing
-            exec_cmd="${exec_cmd// %[a-zA-Z]/}"
-            
-            # Execute cleanly and detach entirely from the script lifecycle
-            bash -c "$exec_cmd" >/dev/null 2>&1 &
-            disown
+
+            if [[ -n "$exec_cmd" ]]; then
+                # Preserve escaped literal %% before stripping XDG Exec field codes
+                exec_cmd="${exec_cmd//%%/$'\x01'}"
+                exec_cmd="${exec_cmd//%[fFuUdDnNickvm]/}"
+                exec_cmd="${exec_cmd//$'\x01'/%}"
+
+                if [[ "${terminal,,}" == "true" ]]; then
+                    (
+                        [[ -n "$work_dir" && -d "$work_dir" ]] && cd -- "$work_dir"
+                        exec dusky-run -- rofi-sensible-terminal -e sh -c "$exec_cmd"
+                    ) </dev/null >/dev/null 2>&1 &
+                else
+                    (
+                        [[ -n "$work_dir" && -d "$work_dir" ]] && cd -- "$work_dir"
+                        exec dusky-run -- sh -c "$exec_cmd"
+                    ) </dev/null >/dev/null 2>&1 &
+                fi
+                disown
+            fi
         fi
     fi
     exit 0
@@ -84,54 +143,42 @@ fi
 # Get absolute path to this script so Rofi knows exactly what to call back
 SCRIPT_PATH="$(realpath "$0")"
 
-# Dynamic UI Injection (Leaves config.rasi absolutely pristine)
-# entry { max-history: 200; } enforces a strict FIFO rolling buffer for text inputs
+# Dynamic UI Injection (inherits search/ranking/colors from config.rasi)
 THEME_INJECTION='
-mainbox { 
-    children: [ inputbar, mode-switcher, message, listview ]; 
+mainbox {
+    children: [ inputbar, mode-switcher, message, listview ];
 }
-mode-switcher { 
-    orientation: horizontal; 
-    spacing: 10px; 
-    background-color: transparent; 
+mode-switcher {
+    orientation: horizontal;
+    spacing: 10px;
+    background-color: transparent;
 }
-button { 
-    padding: 8px 12px; 
-    border-radius: 8px; 
-    background-color: @var-input-bg; 
-    text-color: @var-text-def; 
-    cursor: pointer; 
+button {
+    padding: 8px 12px;
+    border-radius: 8px;
+    background-color: @var-input-bg;
+    text-color: @var-text-def;
+    cursor: pointer;
 }
-button selected { 
-    background-color: @var-active-bg; 
-    text-color: @var-text-active; 
+button selected {
+    background-color: @var-active-bg;
+    text-color: @var-text-active;
 }
-listview { 
-    fixed-height: false; 
-}
-entry {
-    max-history: 200;
+listview {
+    fixed-height: false;
 }
 element-text {
     markup: true;
 }
 '
 
-# Execute Rofi entirely natively to allow internal memory to multiply history correctly
-# Removed ALL custom cache overrides so Rofi uses ~/.cache/rofi atomically
-rofi -show combi \
+# Inherit fuzzy matching, fzf-v2 sorting, drun-match-fields, and gio-launch: false from config.rasi
+exec rofi -show combi \
      -modes "drun,combi,Dusky:${SCRIPT_PATH} --rofi-mode" \
      -combi-modes "drun,Dusky" \
-     -combi-hide-mode-prefix true \
+     -combi-hide-mode-prefix \
      -display-drun "󰀻 Apps" \
      -display-combi "󰜉 All" \
      -display-Dusky "󰒓 Dusky" \
-     -drun-match-fields "name,generic,exec,categories,keywords" \
-     -tokenize \
-     -matching fuzzy \
-     -sort \
-     -no-disable-history \
-     -max-history-size 200 \
-     -no-fixed-num-lines \
      -markup \
      -theme-str "$THEME_INJECTION"

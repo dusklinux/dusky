@@ -2,14 +2,14 @@
 # -----------------------------------------------------------------------------
 # DUSKY ROFI SYSTEM MENU
 # Target: rofi 2.x (Wayland) + Hyprland + Arch Linux
-# Dependencies: rofi-wayland, kitty, dusky-run, fd, file, xdg-utils, python3
+# Dependencies: rofi, kitty, dusky-run, fd, file, xdg-utils, python3
 #
 # Conventions:
 #   - All dmenu calls go through menu_select() using -theme-str overrides
 #     (the canonical rofi 2.x theming method) instead of legacy CLI flags.
-#     Global behaviour (fuzzy matching, fzf sorting, single-click accept)
+#     Global behaviour (fuzzy matching, fzf-v2 sorting, single-click accept)
 #     is inherited from ~/.config/rofi/config.rasi and is not re-specified.
-#   - Common flags: -dmenu -i -no-custom -sync -p <prompt>
+#   - Common flags: -dmenu -i -no-show-icons -no-custom -sync -p <prompt>
 #     -window-title <title> -mesg <hint>.
 #   - Every launch is wrapped in dusky-run (systemd scope + OOM policy).
 #   - Terminal holds mirror the Dusky Control Center: interactive TUIs run
@@ -25,7 +25,7 @@ set -uo pipefail
 declare -gr SCRIPTS_DIR="${HOME}/user_scripts"
 declare -gr DUSKY_CENTER_DIR="${SCRIPTS_DIR}/dusky/dusky_center"
 declare -gr TEXT_EDITOR_BIN="${DUSKY_CENTER_DIR}/dusky_text_editor.py"
-declare -gr HYPR_EDIT_DIR="${HOME}/.config/hypr/edit_here"
+declare -gr HYPR_EDIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/edit_here"
 declare -gr SEARCH_DIR="${HOME}/Documents/pensive/linux"
 
 declare -gr TERMINAL="kitty"
@@ -37,7 +37,7 @@ readonly -a EDITOR_CMD
 # Rofi 2.x: size overrides via -theme-str (merged into the active theme).
 declare -gr ROFI_THEME_MAIN='window {width: 28%;} listview {lines: 14;}'
 declare -gr ROFI_THEME_SEARCH='window {width: 80%;} listview {lines: 12;}'
-declare -agr ROFI_BASE_CMD=(rofi -dmenu -i -no-custom -sync)
+declare -agr ROFI_BASE_CMD=(rofi -dmenu -i -no-show-icons -no-custom -sync)
 declare -gr MAIN_HINT="Type to filter - Enter to open - Esc to quit"
 declare -gr SUB_HINT="Type to filter - Enter to run - Esc to go back"
 
@@ -317,7 +317,7 @@ run_rofi_mode() {
     shift 2
 
     require_executable_file "$script" || return 0
-    run_app rofi -show "$mode" -modi "$mode:$script" "$@"
+    run_app rofi -show "$mode" -modes "$mode:$script" "$@"
 }
 
 open_editor() {
@@ -832,7 +832,7 @@ show_tools_menu() {
                 run_app dusky_calculator
                 ;;
             '  Clipboard History')
-                run_app "$SCRIPTS_DIR/rofi/rofi_clipboard.sh"
+                run_rofi_mode "clipboard" "$SCRIPTS_DIR/rofi/rofi_clipboard.sh"
                 ;;
             '  Firefox Tune')
                 run_term_hold "dusky_firefox_opt" python3 "$SCRIPTS_DIR/firefox/optimize_firefox.py"
@@ -896,7 +896,7 @@ route_selection() {
             perform_global_search
             ;;
         '  Apps')
-            run_app rofi -show drun -run-command 'dusky-run -- {cmd}'
+            run_app rofi -show drun
             ;;
         '  Display & Theme')
             show_display_menu
@@ -926,7 +926,7 @@ route_selection() {
             show_help_menu
             ;;
         '  Session Power')
-            run_rofi_mode "power-menu" "$SCRIPTS_DIR/rofi/powermenu.sh" -no-fixed-num-lines -i
+            run_rofi_mode "power-menu" "$SCRIPTS_DIR/rofi/powermenu.sh"
             ;;
         *)
             case "${choice,,}" in
@@ -934,7 +934,7 @@ route_selection() {
                     perform_global_search
                     ;;
                 apps|app|drun)
-                    run_app rofi -show drun -run-command 'dusky-run -- {cmd}'
+                    run_app rofi -show drun
                     ;;
                 display|theme|visuals|visuals-display)
                     show_display_menu
@@ -964,7 +964,7 @@ route_selection() {
                     show_help_menu
                     ;;
                 session|session-power|powermenu|logout)
-                    run_rofi_mode "power-menu" "$SCRIPTS_DIR/rofi/powermenu.sh" -no-fixed-num-lines -i
+                    run_rofi_mode "power-menu" "$SCRIPTS_DIR/rofi/powermenu.sh"
                     ;;
                 *)
                     return 1

@@ -10,16 +10,19 @@
 
 set -euo pipefail
 
-declare SHADER_DIR="$HOME/.config/hypr/shaders"
-declare -r MEMORY_FILE="$HOME/.config/dusky/settings/dusky_shader/rofi_shader_memory"
+declare SHADER_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/shaders"
+declare -r MEMORY_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/dusky/settings/dusky_shader/rofi_shader_memory"
 
 declare -ra ROFI_CMD=(
     rofi
     -dmenu
     -i
+    -no-show-icons
     -no-markup-rows
     -no-custom
     -no-sort
+    -matching normal
+    -matching-negate-char '\x0'
     -theme-str 'window { width: 440px; } listview { lines: 12; }'
 )
 

@@ -22,7 +22,7 @@ readonly SCRIPT_NAME="${0##*/}"
 readonly LOCK_FILE="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/rofi-wallpaper-selector.lock"
 
 readonly WALLPAPER_DIR="$HOME/Pictures/wallpapers"
-readonly SETTINGS_DIR="$HOME/.config/dusky/settings"
+readonly SETTINGS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/dusky/settings"
 readonly FAVORITES_FILE="$SETTINGS_DIR/dusky_theme/wal_fav_list"
 readonly STATE_FILE="$SETTINGS_DIR/dusky_theme/state.conf"
 readonly FAV_STATE_FILE="$SETTINGS_DIR/dusky_theme/current_fav"
@@ -30,14 +30,14 @@ readonly THEME_CTL="${HOME}/user_scripts/theme_matugen/theme_ctl.sh"
 
 readonly THUMB_SIZE=300
 readonly CACHE_VERSION=4
-readonly CACHE_DIR="$HOME/.cache/rofi-wallpaper-thumbs/v${CACHE_VERSION}-${THUMB_SIZE}"
+readonly CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/rofi-wallpaper-thumbs/v${CACHE_VERSION}-${THUMB_SIZE}"
 readonly THUMB_DIR="$CACHE_DIR/thumbs"
 readonly CACHE_FILE="$CACHE_DIR/rofi_input.cache"
 readonly FAVORITES_CACHE_FILE="$CACHE_DIR/rofi_input_fav.cache"
 readonly SOURCE_STATE_FILE="$CACHE_DIR/source.state"
 readonly PLACEHOLDER="$CACHE_DIR/_placeholder.png"
 
-readonly ROFI_THEME="$HOME/.config/rofi/wallpaper.rasi"
+readonly ROFI_THEME="${XDG_CONFIG_HOME:-$HOME/.config}/rofi/wallpaper.rasi"
 readonly LOG_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/rofi-wallpaper-selector"
 readonly LOG_FILE="$LOG_DIR/wallpaper-selector.log"
 
@@ -653,9 +653,6 @@ cache_info_by_index() {
 get_active_wallpaper_filename() {
   local awww_out current_image
 
-  # UWSM Wrap applied
-  # FIX: Read the entire command output stream because `awww query` 
-  # often emits daemon status text on line 1 and the image on line 2+.
   while IFS= read -r awww_out; do
     if [[ $awww_out == *image:* ]]; then
       current_image=${awww_out##*image: }
@@ -665,8 +662,7 @@ get_active_wallpaper_filename() {
       printf '%s\n' "${current_image##*/}"
       return 0
     fi
-  # Fallback to direct awww call just in case UWSM parsing fails
-  done < <(dusky-run -- awww query 2>/dev/null || awww query 2>/dev/null)
+  done < <(awww query 2>/dev/null)
 
   return 1
 }
@@ -823,26 +819,21 @@ show_menu() {
   local -a rofi_cmd
 
   while true; do
-    # Pango-styled, ultra-compact UI header to prevent the layout from feeling crammed.
+    # Pango-styled header inheriting Matugen @var-text-dim from config.rasi textbox.
     if [[ $mode == favorites ]]; then
       prompt="Liked"
-      message="<span size='small' color='#999999'><b>[Enter]</b> Apply   <b>[Alt+H]</b> Fast Apply   <b>[Alt+U]</b> Unlike   <b>[Alt+T]</b> View All   <b>[Alt+Y]</b> Rebuild Cache</span>"
+      message="<span size='small'><b>[Enter]</b> Apply   <b>[Alt+H]</b> Fast Apply   <b>[Alt+U]</b> Unlike   <b>[Alt+T]</b> View All   <b>[Alt+Y]</b> Rebuild Cache</span>"
     else
       prompt="Wallpaper"
-      message="<span size='small' color='#999999'><b>[Enter]</b> Apply   <b>[Alt+H]</b> Fast Apply   <b>[Alt+U]</b> Like/Unlike   <b>[Alt+T]</b> View Liked   <b>[Alt+Y]</b> Rebuild Cache</span>"
+      message="<span size='small'><b>[Enter]</b> Apply   <b>[Alt+H]</b> Fast Apply   <b>[Alt+U]</b> Like/Unlike   <b>[Alt+T]</b> View Liked   <b>[Alt+Y]</b> Rebuild Cache</span>"
     fi
 
-    # UWSM Wrap applied with Custom Keybindings mapping
-    # FIX: -no-fixed-num-lines acts as the primary shrink-wrap enforcer forcing Rofi
-    # to perfectly hug the items instead of drawing 100 empty placeholder lines!
     rofi_cmd=(
-      dusky-run -- rofi
+      rofi
       -dmenu
       -no-custom
       -i
-      -show-icons
       -format i
-      -no-fixed-num-lines
       -p "$prompt"
       -mesg "$message"
       -kb-custom-1 "Alt+u"

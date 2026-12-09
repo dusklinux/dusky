@@ -1,13 +1,13 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # ------------------------------------------------------------------------------
 # 🛡️ ARCH LINUX / HYPRLAND ROFI EMOJI SELECTOR
 # Optimized for: Bash 5+, Wayland (wl-copy), and Custom Rofi Configs
 # ------------------------------------------------------------------------------
 
 # 0. Kill existing instance (Toggle behavior)
-# If you map this to a keybind, pressing it again closes the calc.
+# If you map this to a keybind, pressing it again closes the picker.
 if pgrep -x "rofi" >/dev/null; then
-    pkill rofi
+    pkill -x rofi
     exit 0
 fi
 
@@ -20,27 +20,26 @@ fi
 
 # 2. The Selection Logic
 # We use 'sed' to strip the script header and feed the DATA section to rofi.
-# -theme: Points to your specific config.rasi
-# -no-show-icons: Critical fix. Prevents Rofi from looking for an icon named "😀" in Papirus.
-# -font: Prioritizes Color Emoji font so glyphs render correctly, falls back to your nerd font.
-selected_emoji=$(sed '1,/^# # DATA # #$/d' "$0" | \
+# -no-show-icons: Prevents Rofi from looking for an icon named "😀" in Papirus.
+# -font: Primary Nerd Font with Noto Color Emoji fallback at a single Pango size.
+selected_line=$(sed '1,/^# # DATA # #$/d' "$0" | \
     rofi \
     -dmenu \
     -i \
-    -theme ~/.config/rofi/config.rasi \
+    -no-custom \
     -no-show-icons \
-    -font "Noto Color Emoji 11, JetBrainsMono Nerd Font 11" \
+    -font "JetBrainsMono Nerd Font, Noto Color Emoji 11" \
     -p "🫠 Emoji" \
-    -kb-custom-1 "Alt+c" \
-    -mesg "<i>Hit Enter to copy</i>" \
-    | awk '{print $1}')
+    -mesg "<i>Hit Enter to copy</i>")
+
+selected_emoji="${selected_line%%[$'\t' ]*}"
 
 # 3. Clipboard Operation
 # Only run if the user actually selected something (variable is not empty)
-if [ -n "$selected_emoji" ]; then
-    # -n prevents a newline character being copied (annoying in chat apps)
-    echo -n "$selected_emoji" | wl-copy
-    
+if [[ -n "$selected_emoji" ]]; then
+    # printf '%s' prevents a trailing newline and avoids echo flag mangling
+    printf '%s' "$selected_emoji" | wl-copy
+
     # Optional: Send a notification confirmation
     notify-send "Copied" "$selected_emoji copied to clipboard" -t 1000
 fi

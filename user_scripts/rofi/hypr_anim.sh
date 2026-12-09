@@ -23,7 +23,7 @@ readonly ICON_DIR="󰹹"
 readonly ICON_BACK=""
 readonly ICON_ERROR=""
 readonly ICON_DISABLE=""
-readonly ROFI_THEME='window { width: 380px; }'
+readonly ROFI_THEME='window { width: 380px; } element-icon { enabled: false; }'
 
 # -----------------------------------------------------------------------------
 # HELPER FUNCTIONS
@@ -279,7 +279,7 @@ if [[ "$selection" == DIR:* ]]; then
     printf '\0theme\x1f%s\n' "$ROFI_THEME"
     printf '\0message\x1fSelect a configuration to apply instantly\n'
 
-    printf '<span weight="bold">⬅ Back</span>\0icon\x1f%s\x1finfo\x1fBACK\n' "$ICON_BACK"
+    printf 'Back\0display\x1f<span weight="bold">%s  Back</span>\x1finfo\x1fBACK\n' "$ICON_BACK"
 
     shopt -s nullglob
     files=()
@@ -289,7 +289,7 @@ if [[ "$selection" == DIR:* ]]; then
     shopt -u nullglob
 
     if [[ ${#files[@]} -eq 0 ]]; then
-        printf '%s\0icon\x1f%s\x1fnonselectable\x1ftrue\n' "No animation presets found" "$ICON_ERROR"
+        printf 'No animation presets found\0display\x1f%s  No animation presets found\x1fnonselectable\x1ftrue\n' "$ICON_ERROR"
         exit 0
     fi
 
@@ -299,11 +299,11 @@ if [[ "$selection" == DIR:* ]]; then
         escaped_name=$(escape_markup "$filename")
 
         if [[ "$file" -ef "$current_anim" && "$target_orient" == "$current_orient" ]]; then
-            printf "<span weight='bold'>%s</span> <span size='small' style='italic'>(Active)</span>\0icon\x1f%s\x1finfo\x1fFILE:%s:%s\n" \
-                "$escaped_name" "$ICON_ACTIVE" "$target_orient" "$file"
+            printf "%s\0display\x1f%s  <span weight='bold'>%s</span> <span size='small' style='italic'>(Active)</span>\x1finfo\x1fFILE:%s:%s\n" \
+                "$filename" "$ICON_ACTIVE" "$escaped_name" "$target_orient" "$file"
         else
-            printf '%s\0icon\x1f%s\x1finfo\x1fFILE:%s:%s\n' \
-                "$escaped_name" "$ICON_FILE" "$target_orient" "$file"
+            printf '%s\0display\x1f%s  %s\x1finfo\x1fFILE:%s:%s\n' \
+                "$filename" "$ICON_FILE" "$escaped_name" "$target_orient" "$file"
         fi
     done
     exit 0
@@ -320,22 +320,22 @@ if [[ -z "$selection" || "$selection" == "BACK" ]]; then
     # Check for disable.lua and list it as the first option if it exists
     if [[ -f "$ANIM_DIR/disable.lua" ]]; then
         if [[ "$current_anim" -ef "$ANIM_DIR/disable.lua" ]]; then
-            printf '<span weight="bold">Disable Animations</span> <span size="small" style="italic">(Active)</span>\0icon\x1f%s\x1finfo\x1fFILE:disabled:%s/disable.lua\n' "$ICON_ACTIVE" "$ANIM_DIR"
+            printf 'Disable Animations\0display\x1f%s  <span weight="bold">Disable Animations</span> <span size="small" style="italic">(Active)</span>\x1finfo\x1fFILE:disabled:%s/disable.lua\n' "$ICON_ACTIVE" "$ANIM_DIR"
         else
-            printf 'Disable Animations\0icon\x1f%s\x1finfo\x1fFILE:disabled:%s/disable.lua\n' "$ICON_DISABLE" "$ANIM_DIR"
+            printf 'Disable Animations\0display\x1f%s  Disable Animations\x1finfo\x1fFILE:disabled:%s/disable.lua\n' "$ICON_DISABLE" "$ANIM_DIR"
         fi
     fi
 
     if [[ "$current_orient" == "horizontal" && -f "$current_anim" && ! "$current_anim" -ef "$ANIM_DIR/disable.lua" ]]; then
-        printf '<span weight="bold">Horizontal Animations</span> <span size="small" style="italic">(Active)</span>\0icon\x1f%s\x1finfo\x1fDIR:horizontal\n' "$ICON_ACTIVE"
+        printf 'Horizontal Animations\0display\x1f%s  <span weight="bold">Horizontal Animations</span> <span size="small" style="italic">(Active)</span>\x1finfo\x1fDIR:horizontal\n' "$ICON_ACTIVE"
     else
-        printf 'Horizontal Animations\0icon\x1f%s\x1finfo\x1fDIR:horizontal\n' "$ICON_DIR"
+        printf 'Horizontal Animations\0display\x1f%s  Horizontal Animations\x1finfo\x1fDIR:horizontal\n' "$ICON_DIR"
     fi
 
     if [[ "$current_orient" == "vertical" && -f "$current_anim" && ! "$current_anim" -ef "$ANIM_DIR/disable.lua" ]]; then
-        printf '<span weight="bold">Vertical Animations</span> <span size="small" style="italic">(Active)</span>\0icon\x1f%s\x1finfo\x1fDIR:vertical\n' "$ICON_ACTIVE"
+        printf 'Vertical Animations\0display\x1f%s  <span weight="bold">Vertical Animations</span> <span size="small" style="italic">(Active)</span>\x1finfo\x1fDIR:vertical\n' "$ICON_ACTIVE"
     else
-        printf 'Vertical Animations\0icon\x1f%s\x1finfo\x1fDIR:vertical\n' "$ICON_DIR"
+        printf 'Vertical Animations\0display\x1f%s  Vertical Animations\x1finfo\x1fDIR:vertical\n' "$ICON_DIR"
     fi
 
     exit 0
