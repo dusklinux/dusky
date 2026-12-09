@@ -1856,8 +1856,6 @@ cmd_batch_pin() {
         return 1
     fi
 
-    (( pinned || unpinned )) &&
-        notify 'Pins updated' "＋$pinned  −$unpinned"
     return 0
 }
 
