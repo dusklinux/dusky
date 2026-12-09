@@ -180,11 +180,7 @@ declare -a ROFI_CMD=(
     rofi -dmenu -i -no-show-icons -no-custom
     -theme-str '
         window {
-            location: northeast;
-            anchor: northeast;
             width: 520px;
-            x-offset: -20px;
-            y-offset: 20px;
             padding: 24px;
             border-radius: 20px;
         }
@@ -233,11 +229,7 @@ declare -a ROFI_SUB=(
     rofi -dmenu -i -no-show-icons -no-custom
     -theme-str '
         window { 
-            location: northeast;
-            anchor: northeast;
             width: 380px; 
-            x-offset: -20px;
-            y-offset: 20px;
             padding: 20px; 
             border-radius: 20px; 
         }
@@ -278,7 +270,7 @@ declare -a ROFI_SUB=(
 )
 
 # Prompt layout strictly for text-entry duration/label fields.
-PROMPT_STYLE='window { location: northeast; anchor: northeast; width: 340px; x-offset: -20px; y-offset: 20px; padding: 20px; border-radius: 20px; } mainbox { children: [ inputbar ]; } inputbar { padding: 12px 18px; border-radius: 99px; spacing: 12px; children: [ prompt, entry ]; } prompt { vertical-align: 0.5; font: "JetBrainsMono Nerd Font Bold 12"; } entry { vertical-align: 0.5; placeholder: "Enter duration..."; } listview { lines: 0; }'
+PROMPT_STYLE='window { width: 340px; padding: 20px; border-radius: 20px; } mainbox { children: [ inputbar ]; } inputbar { padding: 12px 18px; border-radius: 99px; spacing: 12px; children: [ prompt, entry ]; } prompt { vertical-align: 0.5; font: "JetBrainsMono Nerd Font Bold 12"; } entry { vertical-align: 0.5; placeholder: "Enter duration..."; } listview { lines: 0; }'
 declare -a ROFI_PROMPT=(rofi -dmenu -i -no-show-icons -theme-str "$PROMPT_STYLE")
 
 # Flow is vertical by default (so 0..5 in Col 1, and 6..11 in Col 2)
