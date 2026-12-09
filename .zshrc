@@ -33,23 +33,24 @@ zstyle ':completion:*:descriptions' format '%B%F{yellow}%d%f%b'
 zstyle ':completion:*' group-name ''
 zstyle ':completion:*' matcher-list 'm:{a-zA-Z}={A-Za-z}' 'r:|=*' 'l:|=* r:|=*'
 
-local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
-[[ -d "$cache_dir" ]] || mkdir -p "$cache_dir"
-zstyle ':completion:*' use-cache on
-zstyle ':completion:*' cache-path "$cache_dir/zcompcache"
+() {
+  local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
+  [[ -d "$cache_dir" ]] || mkdir -p "$cache_dir"
+  zstyle ':completion:*' use-cache on
+  zstyle ':completion:*' cache-path "$cache_dir/zcompcache"
 
-# 2. Optimized initialization: Regenerate compdump cache once every 24 hours
-autoload -Uz compinit
-local zcompdump="${ZDOTDIR:-$HOME}/.zcompdump"
-local dump_cache=($zcompdump(#qN.mh-24))
+  # 2. Optimized initialization: Regenerate compdump cache once every 24 hours
+  autoload -Uz compinit
+  local zcompdump="${ZDOTDIR:-$HOME}/.zcompdump"
+  local -a dump_cache=($zcompdump(#qN.mh-24))
 
-if (( ${#dump_cache} )); then
-  compinit -C
-else
-  compinit
-  touch "$zcompdump"
-fi
-unset cache_dir zcompdump dump_cache
+  if (( ${#dump_cache} )); then
+    compinit -C
+  else
+    compinit
+    touch "$zcompdump"
+  fi
+}
 
 # -----------------------------------------------------------------------------
 # [1] ENVIRONMENT VARIABLES & PATH
@@ -166,7 +167,7 @@ alias grep='grep --color=auto'
 alias dusky_replace='python3 ~/user_scripts/tools/sed/dusky_replace.py'
 
 # System & Development Scripts
-alias tui='python ~/user_scripts/dusky_tui/python/main/main.py'
+alias tui='python3 ~/user_scripts/dusky_tui/python/main/main.py'
 alias sendlogs="$HOME/user_scripts/arch_setup_scripts/send_logs.sh --auto"
 alias update_dusky="$HOME/user_scripts/update_dusky/python/update_dusky_supervisor.py"
 alias sysup="$HOME/user_scripts/update_dusky/sysup/sysup.sh"  # packages + Dusky, optional AI agent (see sysup/README.md)
@@ -234,56 +235,78 @@ mkcd() {
 # -----------------------------------------------------------------------------
 # Array-based sourcing loop. 
 # To add a new module, simply place the file in ~/.config/zshrc/ and add its name to this list.
-local conf_dir="$HOME/.config/zshrc"
-local -a my_modules=(
-    batstat git kvm lmstudio logs logs_old mon_info
-    pkg pkg_search res_mon vfio waydroid win11 wthr cmd_atlas
-    sshfile scripts neovim_delta core gemini stt_dusky session
-    ai_bridge
-)
-
-for mod in "${my_modules[@]}"; do
-    [[ -f "$conf_dir/$mod" ]] && source "$conf_dir/$mod"
-done
-
-unset conf_dir my_modules mod
+() {
+  local conf_dir="${XDG_CONFIG_HOME:-$HOME/.config}/zshrc"
+  local -a my_modules=(
+      batstat git kvm lmstudio logs logs_old mon_info
+      pkg pkg_search res_mon vfio waydroid win11 wthr cmd_atlas
+      sshfile scripts neovim_delta core gemini stt_dusky session
+      ai_bridge
+  )
+  local mod
+  for mod in "${my_modules[@]}"; do
+      [[ -f "$conf_dir/$mod" ]] && source "$conf_dir/$mod"
+  done
+}
 
 # -----------------------------------------------------------------------------
 # [7] PROMPT & TOOL INITIALIZATION
 # -----------------------------------------------------------------------------
 # Self-Healing Caches: Checks if binaries were updated and regenerates config.
 
-# --- Starship Prompt ---
-_starship_cache="$HOME/.starship-init.zsh"
-_starship_bin="$(command -v starship)"
-if [[ -n "$_starship_bin" ]]; then
-  if [[ ! -f "$_starship_cache" || "$_starship_bin" -nt "$_starship_cache" || "$HOME/.config/starship.toml" -nt "$_starship_cache" ]]; then
-    "$_starship_bin" init zsh --print-full-init >! "$_starship_cache"
-  fi
-  source "$_starship_cache"
-fi
+() {
+  local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/zsh"
+  local config_dir="${XDG_CONFIG_HOME:-$HOME/.config}"
+  [[ -d "$cache_dir" ]] || mkdir -p "$cache_dir"
 
-# --- Fuzzy Finder (fzf) ---
-_fzf_cache="$HOME/.fzf-init.zsh"
-_fzf_bin="$(command -v fzf)"
-if [[ -n "$_fzf_bin" ]]; then
-  if "$_fzf_bin" --zsh >/dev/null 2>&1; then
-    if [[ ! -f "$_fzf_cache" || "$_fzf_bin" -nt "$_fzf_cache" ]]; then
-      "$_fzf_bin" --zsh >! "$_fzf_cache"
+  # --- Starship Prompt ---
+  local starship_cache="$cache_dir/starship-init.zsh"
+  local starship_bin="$(command -v starship)"
+  local starship_cfg="$config_dir/starship.toml"
+  local tmp_file
+  if [[ -n "$starship_bin" ]]; then
+    if [[ ! -f "$starship_cache" || "$starship_bin" -nt "$starship_cache" || "$starship_cfg" -nt "$starship_cache" ]]; then
+      tmp_file="$starship_cache.$$.$RANDOM"
+      if "$starship_bin" init zsh --print-full-init >! "$tmp_file"; then
+        command mv -f -- "$tmp_file" "$starship_cache"
+      else
+        command rm -f -- "$tmp_file"
+      fi
     fi
-    source "$_fzf_cache"
+    [[ -f "$starship_cache" ]] && source "$starship_cache"
   fi
-fi
+
+  # --- Fuzzy Finder (fzf 0.75.x) ---
+  local fzf_cache="$cache_dir/fzf-init.zsh"
+  local fzf_bin="$(command -v fzf)"
+  if [[ -n "$fzf_bin" ]]; then
+    if [[ ! -f "$fzf_cache" || "$fzf_bin" -nt "$fzf_cache" ]]; then
+      tmp_file="$fzf_cache.$$.$RANDOM"
+      if "$fzf_bin" --zsh >! "$tmp_file"; then
+        command mv -f -- "$tmp_file" "$fzf_cache"
+      else
+        command rm -f -- "$tmp_file"
+      fi
+    fi
+    [[ -f "$fzf_cache" ]] && source "$fzf_cache"
+  fi
+}
 
 # --- Matugen Dynamic FZF Color Integration ---
 _dusky_load_matugen_fzf() {
-  local theme_file="$HOME/.config/matugen/generated/dusky_tui.json"
+  emulate -L zsh
+  local theme_file="${XDG_CONFIG_HOME:-$HOME/.config}/matugen/generated/dusky_tui.json"
   local bg="#1d100a" fg="#f8ddd2" accent="#ffb694" error="#ffb4ab" warning="#efbc94" success="#f0be79" muted="#55433b"
-  if [[ -f "$theme_file" ]]; then
-    typeset -A theme
-    while read -r key val; do
-      theme[$key]="$val"
-    done < <(grep -E '"(bg|fg|accent|error|warning|success|muted)"' "$theme_file" 2>/dev/null | sed -E 's/.*"([^"]+)": *"([^"]+)".*/\1 \2/')
+  if [[ -f "$theme_file" && -r "$theme_file" ]]; then
+    local rest MATCH MBEGIN MEND
+    local -a match mbegin mend
+    local -A theme=()
+    local pat='"((bg|fg|accent|error|warning|success|muted))"[[:space:]]*:[[:space:]]*"(#[0-9A-Fa-f]{6})"'
+    IFS= read -r -d '' rest < "$theme_file" || :
+    while [[ $rest =~ $pat ]]; do
+      theme[$match[1]]=$match[3]
+      rest=${rest[MEND+1,-1]}
+    done
     bg="${theme[bg]:-$bg}"
     fg="${theme[fg]:-$fg}"
     accent="${theme[accent]:-$accent}"
@@ -297,12 +320,8 @@ _dusky_load_matugen_fzf() {
 }
 _dusky_load_matugen_fzf
 
-
 # --- Zoxide: load after its fzf theme is available ---
-[[ -f "$HOME/.config/zshrc/zoxide" ]] && source "$HOME/.config/zshrc/zoxide"
-
-# Cleanup
-unset _starship_cache _starship_bin _fzf_cache _fzf_bin
+[[ -f "${XDG_CONFIG_HOME:-$HOME/.config}/zshrc/zoxide" ]] && source "${XDG_CONFIG_HOME:-$HOME/.config}/zshrc/zoxide"
 
 # -----------------------------------------------------------------------------
 # [8] PLUGINS (Execution Order Critical)
@@ -325,7 +344,7 @@ fi
 # [9] TTY AUTO-LOGIN (Hyprland)
 # -----------------------------------------------------------------------------
 # Native variable check avoids expensive $(tty) subshells
-if [[ -z "$DISPLAY" && -z "$WAYLAND_DISPLAY" && "$TTY" == "/dev/tty1" ]]; then
+if [[ -z "$WAYLAND_DISPLAY" && "$TTY" == "/dev/tty1" ]]; then
   # Preserve startup diagnostics in the journal instead of painting tty1.
   exec systemd-cat --identifier=hyprland-session --stderr-priority=err start-hyprland
 fi
@@ -340,12 +359,15 @@ if [[ -f "$HOME/.zshrc.local" ]]; then
   source "$HOME/.zshrc.local"
 fi
 
-if [[ -d "$HOME/.config/zshrc/custom" ]]; then
-  for _user_mod in "$HOME/.config/zshrc/custom"/*.zsh(N); do
-    [[ -r "$_user_mod" ]] && source "$_user_mod"
-  done
-  unset _user_mod
-fi
+() {
+  local custom_dir="${XDG_CONFIG_HOME:-$HOME/.config}/zshrc/custom"
+  local user_mod
+  if [[ -d "$custom_dir" ]]; then
+    for user_mod in "$custom_dir"/*.zsh(N); do
+      [[ -r "$user_mod" ]] && source "$user_mod"
+    done
+  fi
+}
 
 # =============================================================================
 # End of ~/.zshrc
