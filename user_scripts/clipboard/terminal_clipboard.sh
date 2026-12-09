@@ -1,23 +1,26 @@
 #!/usr/bin/env bash
 #==============================================================================
-# FZF CLIPBOARD MANAGER — v4.2            (Wayland / Hyprland)
+# FZF CLIPBOARD MANAGER — v4.3            (Wayland / Hyprland)
 #==============================================================================
 # HARD target stack. No legacy fallbacks, no shims, no X11, no version probes
 # for anything older than the following:
 #
 #   Arch Linux rolling · kernel 7.3+ · systemd 262+
-#   bash      5.3+     (SRANDOM, ${var@Q}, printf -v, {fd} auto-alloc, nameref,
-#                       globskipdots, assoc arrays, ${var@U}, wait -p)
-#   fzf       0.74.4+  (transform / bg-transform, reload-sync, change-query,
-#                       change-preview[-label], change-header, --id-nth,
-#                       --track, --scheme=history, wrap-word, disable-search,
+#   bash      5.3+     (SRANDOM, printf -v, {fd} auto-alloc, globskipdots,
+#                       assoc arrays, wait -p)
+#   fzf       0.75.0+  (transform / bg-transform / bg-cancel, reload-sync,
+#                       change-query, change-preview[-label], change-header,
+#                       --id-nth, --track,
+#                       --scheme=history, --raw / toggle-raw / --gutter-raw,
+#                       wrap-word, --preview-wrap-sign, --no-input,
 #                       FZF_PROMPT / FZF_PREVIEW_LABEL / FZF_INPUT_STATE)
 #   cliphist  0.7+     (-preview-width / CLIPHIST_PREVIEW_WIDTH, multi-line
 #                       stdin for `delete`)
-#   wl-clipboard latest · Hyprland latest · coreutils 9.x · util-linux (flock)
-#   file · gawk 5.4+ · bat · chafa 1.18+ · kitten (kitty 0.49+) · b2sum
+#   wl-clipboard 2.3+ · wl-clip-persist 0.5+ · Hyprland latest · coreutils 9.x
+#   util-linux (flock) · file · gawk 5.4+ · perl · bat · chafa 1.18+
+#   kitten (kitty 0.49+) · b2sum
 #
-# Invocation interface (drop-in superset of v3.0 — every old mode preserved):
+# Invocation interface:
 #   <no args>           interactive menu
 #   --list              emit the fzf item stream
 #   --preview T ID      render the preview pane
@@ -55,7 +58,7 @@ export LC_ALL=C.UTF-8
 #==============================================================================
 # CONSTANTS / PATHS
 #==============================================================================
-readonly VERSION='4.2'
+readonly VERSION='4.3'
 
 readonly XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 readonly XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
@@ -65,7 +68,6 @@ readonly SETTINGS_DIR="$XDG_CONFIG_HOME/dusky/settings"
 readonly USER_STATE_FILE="$SETTINGS_DIR/clipboard_state"
 readonly STATE_LOCK_FILE="$SETTINGS_DIR/.clipboard_state.lock"
 readonly BACKEND_LOCK_FILE="$SETTINGS_DIR/.clipboard_backend.lock"
-readonly PERSIST_STATE_FILE="$SETTINGS_DIR/clipboard_persistance"
 readonly DB_ENV_FILE="$SETTINGS_DIR/cliphist_db_env"
 readonly PINS_DIR="$XDG_DATA_HOME/rofi-cliphist/pins"
 
@@ -91,14 +93,16 @@ readonly ICON_BIN='󰏖'
 
 # cliphist truncates `list` previews to -preview-width characters (default 100)
 # BEFORE we ever see them, so the search index can never be wider than this
-# number no matter what we do downstream. v3.0 indexed 100 chars while claiming
-# 4096. Raise it deliberately and keep the display truncation identical so the
-# two can never drift apart again.
+# number no matter what we do downstream. Keep list truncation aligned with it.
 readonly CLIP_PREVIEW_WIDTH=480
 readonly LIST_TRUNC=480
 readonly PREVIEW_TEXT_LIMIT=50000
 readonly CACHE_TTL_MIN=1440
-readonly WIPE_ARM_SECONDS=5
+
+_wipe_sec="${CLIPFZF_WIPE_ARM_SECONDS:-5}"
+[[ $_wipe_sec == +([0-9]) && $((10#$_wipe_sec)) -gt 0 ]] || _wipe_sec=5
+readonly WIPE_ARM_SECONDS="$((10#$_wipe_sec))"
+unset -v _wipe_sec
 
 readonly MARK_VIM='🅝'
 readonly MARK_SEARCH='󰍉'
@@ -107,7 +111,7 @@ readonly LABEL_HELP=' 󰌵 Help '
 readonly PROMPT_NORMAL='  '
 readonly PROMPT_VIM=" $MARK_VIM q:quit /:search > "
 readonly PROMPT_SEARCH=" $MARK_SEARCH > "
-readonly HEADER_WIPE=' 󰀦  Alt-W again within 5s to WIPE THE ENTIRE HISTORY '
+readonly HEADER_WIPE=" 󰀦  Alt-W again within ${WIPE_ARM_SECONDS}s to WIPE THE ENTIRE HISTORY "
 
 # Keys owned by vim normal mode. Declared in exactly ONE place so the
 # bind / unbind / rebind sets can never drift out of sync.
@@ -117,12 +121,8 @@ SELF=$(realpath -e -- "${BASH_SOURCE[0]}") || { printf 'cannot resolve self\n' >
 readonly SELF
 readonly SCRIPT_NAME="${SELF##*/}"
 
-# fzf runs preview/execute/transform commands through `$SHELL -c`, which is NOT
-# guaranteed to be bash. v3.0 embedded "${SELF@Q}" — *bash* quoting, which emits
-# $'...' for exotic paths (dash/fish cannot parse that) and can emit a ']' that
-# terminates fzf's own bracket-delimited action argument. Exporting the path and
-# referencing it as a plain "$VAR" makes every binding string pure 7-bit ASCII
-# with zero metacharacters, and is correct in every POSIX-ish shell.
+# Export the resolved path and reference it as a plain "$VAR" so every fzf
+# binding string stays pure 7-bit ASCII with zero action-argument metacharacters.
 export CLIPFZF_SELF="$SELF"
 # Expanded by fzf's child Bash, not while building the binding.
 # shellcheck disable=SC2016
@@ -132,6 +132,7 @@ declare -a _TMPFILES=()
 declare -A STATE=()
 declare -A _UPDATES=()
 _STATE_FD=''
+_BACKEND_LOCK_FD=''
 readonly SCRIPT_PID="$BASHPID"
 SESSION_OWNED=0
 
@@ -164,8 +165,64 @@ have() { command -v -- "$1" &>/dev/null; }              # builtin: zero forks
 log_err() { printf '\e[31m[ERROR]\e[0m %s\n' "$*" >&2; }
 is_uint() { [[ ${1:-} == +([0-9]) ]]; }                 # extglob, no regex engine
 is_pin_hash() { [[ ${1:-} == +([[:xdigit:]]) && ${#1} -eq 16 ]]; }
-is_kitty() { [[ -n ${KITTY_PID:-}${KITTY_WINDOW_ID:-} || ${TERM:-} == *kitty* ]]; }
 kitty_purge() { printf '\033_Ga=d,d=A\033\134'; }
+
+# Query-free Linux Wayland terminal family detection via env markers and /proc.
+# Sets $REPLY to the detected family or ''.
+detect_terminal_family() {
+    local term="${TERM:-}" tprog="${TERM_PROGRAM:-}"
+    local family='' comm stat pid depth=0
+
+    if   [[ -n ${KITTY_WINDOW_ID:-}${KITTY_PID:-} || $term == *kitty* ]]; then family=kitty
+    elif [[ $tprog == ghostty || -n ${GHOSTTY_RESOURCES_DIR:-}${GHOSTTY_BIN_DIR:-} \
+            || $term == *ghostty* ]];                                     then family=ghostty
+    elif [[ $tprog == WezTerm || -n ${WEZTERM_PANE:-}${WEZTERM_EXECUTABLE:-} ]]; then family=wezterm
+    elif [[ $term == foot* || $tprog == foot ]];                          then family=foot
+    elif [[ -n ${KONSOLE_VERSION:-}${KONSOLE_DBUS_SESSION:-} ]];          then family=konsole
+    elif [[ -n ${ALACRITTY_WINDOW_ID:-}${ALACRITTY_SOCKET:-} || $term == alacritty* ]]; then family=alacritty
+    elif [[ ${TERMINAL_NAME:-} == contour || -n ${CONTOUR_VERSION:-} ]];  then family=contour
+    elif [[ $tprog == vscode ]];                                          then family=vscode
+    elif [[ $term == *sixel* || $term == mlterm* || $term == yaft* ]];    then family=sixelterm
+    fi
+
+    if [[ -z $family ]]; then
+        pid="$PPID"
+        while is_uint "$pid" && (( pid > 1 && depth++ < 12 )); do
+            [[ -r /proc/$pid/comm ]] || break
+            IFS= read -r comm < "/proc/$pid/comm" || break
+            case $comm in
+                kitty)               family=kitty ;;
+                ghostty)             family=ghostty ;;
+                wezterm-gui|wezterm) family=wezterm ;;
+                foot|footclient)     family=foot ;;
+                konsole)             family=konsole ;;
+                alacritty)           family=alacritty ;;
+                contour)             family=contour ;;
+                mlterm|yaft)         family=sixelterm ;;
+            esac
+            [[ -n $family ]] && break
+            [[ -r /proc/$pid/stat ]] || break
+            IFS= read -r stat < "/proc/$pid/stat" || break
+            stat="${stat##*) }"; stat="${stat#* }"; stat="${stat%% *}"
+            is_uint "$stat" || break
+            pid="$stat"
+        done
+    fi
+
+    REPLY="$family"
+    return 0
+}
+
+uses_kitty_graphics() {
+    case ${CLIPFZF_IMAGE_BACKEND:-auto} in
+        icat|kitty-icat|placeholder|icat-placeholder|kitty|kitty-chafa) return 0 ;;
+        auto)
+            detect_terminal_family
+            [[ $REPLY == kitty || $REPLY == ghostty ]]
+            return ;;
+        *) return 1 ;;
+    esac
+}
 
 notify() {
     local title="$1" msg="${2:-}" urgency="${3:-normal}"
@@ -181,16 +238,13 @@ die() { notify "$1" "${2:-}" critical; exit 1; }
 #==============================================================================
 # SESSION / TEMP LIFECYCLE
 #==============================================================================
-# Every interactive run owns "$CACHE_DIR/session.<pid>" and exports it to all
-# children through CLIPFZF_SESSION. Nothing session scoped is written to a
+# Every interactive run owns "$CACHE_DIR/session.<pid>.<rand>" and exports it to
+# all children through CLIPFZF_SESSION. Nothing session scoped is written to a
 # shared path, so concurrent invocations cannot clobber each other.
 SESSION_DIR="${CLIPFZF_SESSION:-}"
 
 ensure_private_dir() {
     [[ -d $1 && ! -L $1 && -O $1 ]] && return 0
-    # Refuse to touch anything that exists but is not a private directory we
-    # own (symlink / foreign-owned dir / regular file) — closes the classic
-    # /tmp style symlink redirection attack even in $XDG_RUNTIME_DIR.
     [[ -e $1 || -L $1 ]] && return 1
     mkdir -p -- "$1" 2>/dev/null || return 1
     [[ -d $1 && ! -L $1 && -O $1 ]]
@@ -206,10 +260,8 @@ if [[ -n $SESSION_DIR ]]; then
 fi
 
 # new_tmp DIR TAG  ->  $REPLY
-# Fork-free replacement for mktemp: `set -C` makes the redirection use
-# O_EXCL|O_CREAT, SRANDOM supplies 32 bits of kernel CSPRNG entropy, and umask
-# 077 fixes the mode. Saves one exec + one subshell per temp file, which used
-# to happen on *every* preview render.
+# Fork-free replacement for mktemp: `set -C` uses O_EXCL|O_CREAT, SRANDOM
+# supplies 32 bits of kernel CSPRNG entropy, and umask 077 fixes the mode.
 new_tmp() {
     local dir="$1" tag="$2" i
     ensure_private_dir "$dir" || return 1
@@ -252,7 +304,7 @@ cleanup() {
     done
 
     if (( SESSION_OWNED )); then
-        is_kitty && kitty_purge
+        uses_kitty_graphics && kitty_purge
         [[ -n $SESSION_DIR && -d $SESSION_DIR ]] &&
             rm -rf -- "$SESSION_DIR" 2>/dev/null
     fi
@@ -272,9 +324,6 @@ trap '' HUP          # a closing ephemeral terminal must not kill a mid-write
 #   readers : lock-free. `mv -f` (rename(2)) is atomic within a directory, so a
 #             reader either sees the whole old file or the whole new file.
 #   writers : MUST hold an exclusive flock for the *entire* read-modify-write.
-#             v3.0 read outside the lock and only wrote inside it, which is a
-#             textbook lost-update race: two concurrent bg-transform callbacks
-#             could each read 45%, each compute 40%, and one write is dropped.
 #==============================================================================
 state_lock() {
     [[ -n $_STATE_FD ]] && return 0
@@ -294,8 +343,7 @@ state_unlock() {
 }
 
 # Populate STATE[] from defaults + file, validating every value. The settings
-# file is parsed, never sourced: a hostile or corrupted file can therefore not
-# execute code, and unknown keys are dropped instead of being resurrected.
+# file is parsed, never sourced.
 state_load() {
     local key line val
     for key in "${!STATE_DEFAULTS[@]}"; do STATE["$key"]="${STATE_DEFAULTS[$key]}"; done
@@ -340,10 +388,8 @@ state_load() {
     return 0
 }
 
-# Stage KEY VALUE pairs. Values are whitelisted rather than blacklisted: only
-# bytes that can appear in a layout string, a boolean or an integer survive, so
-# nothing can break the KEY="value" grammar or be re-interpreted if the user
-# sources the settings file from their own shell.
+# Stage KEY VALUE pairs. Values are whitelisted so nothing can break the
+# KEY="value" grammar.
 state_stage() {
     local v
     while (( $# >= 2 )); do
@@ -369,9 +415,6 @@ state_flush() {
                 if [[ $line =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
                     key="${BASH_REMATCH[1]}"
                     if [[ -v _UPDATES[$key] ]]; then
-                        # Collapse duplicate definitions of an updated key.
-                        # v3.0 left the 2nd copy behind, and since the last
-                        # assignment wins on reload the update was reverted.
                         [[ -v seen[$key] ]] && continue
                         seen["$key"]=1
                         printf '%s="%s"\n' "$key" "${_UPDATES[$key]}"
@@ -434,7 +477,6 @@ seed_state_file() {
     # created between our -e test and now.
     local rc=0
     if ! ln -- "$tmp" "$USER_STATE_FILE" 2>/dev/null; then
-        # Another process creating the state file is a successful outcome.
         [[ -f $USER_STATE_FILE && ! -L $USER_STATE_FILE ]] || rc=1
     fi
     remove_tmpfile "$tmp"
@@ -468,20 +510,29 @@ init_backend_env() {
     export CLIPHIST_PREVIEW_WIDTH="$CLIP_PREVIEW_WIDTH"
 }
 
+backend_mode_label() {
+    if [[ $CLIPHIST_DB_PATH == "${XDG_RUNTIME_DIR:-/run/user/$UID}/cliphist.db" ]]; then
+        REPLY=RAM
+    else
+        REPLY=DISK
+    fi
+}
+
 # Resolve the backend while holding the switcher's shared lock, and retain it
 # until the complete operation finishes. The interactive picker holds no lock
 # while waiting for input, so storage can still be switched while it is open.
 cmd_backend_path() { printf '%s\n' "$CLIPHIST_DB_PATH"; }
 
 backend_command() {
-    local backend_fd rc=0 lock_mode=--shared
+    local rc=0 lock_mode=--shared
     ensure_private_dir "$SETTINGS_DIR" || return 1
-    exec {backend_fd}<>"$BACKEND_LOCK_FILE" || return 1
-    # A wipe can replace the database. It must not interleave with
-    # readers between validating a selected row and decoding that row.
+    exec {_BACKEND_LOCK_FD}<>"$BACKEND_LOCK_FILE" || { _BACKEND_LOCK_FD=''; return 1; }
+    # A wipe replaces the database. It must not interleave with readers between
+    # validating a selected row and decoding that row.
     [[ $1 != cmd_wipe ]] || lock_mode=--exclusive
-    if ! flock "$lock_mode" --timeout 15 "$backend_fd"; then
-        exec {backend_fd}>&-
+    if ! flock "$lock_mode" --timeout 15 "$_BACKEND_LOCK_FD"; then
+        exec {_BACKEND_LOCK_FD}>&-
+        _BACKEND_LOCK_FD=''
         log_err 'Timed out waiting for clipboard storage switch'
         return 1
     fi
@@ -494,12 +545,13 @@ backend_command() {
     DB_GENERATION=$(stat -L --printf='%d:%i:%w' -- "$CLIPHIST_DB_PATH" 2>/dev/null) || DB_GENERATION=''
     export CLIPFZF_DB_GENERATION="$DB_GENERATION"
     "$@" || rc=$?
-    exec {backend_fd}>&-
+    exec {_BACKEND_LOCK_FD}>&-
+    _BACKEND_LOCK_FD=''
     return "$rc"
 }
 
 # cliphist's stdin protocol is "<id>\t<anything>". A here-string costs zero
-# forks, unlike `printf ... | cliphist` (fork + pipe on every preview render).
+# forks, unlike `printf ... | cliphist`.
 cliphist_decode() { cliphist decode <<< "$1$TAB"; }
 
 cliphist_decode_to_file() {
@@ -538,10 +590,9 @@ generate_hash_file() {
 }
 
 # Split an fzf line into type, ID and optional backend identity without a subshell.
-# History rows include database path and generation; pins are backend independent.
-# Contract: outputs are reset on entry, so a failed parse can never leave
-# a previous item's values visible to the caller (the re-entrancy hazard of the
-# global-output design). Every call site tests the return value.
+# Wire format (5 fields): display\x1ftype\x1fid\x1fdb\x1fgen
+# Also accepts 3-field synthetic rows.
+# Contract: outputs are reset on entry so a failed parse never leaks prior values.
 parse_item() {
     local rest
     P_TYPE=''
@@ -557,6 +608,7 @@ parse_item() {
     if [[ $P_DB == *"$SEP"* ]]; then
         P_GENERATION="${P_DB#*"$SEP"}"
         P_DB="${P_DB%%"$SEP"*}"
+        P_GENERATION="${P_GENERATION%%"$SEP"*}"
     fi
     P_ID="${P_ID%%"$SEP"*}"
     case $P_TYPE in
@@ -605,7 +657,7 @@ write_preview_size() {
 
     local pc="${FZF_PREVIEW_COLUMNS:-0}" tc="${FZF_COLUMNS:-0}"
     local pl="${FZF_PREVIEW_LINES:-0}" tl="${FZF_LINES:-0}"
-    local tmp
+    local sample existing='' tmp
 
     is_uint "$pc" && is_uint "$tc" &&
         is_uint "$pl" && is_uint "$tl" || return 0
@@ -617,10 +669,19 @@ write_preview_size() {
 
     (( tc > 0 && tl > 0 && pc > 0 && pl > 0 )) || return 0
 
+    sample="$pc $tc $pl $tl"
+
+    # Zero-fork steady-state fast path: skip temp/ln/mv when geometry is unchanged.
+    if [[ -f $SESSION_DIR/preview_size && -f $SESSION_DIR/preview_first ]] &&
+       IFS= read -r existing <"$SESSION_DIR/preview_size" 2>/dev/null &&
+       [[ $existing == "$sample" ]]; then
+        return 0
+    fi
+
     new_tmp "$SESSION_DIR" geometry || return 0
     tmp="$REPLY"
 
-    if ! printf '%s %s %s %s\n' "$pc" "$tc" "$pl" "$tl" >"$tmp"; then
+    if ! printf '%s\n' "$sample" >"$tmp"; then
         remove_tmpfile "$tmp"
         return 0
     fi
@@ -631,7 +692,9 @@ write_preview_size() {
     fi
 
     # Publish the first complete sample only if no first sample exists.
-    ln -- "$tmp" "$SESSION_DIR/preview_first" 2>/dev/null || :
+    if [[ ! -e $SESSION_DIR/preview_first ]]; then
+        ln -- "$tmp" "$SESSION_DIR/preview_first" 2>/dev/null || :
+    fi
 
     # Publish the latest complete sample by atomic rename.
     if mv -f -- "$tmp" "$SESSION_DIR/preview_size" 2>/dev/null; then
@@ -724,13 +787,21 @@ exit($truncated ? 10 : 0);
 PERL
 }
 
-# bat cannot sniff a language from an extension-less temp file, so v3.0 pinned
-# --language=txt and silently disabled the syntax highlighting it advertised.
-# A four-byte peek recovers it for the formats that actually land in a
-# clipboard. -> $REPLY
-guess_language() {
-    local head="${1#"${1%%[![:space:]]*}"}"       # left-trim, fork-free
-    case $head in
+# Sniff syntax language from the first non-blank line within the leading 256
+# bytes so bat is invoked only for structured formats. -> $REPLY
+guess_language_file() {
+    local path="$1" buf='' line='' first=''
+    LC_ALL=C IFS= read -r -d '' -N 256 buf <"$path" 2>/dev/null || :
+    while IFS= read -r line || [[ -n $line ]]; do
+        line="${line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        if [[ -n $line ]]; then
+            first="$line"
+            break
+        fi
+    done <<<"$buf"
+
+    case $first in
         '#!'*bash*|'#!'*/sh*|'#!'*zsh*|'#!'*dash*) REPLY=bash ;;
         '#!'*python*)                              REPLY=python ;;
         '{'*|'[{'*|'["'*)                         REPLY=json ;;
@@ -744,99 +815,47 @@ guess_language() {
     return 0
 }
 
-get_target_preview_width() {
-    local fzf_width="${FZF_PREVIEW_COLUMNS:-0}" total_cols="${FZF_COLUMNS:-0}"
-    is_uint "$fzf_width" || fzf_width=0
-    is_uint "$total_cols" || total_cols=0
-    fzf_width=$((10#$fzf_width))
-    total_cols=$((10#$total_cols))
-
-    if (( fzf_width > 4 )); then
-        REPLY="$fzf_width"
-        return 0
-    fi
-
-    state_load
-    local layout="${STATE[PREVIEW_LAYOUT]:-}" calc=0
-
-    if [[ $layout =~ (left|right),([0-9]+)% ]] && (( total_cols > 10 )); then
-        local pct="${BASH_REMATCH[2]}"
-        (( calc = (total_cols * pct / 100) - 2 ))
-    elif [[ $layout =~ (up|down),([0-9]+)% ]] && (( total_cols > 10 )); then
-        (( calc = total_cols - 2 ))
-    fi
-
-    if (( calc > 4 )); then
-        REPLY="$calc"
-    else
-        REPLY=0
-    fi
-}
-
+# Rely on fzf's native grapheme/word-aware wrap-word (with --preview-wrap-sign='')
+# rather than pre-folding bytes with GNU fold. Stream plain text directly from
+# Perl to stdout; pipe into bat only when syntax highlighting applies.
 render_text_preview() {
-    local path="$1" max="${2:-0}" tmp status head='' language rc=0 width=0
-    local -a san_status=()
+    local path="$1" max="${2:-0}" language status=0
+    local -a pipe_st=()
 
-    new_tmp "$CACHE_DIR" textpreview || return 1
-    tmp="$REPLY"
+    guess_language_file "$path"
+    language="$REPLY"
 
-    get_target_preview_width
-    width="$REPLY"
-
-    if (( width > 4 )) && have fold; then
-        # Word-fold the sanitized plain text before highlighting so fzf never
-        # has to character-wrap a long line (fzf marks such wraps with `↳`).
-        # Folding pre-highlighting keeps the width math exact: bat only adds
-        # zero-width ANSI codes afterwards.
+    if [[ $language != txt ]] && have bat; then
         safe_print_text_file "$path" "$max" 2>/dev/null |
-            fold -s -w "$((width - 2))" >"$tmp" 2>/dev/null
-        san_status=("${PIPESTATUS[@]}")
-        status=${san_status[0]}
-        if (( san_status[1] != 0 )); then
-            safe_print_text_file "$path" "$max" >"$tmp"
+            bat --no-config --style=plain --color=always --paging=never \
+                --wrap=never --language="$language" - 2>/dev/null
+        pipe_st=("${PIPESTATUS[@]}")
+        status=${pipe_st[0]}
+        if (( pipe_st[1] != 0 )) && (( status == 0 || status == 10 )); then
+            safe_print_text_file "$path" "$max" 2>/dev/null
             status=$?
         fi
     else
-        safe_print_text_file "$path" "$max" >"$tmp"
+        safe_print_text_file "$path" "$max" 2>/dev/null
         status=$?
     fi
 
     if (( status != 0 && status != 10 )); then
-        remove_tmpfile "$tmp"
         return 1
     fi
-
-    if have bat; then
-        # Language detection only needs a small ASCII-oriented header peek.
-        LC_ALL=C IFS= read -r -N 256 head <"$tmp" 2>/dev/null || :
-        head="${head%%$'\n'*}"
-        guess_language "$head"
-        language="$REPLY"
-
-        # Text is already word-folded to the pane width above; keep bat from
-        # re-wrapping. Disable user bat configuration so it cannot introduce
-        # a pager, decorations, or incompatible wrapping settings.
-        bat --no-config --style=plain --color=always --paging=never \
-            --wrap=never --language="$language" -- "$tmp" 2>/dev/null ||
-            cat -- "$tmp" || rc=1
-    else
-        cat -- "$tmp" || rc=1
-    fi
-
-    remove_tmpfile "$tmp"
 
     if (( status == 10 )); then
         printf '\n\e[2m[… truncated …]\e[0m\n'
     fi
-    return "$rc"
+    return 0
 }
 
 #==============================================================================
 # IMAGE HANDLING
 #==============================================================================
 # Include the database path and observable file generation in the cache key.
-# A bare cliphist ID is not globally unique: IDs can be reused after database recreation,
-# and different databases can contain different payloads under the same ID.
+# A bare cliphist ID is not globally unique: IDs can be reused after database
+# recreation, and different databases can contain different payloads under the same ID.
 image_cache_key() {
     local metadata line
 
@@ -914,15 +933,14 @@ cache_image() {
 # keyboard input or terminal replies intended for fzf. Select the protocol from
 # the environment/ancestor process, then use a static fallback chain.
 # chafa requires an explicit format and --probe off; kitten --scale-up is a
-# boolean flag, so omitting it keeps its default. Preserve these tested paths.
+# boolean flag, so omitting it keeps its default.
 #------------------------------------------------------------------------------
 display_image() {
     local img="$1"
     local cols="${FZF_PREVIEW_COLUMNS:-40}" rows="${FZF_PREVIEW_LINES:-20}"
     local top="${FZF_PREVIEW_TOP:-0}" left="${FZF_PREVIEW_LEFT:-0}"
     local want="${CLIPFZF_IMAGE_BACKEND:-auto}"
-    local term="${TERM:-}" tprog="${TERM_PROGRAM:-}"
-    local family='' proto pad comm stat pid depth=0 off
+    local family='' proto pad off
     local -a chain=() cmd=()
 
     [[ -f $img && -s $img ]] || { printf '\e[31mImage not available\e[0m\n'; return 1; }
@@ -945,60 +963,18 @@ display_image() {
     (( rows < 2 )) && rows=2
     (( cols = cols > 4 ? cols - 4 : 2 ))
 
-    #--- 1. terminal family — environment markers only, zero escape sequences --
+    #--- 1. terminal family — environment markers & /proc, zero escape queries --
     if [[ $want == auto ]]; then
-        if   [[ -n ${KITTY_WINDOW_ID:-}${KITTY_PID:-} || $term == *kitty* ]]; then family=kitty
-        elif [[ $tprog == ghostty || -n ${GHOSTTY_RESOURCES_DIR:-}${GHOSTTY_BIN_DIR:-} \
-                || $term == *ghostty* ]];                                     then family=ghostty
-        elif [[ $tprog == WezTerm || -n ${WEZTERM_PANE:-}${WEZTERM_EXECUTABLE:-} ]]; then family=wezterm
-        elif [[ $term == foot* || $tprog == foot ]];                          then family=foot
-        elif [[ -n ${KONSOLE_VERSION:-}${KONSOLE_DBUS_SESSION:-} ]];          then family=konsole
-        elif [[ $tprog == iTerm.app || ${LC_TERMINAL:-} == iTerm2 ]];         then family=iterm
-        elif [[ -n ${ALACRITTY_WINDOW_ID:-}${ALACRITTY_SOCKET:-} || $term == alacritty* ]]; then family=alacritty
-        elif [[ ${TERMINAL_NAME:-} == contour || -n ${CONTOUR_VERSION:-} ]];  then family=contour
-        elif [[ $tprog == vscode ]];                                          then family=vscode
-        elif [[ $tprog == mintty || $term == mintty* ]];                      then family=mintty
-        elif [[ -n ${WT_SESSION:-} ]];                                        then family=wt
-        elif [[ $term == *sixel* || $term == mlterm* || $term == yaft* ]];    then family=sixelterm
-        fi
-
-        # TERM lies constantly (TERM=xterm-256color is epidemic, and fzf's
-        # preview child inherits it verbatim). When no marker matched, identify
-        # the real emulator from /proc: it is ALWAYS an ancestor of the preview
-        # process (preview sh -> fzf -> this script -> emulator). Pure reads,
-        # zero forks, zero escape sequences — the only query-free ground truth.
-        if [[ -z $family ]]; then
-            pid="$PPID"
-            while is_uint "$pid" && (( pid > 1 && depth++ < 12 )); do
-                [[ -r /proc/$pid/comm ]] || break
-                IFS= read -r comm < "/proc/$pid/comm" || break
-                case $comm in
-                    kitty)               family=kitty ;;
-                    ghostty)             family=ghostty ;;
-                    wezterm-gui|wezterm) family=wezterm ;;
-                    foot|footclient)     family=foot ;;
-                    konsole)             family=konsole ;;
-                    alacritty)           family=alacritty ;;
-                    contour)             family=contour ;;
-                    mlterm|yaft)         family=sixelterm ;;
-                esac
-                [[ -n $family ]] && break
-                [[ -r /proc/$pid/stat ]] || break
-                IFS= read -r stat < "/proc/$pid/stat" || break
-                stat="${stat##*) }"; stat="${stat#* }"; stat="${stat%% *}"
-                is_uint "$stat" || break
-                pid="$stat"
-            done
-        fi
+        detect_terminal_family
+        family="$REPLY"
 
         case $family in
-            kitty)                     want=icat   ;;  # kitten, absolute place
-            ghostty)                   want=kitty  ;;  # kitty proto; NO sixel,
-                                                       # NO iterm (ghostty#3054)
-            wezterm|iterm)             want=iterm  ;;  # iTerm2 inline images
-            foot|konsole|contour|alacritty|vscode|mintty|wt|sixelterm)
-                                       want=sixels ;;
-            *)                         want=symbols ;;  # universal ANSI art
+            kitty)                               want=icat   ;;  # kitten, absolute place
+            ghostty)                             want=kitty  ;;  # kitty proto; no sixel/iterm
+            wezterm)                             want=iterm  ;;  # iTerm2 inline images
+            foot|konsole|contour|vscode|sixelterm)
+                                                 want=sixels ;;
+            alacritty|*)                         want=symbols ;; # Alacritty lacks sixel/kitty
         esac
     fi
 
@@ -1036,38 +1012,19 @@ display_image() {
         case $proto in
             icat|placeholder)
                 have kitten || continue
-                # Retire images from the previous render. Sent unconditionally
-                # because cmd_preview's kitty_purge is gated on is_kitty(),
-                # which is false in every other kitty-protocol terminal.
                 kitty_purge
-                # NOTE: no --scale-up. It is a bool-set flag; `--scale-up=no`
-                # made icat reject the command line outright in v4.0.
                 cmd=(kitten icat --clear --stdin=no --transfer-mode=memory)
                 if [[ $proto == placeholder ]]; then
-                    # fzf's own bin/fzf-preview.sh recipe: the image is anchored
-                    # to text cells fzf itself positions. Requires the pane to
-                    # NOT re-wrap them, so it is opt-in — this script ships
-                    # `wrap-word` in PREVIEW_LAYOUT by default, which shreds the
-                    # placeholder row/column diacritics.
                     cmd+=(--unicode-placeholder --place="${cols}x${rows}@0x0")
                 else
-                    # Absolute placement, but computed from the documented
-                    # FZF_PREVIEW_TOP / FZF_PREVIEW_LEFT exports instead of the
-                    # hard-coded @0x1 of v2.5 — correct for every layout, and
-                    # immune to preview-pane word wrapping.
                     cmd+=(--place="${cols}x${rows}@${left}x$((top + off))")
                 fi
                 "${cmd[@]}" -- "$img" 2>/dev/null || continue
-                # --place leaves the cursor untouched, so reserve the rows by
-                # hand or fzf believes the preview is empty.
                 [[ $proto == icat ]] && printf '%s' "$pad"
                 return 0 ;;
 
             kitty|iterm|sixels|symbols)
                 have chafa || continue
-                # Format is HARD-CODED. --probe off: never touch /dev/tty from
-                # inside a preview. --relative off: rows separated by newlines
-                # so fzf can count them (chafa(1) recommends this for pagers).
                 cmd=(chafa --format "$proto" --size "${cols}x${rows}"
                      --animate off --polite on --probe off --relative off)
                 if   [[ -n ${TMUX:-} ]]; then cmd+=(--passthrough tmux)
@@ -1075,6 +1032,7 @@ display_image() {
                 fi
                 case $proto in
                     kitty)   kitty_purge ;;
+                    sixels)  cmd+=(--dither=ordered --dither-grain=1x1) ;;
                     symbols) case ${COLORTERM:-} in
                                  truecolor|24bit) cmd+=(--colors full) ;;
                                  *)               cmd+=(--colors 256)  ;;
@@ -1112,9 +1070,8 @@ wl_put() {
 wl_copy_without_lock() {
     # wl-copy forks a long-lived selection owner. It must not inherit the
     # switch lock; the parent still holds it until copying has completed.
-    local copy_lock_fd="${backend_fd:-}"
-    if [[ -n $copy_lock_fd ]]; then
-        wl-copy "$@" {copy_lock_fd}>&-
+    if [[ -n $_BACKEND_LOCK_FD ]]; then
+        wl-copy "$@" {_BACKEND_LOCK_FD}>&-
     else
         wl-copy "$@"
     fi
@@ -1133,6 +1090,11 @@ copy_text_entry() {
 }
 
 wl_put_text_file() {
+    # Empty text entries / pins report inode/x-empty; charset=binary under file.
+    if [[ ! -s $1 ]]; then
+        wl_put 'text/plain;charset=utf-8' "$1"
+        return $?
+    fi
     local mime
     # The list is truncated: a binary marker may lie beyond its preview width.
     # Verify the actual payload before advertising it as UTF-8 text.
@@ -1240,18 +1202,18 @@ cmd_batch_copy() {
                     fi
                 fi
 
-                encoding=$(file --mime-encoding -b -- "$part" 2>/dev/null) || { rc=1; break; }
-                if [[ $encoding == binary && -s $part ]]; then
-                    last_t="$P_TYPE"
-                    [[ $last_t != txt ]] || last_t=bin
-                    last_i="$P_ID"
-                    (( ++n_other ))
-                    remove_tmpfile "$part"
-                    part=''
-                    continue
-                fi
-
                 if [[ -s $part ]]; then
+                    encoding=$(file --mime-encoding -b -- "$part" 2>/dev/null) || { rc=1; break; }
+                    if [[ $encoding == binary ]]; then
+                        last_t="$P_TYPE"
+                        [[ $last_t != txt ]] || last_t=bin
+                        last_i="$P_ID"
+                        (( ++n_other ))
+                        remove_tmpfile "$part"
+                        part=''
+                        continue
+                    fi
+
                     if [[ -s $tmp ]]; then
                         last_byte=$(tail -c 1 -- "$tmp") || {
                             rc=1
@@ -1320,17 +1282,18 @@ cmd_batch_copy() {
 }
 
 #==============================================================================
-# LIST GENERATION
+# LIST GENERATION  (5-field wire format: display\x1ftype\x1fid\x1fdb\x1fgen)
 #==============================================================================
 cmd_list() {
     local n=0 preview pins_tmp pins_rc pin hash content _mtime
     local -a st=()
     local -a pin_paths=("$PINS_DIR"/*.pin)
 
-    # The reload event uses this snapshot for the label and wipe validation.
+    # The reload event and wipe confirmation use this snapshot for the label and validation.
     if [[ -n $SESSION_DIR ]]; then
-        local snapshot mode=DISK
-        [[ $CLIPHIST_DB_PATH == "${XDG_RUNTIME_DIR:-/run/user/$UID}/cliphist.db" ]] && mode=RAM
+        local snapshot mode
+        backend_mode_label
+        mode="$REPLY"
         new_tmp "$SESSION_DIR" backend || return 1
         snapshot="$REPLY"
         printf '%s\n%s\n%s\n' "$CLIPHIST_DB_PATH" "$mode" "$DB_GENERATION" >"$snapshot" &&
@@ -1341,14 +1304,14 @@ cmd_list() {
     # Empty pins directory: no interpreter, sorting, or temporary-file work.
     if (( ${#pin_paths[@]} )); then
         new_tmp "$CACHE_DIR" pinlist || {
-            printf '  (cannot prepare clipboard list)%s%s%s\n' \
-                "$SEP" error "$SEP"
+            printf '  (cannot prepare clipboard list)%s%s%s%s%s\n' \
+                "$SEP" error "$SEP" "$SEP" "$SEP"
             return 0
         }
         pins_tmp="$REPLY"
 
         # Bash performs bounded reads only. All content substitutions happen
-        # in one gawk process: never use Bash's pathological //+( )/ pattern.
+        # in one gawk process.
         {
             while IFS="$TAB" read -r -d '' _mtime pin; do
                 [[ -f $pin && ! -L $pin && -r $pin ]] || continue
@@ -1358,8 +1321,6 @@ cmd_list() {
                 is_pin_hash "$hash" || continue
 
                 content=''
-                # A short read returns nonzero at EOF but still supplies the
-                # complete short payload. Pins are text; Bash cannot hold NUL.
                 {
                     IFS= read -r -d '' -N "$LIST_TRUNC" content <"$pin"
                 } 2>/dev/null || :
@@ -1386,42 +1347,57 @@ cmd_list() {
 
                 if (preview == "") preview = "[Whitespace]"
 
-                printf "%s %s%s%s%s%s\n", \
-                    icon_pin, preview, sep, "pin", sep, hash
+                printf "%s %s%s%s%s%s%s%s%s%s\n", \
+                    icon_pin, preview, sep, "pin", sep, hash, sep, "", sep, ""
             }
         ' >"$pins_tmp"
         pins_rc=$?
 
         if (( pins_rc == 0 )); then
             while IFS= read -r preview; do
-                printf '%d %s\n' "$((++n))" "$preview"
+                printf '%s\n' "$preview"
+                ((++n))
             done <"$pins_tmp"
         else
-            printf '%d (pinned entries unavailable)%s%s%s\n' \
-                "$((++n))" "$SEP" error "$SEP"
+            printf '  (pinned entries unavailable)%s%s%s%s%s\n' \
+                "$SEP" error "$SEP" "$SEP" "$SEP"
+            ((++n))
         fi
 
         remove_tmpfile "$pins_tmp"
     fi
 
     cliphist list 2>/dev/null | LC_ALL=C.UTF-8 gawk \
-        -v pin_count="$n" -v icon_img="$ICON_IMG" -v icon_bin="$ICON_BIN" \
+        -v icon_img="$ICON_IMG" -v icon_bin="$ICON_BIN" \
         -v sep="$SEP" -v max_len="$LIST_TRUNC" '
-        BEGIN { FS = "\t"; n = 0; db = ENVIRON["CLIPHIST_DB_PATH"]; generation = ENVIRON["CLIPFZF_DB_GENERATION"] }
+        BEGIN {
+            FS = "\t"
+            n = 0
+            db = ENVIRON["CLIPHIST_DB_PATH"]
+            generation = ENVIRON["CLIPFZF_DB_GENERATION"]
+            nk = split("png:PNG jpeg:JPG jpg:JPG gif:GIF webp:WebP bmp:BMP " \
+                       "tiff:TIFF svg:SVG avif:AVIF heic:HEIF heif:HEIF " \
+                       "jxl:JXL ico:ICO pnm:PNM ppm:PNM pgm:PNM pbm:PNM " \
+                       "tga:TGA qoi:QOI", kv, " ")
+            for (i = 1; i <= nk; i++) {
+                p = index(kv[i], ":")
+                img_fmt[substr(kv[i], 1, p - 1)] = substr(kv[i], p + 1)
+            }
+        }
         NF < 2 { next }
         $1 !~ /^[0-9]+$/ { next }
         {
             id = $1
             content = $0
             sub(/^[^\t]*\t/, "", content)
-            idx = ++n + pin_count
+            ++n
 
             # cliphist can emit unrecognized binary payloads verbatim rather
             # than using its image-description marker. A NUL cannot occur in
             # ordinary text; retain the binary copy/preview path for it.
             if (index(content, "\000")) {
-                printf "%d %s Binary%s%s%s%s%s%s%s%s\n", \
-                    idx, icon_bin, sep, "bin", sep, id, sep, db, sep, generation
+                printf "%s Binary%s%s%s%s%s%s%s%s\n", \
+                    icon_bin, sep, "bin", sep, id, sep, db, sep, generation
                 next
             }
 
@@ -1431,22 +1407,18 @@ cmd_list() {
                     dims = substr(content, RSTART, RLENGTH)
                     gsub(/[xX]/, "×", dims)
                 }
-                nk = split("png:PNG jpeg:JPG jpg:JPG gif:GIF webp:WebP bmp:BMP " \
-                           "tiff:TIFF svg:SVG avif:AVIF heic:HEIF heif:HEIF " \
-                           "jxl:JXL ico:ICO pnm:PNM ppm:PNM pgm:PNM pbm:PNM " \
-                           "tga:TGA qoi:QOI", kv, " ")
-                for (i = 1; i <= nk; i++) {
-                    p = index(kv[i], ":")
-                    if (index(lc, substr(kv[i], 1, p - 1))) {
-                        fmt = substr(kv[i], p + 1)
+                nt = split(lc, toks, /[^a-z0-9]+/)
+                for (i = 1; i <= nt; i++) {
+                    if (toks[i] in img_fmt) {
+                        fmt = img_fmt[toks[i]]
                         break
                     }
                 }
                 if (dims != "" || fmt != "") {
                     info = (dims != "" && fmt != "") \
                         ? dims " " fmt : (dims != "" ? dims : fmt)
-                    printf "%d \033[36m%s %s\033[0m%s%s%s%s%s%s%s%s\n", \
-                        idx, icon_img, info, sep, "img", sep, id, sep, db, sep, generation
+                    printf "\033[36m%s %s\033[0m%s%s%s%s%s%s%s%s\n", \
+                        icon_img, info, sep, "img", sep, id, sep, db, sep, generation
                     next
                 }
                 info = content
@@ -1457,8 +1429,8 @@ cmd_list() {
                 gsub(/^ +| +$/, "", info)
                 if (info == "") info = "Binary"
                 if (length(info) > max_len) info = substr(info, 1, max_len)
-                printf "%d %s %s%s%s%s%s%s%s%s%s\n", \
-                    idx, icon_bin, info, sep, "bin", sep, id, sep, db, sep, generation
+                printf "%s %s%s%s%s%s%s%s%s%s\n", \
+                    icon_bin, info, sep, "bin", sep, id, sep, db, sep, generation
                 next
             }
 
@@ -1467,7 +1439,8 @@ cmd_list() {
             gsub(/^ +| +$/, "", content)
             if (content == "") content = "[Whitespace]"
             if (length(content) > max_len) content = substr(content, 1, max_len)
-            printf "%d %s%s%s%s%s%s%s%s%s\n", idx, content, sep, "txt", sep, id, sep, db, sep, generation
+            printf "%s%s%s%s%s%s%s%s%s\n", \
+                content, sep, "txt", sep, id, sep, db, sep, generation
         }
         END { exit (n > 0 ? 0 : 20) }'
     st=("${PIPESTATUS[@]}")
@@ -1476,16 +1449,18 @@ cmd_list() {
         if [[ ! -e $CLIPHIST_DB_PATH && ! -L $CLIPHIST_DB_PATH ]] &&
             have cliphist; then
             (( n > 0 )) ||
-                printf '  (clipboard empty)%s%s%s\n' "$SEP" empty "$SEP"
+                printf '  (clipboard empty)%s%s%s%s%s\n' \
+                    "$SEP" empty "$SEP" "$SEP" "$SEP"
         else
-            printf '  (clipboard backend unavailable)%s%s%s\n' \
-                "$SEP" error "$SEP"
+            printf '  (clipboard backend unavailable)%s%s%s%s%s\n' \
+                "$SEP" error "$SEP" "$SEP" "$SEP"
         fi
     elif (( st[1] != 0 && st[1] != 20 )); then
-        printf '  (clipboard list processing failed)%s%s%s\n' \
-            "$SEP" error "$SEP"
+        printf '  (clipboard list processing failed)%s%s%s%s%s\n' \
+            "$SEP" error "$SEP" "$SEP" "$SEP"
     elif (( st[1] == 20 && n == 0 )); then
-        printf '  (clipboard empty)%s%s%s\n' "$SEP" empty "$SEP"
+        printf '  (clipboard empty)%s%s%s%s%s\n' \
+            "$SEP" empty "$SEP" "$SEP" "$SEP"
     fi
     return 0
 }
@@ -1493,12 +1468,6 @@ cmd_list() {
 #==============================================================================
 # LAYOUT MUTATION  (synchronous transform callbacks)
 #==============================================================================
-# These are bound with `transform`, NOT `bg-transform`. bg-transform runs the
-# child asynchronously, so holding Alt-Left interleaves N read-modify-write
-# cycles whose completion order fzf does not guarantee: increments are lost and
-# change-preview-window actions can be applied out of order. A synchronous
-# transform serialises them by construction. The whole read-modify-write also
-# happens inside ONE flock, closing the cross-process race as well.
 cmd_move_preview() {
     local dir="${1:-}" cur last base pct rest next
 
@@ -1610,13 +1579,17 @@ cmd_resize_preview() {
 #==============================================================================
 # MODE TOGGLES — emitted as fzf action strings (transform)
 #==============================================================================
-# Single fzf process, single binding table. No abort/respawn loop, no query
-# round-trip through a temp file, no lost multi-selection, no flicker.
+# Single fzf process, single binding table. Only refresh the preview pane when
+# the help overlay is visible so switching modes never redraws clipboard items.
 emit_vim_actions() {
+    local refresh=''
+    [[ ${FZF_PREVIEW_LABEL-} == *Help* ]] && refresh='+refresh-preview'
     if [[ $1 == true ]]; then
-        printf 'rebind(%s)+hide-input+change-prompt(%s)+change-header(%s)+refresh-preview' "$VIM_KEYS" "$PROMPT_VIM" "$PROMPT_VIM"
+        printf 'rebind(%s)+hide-input+change-prompt(%s)+change-header(%s)%s' \
+            "$VIM_KEYS" "$PROMPT_VIM" "$PROMPT_VIM" "$refresh"
     else
-        printf 'unbind(%s)+show-input+enable-search+change-header()+change-prompt(%s)+refresh-preview' "$VIM_KEYS" "$PROMPT_NORMAL"
+        printf 'unbind(%s)+show-input+enable-search+change-header()+change-prompt(%s)%s' \
+            "$VIM_KEYS" "$PROMPT_NORMAL" "$refresh"
     fi
 }
 
@@ -1644,13 +1617,6 @@ cmd_toggle_vim() {
     emit_vim_actions "$next"
 }
 
-# Esc is the one key whose meaning depends on three different fzf states, so it
-# is resolved from state that lives INSIDE fzf and is exported to every child
-# (fzf(1), "ENVIRONMENT VARIABLES EXPORTED TO CHILD PROCESSES"):
-#   FZF_PROMPT       current prompt string
-#   FZF_INPUT_STATE  enabled | disabled | hidden
-# v3.0 hard-bound esc to abort, so the documented "Esc leaves search mode" was
-# a lie: it quit the picker instead.
 cmd_key_escape() {
     if [[ ${FZF_PROMPT-} == *"$MARK_SEARCH"* ]]; then
         emit_vim_actions true                       # search -> vim normal
@@ -1671,11 +1637,24 @@ cmd_toggle_help() {
     fi
 }
 
-# Destroying the entire history on a single unconfirmed keypress was the
-# sharpest edge in the whole UI. Two-stage arm/fire, with the armed state in
-# the per-session directory so it cannot outlive the process.
+current_border_label() {
+    local mode='' _db=''
+    if [[ -n $SESSION_DIR && -f $SESSION_DIR/list_backend ]]; then
+        { IFS= read -r _db; IFS= read -r mode; } <"$SESSION_DIR/list_backend" 2>/dev/null || mode=''
+    fi
+    if [[ $mode != RAM && $mode != DISK ]]; then
+        backend_mode_label
+        mode="$REPLY"
+    fi
+    local label="${CLIPFZF_BORDER_MAIN:-}"
+    label="${label/\[RAM\]/[$mode]}"
+    label="${label/\[DISK\]/[$mode]}"
+    REPLY="$label"
+}
+
+# Two-stage arm/fire wipe confirmation with a self-clearing background timer.
 cmd_confirm_wipe() {
-    local f armed=0 now t
+    local f='' armed=0 now t label restore_cmd
     printf -v now '%(%s)T' -1
     if [[ -n $SESSION_DIR ]]; then
         f="$SESSION_DIR/wipe_armed"
@@ -1686,22 +1665,31 @@ cmd_confirm_wipe() {
     fi
     if (( armed )); then
         rm -f -- "$f" 2>/dev/null
-        printf 'execute-silent(%s --wipe)+reload-sync(%s --list)+clear-multi+change-border-label(%s)' \
-               "$SELF_REF" "$SELF_REF" "$CLIPFZF_BORDER_MAIN"
+        current_border_label
+        label="$REPLY"
+        printf 'bg-cancel+execute-silent(%s --wipe)+reload-sync(%s --list)+clear-multi+change-border-label(%s)' \
+               "$SELF_REF" "$SELF_REF" "$label"
     else
         [[ -n $SESSION_DIR ]] && printf '%s\n' "$now" >"$f" 2>/dev/null
-        printf 'change-border-label(%s)+bell' "$HEADER_WIPE"
+        # shellcheck disable=SC2016
+        printf -v restore_cmd \
+            'sleep %d; [[ -n ${CLIPFZF_SESSION:-} ]] && rm -f -- "$CLIPFZF_SESSION/wipe_armed" 2>/dev/null; mode=""; [[ -n ${CLIPFZF_SESSION:-} && -f $CLIPFZF_SESSION/list_backend ]] && { IFS= read -r _db; IFS= read -r mode; } <"$CLIPFZF_SESSION/list_backend" 2>/dev/null || :; label=${CLIPFZF_BORDER_MAIN:-}; if [[ $mode == RAM || $mode == DISK ]]; then label=${label/\[RAM\]/[$mode]}; label=${label/\[DISK\]/[$mode]}; fi; printf "%%s" "$label"' \
+            "$WIPE_ARM_SECONDS"
+        printf 'change-border-label(%s)+bell+bg-cancel+bg-transform-border-label(%s)' \
+               "$HEADER_WIPE" "$restore_cmd"
     fi
 }
 
 cmd_help_pane() {
     write_preview_size
+    uses_kitty_graphics && kitty_purge
     state_load
     local k=$'\e[33m' c=$'\e[36m' r=$'\e[0m' mode=STANDARD
     [[ ${STATE[VIM_MODE]} == true ]] && mode=VIM
     printf '\e[1;36m━━━ 󰌵 KEYBINDINGS (%s) ━━━%s\n\n' "$mode" "$r"
     printf '  %sF1%s          : Toggle help pane\n' "$k" "$r"
-    printf '  %sAlt-M%s       : Toggle Vim keys\n\n' "$k" "$r"
+    printf '  %sAlt-M%s       : Toggle Vim keys\n' "$k" "$r"
+    printf '  %sAlt-R%s       : Toggle raw chronological context\n\n' "$k" "$r"
     if [[ $mode == VIM ]]; then
         printf '  %s[ MOVEMENT & SEARCH ]%s\n' "$c" "$r"
         printf '  %sj / k%s       : Down / Up\n' "$k" "$r"
@@ -1746,7 +1734,7 @@ cmd_help_pane() {
 cmd_preview() {
     local type="${1:-}" id="${2:-}" expected_db="${3:-}" expected_generation="${4:-}" pin_file img info tmp
     write_preview_size
-    is_kitty && kitty_purge
+    uses_kitty_graphics && kitty_purge
 
     [[ -n $type ]] || { printf '\e[2mNo selection.\e[0m\n'; return 0; }
 
@@ -1836,10 +1824,12 @@ cmd_batch_pin() {
                 fi
                 tmp="$REPLY"
 
-                if ! encoding=$(file --mime-encoding -b -- "$tmp" 2>/dev/null) || [[ $encoding == binary ]]; then
-                    remove_tmpfile "$tmp"
-                    (( ++failed ))
-                    continue
+                if [[ -s $tmp ]]; then
+                    if ! encoding=$(file --mime-encoding -b -- "$tmp" 2>/dev/null) || [[ $encoding == binary ]]; then
+                        remove_tmpfile "$tmp"
+                        (( ++failed ))
+                        continue
+                    fi
                 fi
 
                 if ! hash=$(generate_hash_file "$tmp"); then
@@ -1906,8 +1896,7 @@ cmd_batch_delete() {
         esac
     done <"$file"
 
-    # cliphist 0.7 accepts multiple ID lines in one transaction. This avoids
-    # a process, database lock and durable commit for every selected item.
+    # cliphist 0.7 accepts multiple ID lines in one transaction.
     if (( ${#delete_ids[@]} )); then
         if printf '%s\n' "${delete_ids[@]}" | cliphist delete 2>/dev/null; then
             (( removed += ${#delete_ids[@]} ))
@@ -1960,8 +1949,15 @@ cmd_wipe() {
         return "$status"
     fi
 
+    # Unlink the regular DB file under the exclusive backend lock so the next
+    # store/list recreates it with a fresh inode/birth timestamp, rotating
+    # DB_GENERATION and invalidating stale selections from concurrent pickers.
+    if [[ -f $CLIPHIST_DB_PATH && ! -L $CLIPHIST_DB_PATH ]]; then
+        rm -f -- "$CLIPHIST_DB_PATH" 2>/dev/null || :
+    fi
+
     # Do not delete .clipfzf-* files: another preview/copy/pin operation may
-    # currently own one. Cache-key generation also invalidates old DB data.
+    # currently own one.
     rm -f -- "$CACHE_DIR"/*.img "$CACHE_DIR"/*.png 2>/dev/null ||
         log_err 'History cleared, but some cached images could not be removed'
 
@@ -2003,6 +1999,7 @@ cmd_prune_cache() {
     fi
 
     # Reap temporary files only when their creator no longer exists.
+    # Temp filename format: .clipfzf-<tag>-<pid>-<rand> (parse from the right).
     for path in \
         "$CACHE_DIR/$TMP_PREFIX"-* \
         "$PINS_DIR/$TMP_PREFIX"-* \
@@ -2011,9 +2008,8 @@ cmd_prune_cache() {
         [[ -f $path ]] || continue
 
         base="${path##*/}"
-        rest="${base#"$TMP_PREFIX"-}"
-        rest="${rest#*-}"
-        pid="${rest%%-*}"
+        rest="${base%-*}"
+        pid="${rest##*-}"
 
         is_uint "$pid" && [[ -d /proc/$pid ]] && continue
         rm -f -- "$path"
@@ -2040,21 +2036,6 @@ cmd_prune_cache() {
 #==============================================================================
 # DRAG-RESIZE PERSISTENCE
 #==============================================================================
-# Absolute reconstruction of the layout percentage from FZF_PREVIEW_COLUMNS
-# requires knowing the exact pane chrome (outer border, preview border,
-# scrollbar, padding) — v3.0 guessed "+3 / -2" and was wrong whenever any of
-# those changed, which is why it needed a 5-point dead-band to stay harmless.
-#
-# The delta form needs none of that: chrome is a constant that cancels out.
-#     pane   = inner + chrome
-#     pct    = pane * 100 / span
-#     Δpct   = Δinner * 100 / span
-# Only `span` (terminal extent minus the outer border) survives, and an error
-# there scales the delta instead of the absolute value.
-#
-# Guards: skipped entirely if the terminal itself was resized between the two
-# samples (ambiguous), or if an explicit layout keybind already persisted an
-# exact percentage this session (disarm_geometry).
 persist_drag_resize() {
     [[ -n $SESSION_DIR ]] || return 0
     [[ -e $SESSION_DIR/geom_disarm ]] && return 0
@@ -2100,16 +2081,65 @@ persist_drag_resize() {
 # INTERACTIVE MENU
 #==============================================================================
 spawn_terminal() {
-    local -a cmd
-    if   have kitty;     then cmd=(kitty --class=terminal_clipboard.sh --title=Clipboard -o confirm_os_window_close=0 -e)
-    elif have foot;      then cmd=(foot --app-id=terminal_clipboard.sh --title=Clipboard --window-size-chars=110x28)
-    elif have ghostty;   then cmd=(ghostty --class=terminal_clipboard.sh --title=Clipboard -e)
-    elif have wezterm;   then cmd=(wezterm start --class=terminal_clipboard.sh --)
-    elif have alacritty; then cmd=(alacritty --class=terminal_clipboard.sh --title=Clipboard \
-                                   -o 'window.dimensions.columns=110' -o 'window.dimensions.lines=28' -e)
-    else die 'No terminal emulator found' 'Install kitty, foot, ghostty, wezterm or alacritty.'
+    local pref="${TERMINAL:-}" cand list_file line resolved='' custom_xdg=0
+    pref="${pref%% *}"
+    pref="${pref##*/}"
+
+    if [[ $pref == xdg-terminal-exec ]]; then
+        for list_file in \
+            "$XDG_CONFIG_HOME/Hyprland-xdg-terminals.list" \
+            "$XDG_CONFIG_HOME/hyprland-xdg-terminals.list" \
+            "$XDG_CONFIG_HOME/xdg-terminals.list" \
+            /etc/xdg/xdg-terminals.list
+        do
+            [[ -f $list_file && -r $list_file ]] || continue
+            while IFS= read -r line || [[ -n $line ]]; do
+                line="${line#"${line%%[![:space:]]*}"}"
+                [[ -z $line || $line == '#'* ]] && continue
+                case ${line,,} in
+                    *kitty*)     resolved=kitty ;;
+                    *foot*)      resolved=foot ;;
+                    *ghostty*)   resolved=ghostty ;;
+                    *wezterm*)   resolved=wezterm ;;
+                    *alacritty*) resolved=alacritty ;;
+                    *)           custom_xdg=1 ;;
+                esac
+                break
+            done < "$list_file"
+            [[ -n $resolved || $custom_xdg -eq 1 ]] && break
+        done
+
+        if (( custom_xdg )) && have xdg-terminal-exec; then
+            exec xdg-terminal-exec --app-id=terminal_clipboard.sh --title=Clipboard -- \
+                env CLIPBOARD_FZF_EPHEMERAL=1 "$SELF"
+        fi
     fi
-    exec "${cmd[@]}" env CLIPBOARD_FZF_EPHEMERAL=1 "$SELF"
+
+    local -a candidates=() cmd=()
+    [[ -n $resolved ]] && candidates+=("$resolved")
+    [[ -n $pref && $pref != xdg-terminal-exec ]] && candidates+=("$pref")
+    candidates+=(kitty foot ghostty wezterm alacritty)
+
+    for cand in "${candidates[@]}"; do
+        have "$cand" || continue
+        case $cand in
+            kitty)     cmd=(kitty --class=terminal_clipboard.sh --title=Clipboard -o confirm_os_window_close=0 -e) ;;
+            foot)      cmd=(foot --app-id=terminal_clipboard.sh --title=Clipboard --window-size-chars=110x28) ;;
+            ghostty)   cmd=(ghostty --class=terminal_clipboard.sh --title=Clipboard -e) ;;
+            wezterm)   cmd=(wezterm start --class=terminal_clipboard.sh --) ;;
+            alacritty) cmd=(alacritty --class=terminal_clipboard.sh --title=Clipboard \
+                            -o 'window.dimensions.columns=110' -o 'window.dimensions.lines=28' -e) ;;
+            *) continue ;;
+        esac
+        exec "${cmd[@]}" env CLIPBOARD_FZF_EPHEMERAL=1 "$SELF"
+    done
+
+    if have xdg-terminal-exec; then
+        exec xdg-terminal-exec --app-id=terminal_clipboard.sh --title=Clipboard -- \
+            env CLIPBOARD_FZF_EPHEMERAL=1 "$SELF"
+    fi
+
+    die 'No terminal emulator found' 'Install kitty, foot, ghostty, wezterm, alacritty, or xdg-terminal-exec.'
 }
 
 hex_to_ansi() {
@@ -2128,7 +2158,6 @@ hex_to_ansi() {
 
 load_matugen_fzf_theme() {
     local theme_file="$XDG_CONFIG_HOME/matugen/generated/dusky_tui.json"
-    local key val
 
     MATUGEN_BG="#1d100a"
     MATUGEN_FG="#f8ddd2"
@@ -2138,34 +2167,24 @@ load_matugen_fzf_theme() {
     MATUGEN_SUCCESS="#f0be79"
     MATUGEN_MUTED="#55433b"
 
+    # Pure-Bash JSON key extraction (handles both pretty-printed and minified
+    # flat theme objects without spawning jq on every menu launch).
     if [[ -f $theme_file && -r $theme_file ]]; then
-        while IFS="$TAB" read -r key val; do
-            case $key in
-                bg)      MATUGEN_BG="$val" ;;
-                fg)      MATUGEN_FG="$val" ;;
-                accent)  MATUGEN_ACCENT="$val" ;;
-                error)   MATUGEN_ERROR="$val" ;;
-                warning) MATUGEN_WARNING="$val" ;;
-                success) MATUGEN_SUCCESS="$val" ;;
-                muted)   MATUGEN_MUTED="$val" ;;
+        local json=''
+        local pat='"((bg|fg|accent|error|warning|success|muted))"[[:space:]]*:[[:space:]]*"(#[0-9A-Fa-f]{6})"'
+        IFS= read -r -d '' -N 8192 json <"$theme_file" 2>/dev/null || :
+        while [[ $json =~ $pat ]]; do
+            case ${BASH_REMATCH[1]} in
+                bg)      MATUGEN_BG="${BASH_REMATCH[3]}" ;;
+                fg)      MATUGEN_FG="${BASH_REMATCH[3]}" ;;
+                accent)  MATUGEN_ACCENT="${BASH_REMATCH[3]}" ;;
+                error)   MATUGEN_ERROR="${BASH_REMATCH[3]}" ;;
+                warning) MATUGEN_WARNING="${BASH_REMATCH[3]}" ;;
+                success) MATUGEN_SUCCESS="${BASH_REMATCH[3]}" ;;
+                muted)   MATUGEN_MUTED="${BASH_REMATCH[3]}" ;;
             esac
-        done < <(
-            jq -r '
-                if type != "object" then
-                    error("clipboard theme must be a JSON object")
-                else
-                    to_entries[]
-                    | select(.key | IN(
-                        "bg", "fg", "accent", "error",
-                        "warning", "success", "muted"
-                    ))
-                    | select(.value | type == "string")
-                    | select(.value | test("^#[0-9A-Fa-f]{6}$"))
-                    | [.key, .value]
-                    | @tsv
-                end
-            ' -- "$theme_file"
-        )
+            json="${json#*"${BASH_REMATCH[0]}"}"
+        done
     fi
 
     export DUSKY_FZF_COLORS="bg+:${MATUGEN_MUTED},bg:${MATUGEN_BG},spinner:${MATUGEN_ACCENT},fg:${MATUGEN_FG},fg+:${MATUGEN_FG},header:${MATUGEN_ACCENT},info:${MATUGEN_WARNING},pointer:${MATUGEN_SUCCESS},marker:${MATUGEN_SUCCESS},prompt:${MATUGEN_ACCENT},hl:${MATUGEN_ERROR},hl+:${MATUGEN_ERROR},border:${MATUGEN_MUTED},label:${MATUGEN_ACCENT}"
@@ -2185,10 +2204,9 @@ show_menu() {
     SESSION_OWNED=1
     export CLIPFZF_SESSION="$SESSION_DIR"
 
-    local mode_label=DISK p_state
-    if [[ -f $PERSIST_STATE_FILE && -r $PERSIST_STATE_FILE ]] && read -r p_state <"$PERSIST_STATE_FILE"; then
-        [[ $p_state == false ]] && mode_label=RAM
-    fi
+    local mode_label
+    backend_mode_label
+    mode_label="$REPLY"
 
     local c_key c_desc c_sep c_mode c_rst=$'\e[0m'
     hex_to_ansi "$MATUGEN_ACCENT" 1; c_key="$REPLY"
@@ -2199,14 +2217,16 @@ show_menu() {
     local border_main=" ${c_mode}[$mode_label]${c_rst} ${c_key}F1${c_rst} ${c_desc}help${c_rst} ${c_sep}·${c_rst} ${c_key}Alt-M${c_rst} ${c_desc}vim${c_rst} ${c_sep}·${c_rst} ${c_key}Alt-V${c_rst} ${c_desc}view${c_rst} ${c_sep}·${c_rst} ${c_key}Alt-A${c_rst} ${c_desc}pin${c_rst} ${c_sep}·${c_rst} ${c_key}Alt-D${c_rst} ${c_desc}del${c_rst} ${c_sep}·${c_rst} ${c_key}Alt-W${c_rst} ${c_desc}wipe${c_rst} "
     export CLIPFZF_BORDER_MAIN="$border_main"
 
-    # This callback only reads the list snapshot: keep it in fzf's existing
-    # shell instead of reparsing the full script on every load.
+    # Disarm any pending wipe timer and refresh the RAM/DISK indicator on every load.
     # shellcheck disable=SC2016
-    local label_action='transform:if { IFS= read -r _db; IFS= read -r mode; } < "$CLIPFZF_SESSION/list_backend"; then
+    local label_action='transform:rm -f -- "$CLIPFZF_SESSION/wipe_armed" 2>/dev/null
+    if { IFS= read -r _db; IFS= read -r mode; } < "$CLIPFZF_SESSION/list_backend"; then
         label=$CLIPFZF_BORDER_MAIN
         label=${label/\[RAM\]/[$mode]}
         label=${label/\[DISK\]/[$mode]}
-        printf "change-border-label(%s)" "$label"
+        printf "bg-cancel+change-border-label(%s)" "$label"
+    else
+        printf "bg-cancel"
     fi'
     # Temporarily expose the query for a preset, then restore normal mode.
     # fzf executes the complete chain before drawing, so this does not flicker.
@@ -2216,28 +2236,29 @@ show_menu() {
     # Every command string below is pure ASCII and free of fzf's action-argument
     # metacharacters; the script path travels in $CLIPFZF_SELF instead.
     local -a args=(
-        --multi --ansi --no-sort --exact --cycle --layout=reverse --scheme=history
+        --multi --ansi --cycle --layout=reverse --scheme=history
         --with-shell='bash -c'
         --margin=0 --padding=0 --highlight-line --ellipsis=''
-        --scrollbar='│┃'
+        --scrollbar='│┃' --gutter-raw='▎'
         --border=rounded --border-label="$border_main" --border-label-pos=3:bottom
-        --info=hidden
+        --info=inline-right
         --pointer='▌' --marker='┃'
         --delimiter="$SEP" --with-nth=1 --nth=1
         --track '--id-nth=2,3,4,5'
         --preview="$SELF_REF --preview {2} {3} {4} {5}"
         --preview-window="${STATE[PREVIEW_LAYOUT]}"
+        --preview-wrap-sign=''
         --preview-label="$LABEL_PREVIEW" --preview-label-pos=3
-        --color="label:bold,preview-scrollbar:${MATUGEN_ACCENT}"
+        --color="label:bold,preview-scrollbar:${MATUGEN_ACCENT},nomatch:dim:strip"
 
         --bind="alt-m:transform:$SELF_REF --toggle-vim"
+        --bind="alt-r:toggle-raw"
         --bind="f1:transform:$SELF_REF --toggle-help"
         --bind="esc:transform:$SELF_REF --key-escape"
         --bind="alt-w:transform:$SELF_REF --confirm-wipe"
         --bind="load:$label_action"
 
-        # The preview process records the geometry itself, so `resize` no longer
-        # needs its own execute-silent fork.
+        # The preview process records the geometry itself, so `resize` needs no extra fork.
         --bind='resize:refresh-preview'
 
         --bind="alt-h:transform:$SELF_REF --move-preview left"
@@ -2250,27 +2271,21 @@ show_menu() {
         --bind="alt-up:transform:$SELF_REF --resize-preview up"
         --bind="alt-down:transform:$SELF_REF --resize-preview down"
 
-        --bind="alt-t:show-input+change-query(!$ICON_IMG !$ICON_PIN !$ICON_BIN )+search(!$ICON_IMG !$ICON_PIN !$ICON_BIN )+$filter_mode_action"
-        --bind="alt-i:show-input+change-query($ICON_IMG )+search($ICON_IMG )+$filter_mode_action"
-        --bind="alt-p:show-input+change-query($ICON_PIN )+search($ICON_PIN )+$filter_mode_action"
-        --bind="alt-b:show-input+change-query($ICON_BIN )+search($ICON_BIN )+$filter_mode_action"
+        # Prefix-anchored filters target Field 1 only (never row numbers or icons mid-text).
+        --bind="alt-t:show-input+change-query(!^$ICON_IMG !^$ICON_PIN !^$ICON_BIN )+search(!^$ICON_IMG !^$ICON_PIN !^$ICON_BIN )+$filter_mode_action"
+        --bind="alt-i:show-input+change-query(^$ICON_IMG )+search(^$ICON_IMG )+$filter_mode_action"
+        --bind="alt-p:show-input+change-query(^$ICON_PIN )+search(^$ICON_PIN )+$filter_mode_action"
+        --bind="alt-b:show-input+change-query(^$ICON_BIN )+search(^$ICON_BIN )+$filter_mode_action"
         --bind="alt-x:show-input+clear-query+search()+$filter_mode_action"
 
-        # clear-multi, NOT clear-selection: the latter is not an fzf action and
-        # made fzf abort at startup with "unknown action".
         --bind="alt-a:execute-silent($SELF_REF --batch-pin {+f})+reload-sync($SELF_REF --list)+clear-multi"
         --bind="alt-d:execute-silent($SELF_REF --batch-delete {+f})+reload-sync($SELF_REF --list)+clear-multi"
         --bind="ctrl-r:reload-sync($SELF_REF --list)"
 
-        # Vim keys are declared once; standard mode unbinds them at start.
-        # `rebind` restores these definitions when Vim mode is enabled.
-        # hide-input also prevents unbound characters, editing keys and paste
-        # from altering the query; disable-search alone cannot do this.
+        # Vim keys are declared once; standard mode unbinds them internally on start.
         --bind='j:down' --bind='k:up' --bind='g:first' --bind='G:last'
         --bind='J:toggle+down' --bind='K:toggle+up'
         --bind='v:toggle' --bind='V:toggle'
-        # Unbinding a custom control key removes fzf's default too. Keep these
-        # bindings active and choose their normal/search meaning inside fzf.
         --bind="ctrl-a:transform:if [[ \$FZF_INPUT_STATE == hidden ]]; then printf select-all; else printf beginning-of-line; fi"
         --bind="ctrl-d:transform:if [[ \$FZF_INPUT_STATE == hidden ]]; then printf half-page-down; else printf delete-char/eof; fi"
         --bind="ctrl-u:transform:if [[ \$FZF_INPUT_STATE == hidden ]]; then printf half-page-up; else printf unix-line-discard; fi"
@@ -2278,16 +2293,17 @@ show_menu() {
         --bind="/:show-input+change-header()+change-prompt($PROMPT_SEARCH)+enable-search+unbind($VIM_KEYS)"
     )
 
-    # Keep the original mode bootstrap: direct initialization and --sync
-    # alternatives both measured slower in the installed Foot/fzf stack.
-    args+=(--bind="start:transform:$SELF_REF --vim-init")
+    # Zero-fork mode bootstrap: configure the persisted mode directly in fzf.
+    if [[ ${STATE[VIM_MODE]} == true ]]; then
+        args+=(--no-input --prompt="$PROMPT_VIM" --header="$PROMPT_VIM")
+    else
+        args+=(--prompt="$PROMPT_NORMAL" --bind="start:unbind($VIM_KEYS)")
+    fi
 
     local output status=0
 
     # Run the list function in the pipeline's existing subshell, without
     # starting and reparsing another copy of the script.
-    # Give that producer its own temp tracking and EXIT cleanup; it must
-    # never clean up the parent session or the parent's temporary files.
     output=$(
         (
             _TMPFILES=()
@@ -2334,14 +2350,12 @@ show_menu() {
 #==============================================================================
 # ENTRY POINT
 #==============================================================================
-# The supported stack is fixed above. Report versions in --doctor; do not
-# start a second fzf process solely to check its version on every menu opening.
 require_stack() {
     (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )) ||
         die 'Bash 5.3+ required' "found $BASH_VERSION"
     local tool
     for tool in \
-        fzf cliphist wl-copy gawk perl jq file flock b2sum find sort \
+        fzf cliphist wl-copy gawk perl file flock b2sum find sort \
         stat mktemp realpath mkdir rm mv ln cp cat tail
     do
         have "$tool" || die "$tool not found" 'see --doctor'
@@ -2356,7 +2370,7 @@ cmd_doctor() {
     printf '  bash            : %s\n' "$BASH_VERSION"
     v=$(fzf --version 2>/dev/null) || v='(missing)'
     printf '  fzf             : %s\n' "$v"
-    for tool in cliphist wl-copy wl-paste gawk perl jq file flock b2sum \
+    for tool in cliphist wl-copy wl-paste gawk perl file flock b2sum \
         sort stat mktemp bat chafa kitten notify-send; do
         if have "$tool"; then ok='✔'; else ok='✘'; fi
         printf '  %-15s : %s %s\n' "$tool" "$ok" "$(command -v -- "$tool" 2>/dev/null)"

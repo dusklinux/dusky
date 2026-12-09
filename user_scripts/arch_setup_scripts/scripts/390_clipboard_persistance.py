@@ -18,14 +18,17 @@ import tempfile
 import time
 
 os.umask(0o077)
-HOME = Path.home()
-STATE_DIR = Path(os.environ.get("XDG_CONFIG_HOME") or HOME / ".config") / "dusky/settings"
-STATE_FILE = STATE_DIR / "clipboard_persistance"
-DB_ENV_FILE = STATE_DIR / "cliphist_db_env"
-LOCK_FILE = STATE_DIR / ".clipboard_backend.lock"
-DAEMON = Path(__file__).resolve().parents[2] / "clipboard/dusky_clipboard_daemon.sh"
 SERVICE = "dusky_clipboard.service"
 QUIET = False
+OFFLINE = object()
+
+_OFFLINE_ERRORS = (
+    "failed to connect to bus",
+    "failed to connect to user scope bus",
+    "could not connect to bus",
+    "system has not been booted with systemd",
+    "no medium found",
+)
 
 
 class SwitchError(RuntimeError):
@@ -49,8 +52,28 @@ def checked_path(value):
     return path
 
 
+def state_dir():
+    return Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "dusky/settings"
+
+
+def state_file():
+    return state_dir() / "clipboard_persistance"
+
+
+def db_env_file():
+    return state_dir() / "cliphist_db_env"
+
+
+def lock_file():
+    return state_dir() / ".clipboard_backend.lock"
+
+
+def daemon_path():
+    return (Path(__file__).resolve().parents[2] / "clipboard/dusky_clipboard_daemon.sh").resolve()
+
+
 def disk_db():
-    return checked_path(Path(os.environ.get("XDG_CACHE_HOME") or HOME / ".cache") / "cliphist/db")
+    return checked_path(Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "cliphist/db")
 
 
 def ram_db():
@@ -133,10 +156,11 @@ def locked(path, operation=fcntl.LOCK_EX, timeout=15, *, create=True):
 
 
 def current_db():
-    if not regular_file(DB_ENV_FILE):
+    env_path = db_env_file()
+    if not regular_file(env_path):
         return disk_db()
     value = None
-    for line in DB_ENV_FILE.read_text().splitlines():
+    for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
         match = re.match(r'\s*(?:export\s+)?CLIPHIST_DB_PATH\s*=\s*(.*)', line)
         if match:
             text = match[1]
@@ -163,8 +187,16 @@ def validate_db(db):
 
 
 def service_state():
-    output = run(["systemctl", "--user", "show", SERVICE,
-                  "--property=LoadState,ActiveState,MainPID"]).stdout.decode()
+    if not shutil.which("systemctl"):
+        return OFFLINE
+    try:
+        output = run(["systemctl", "--user", "show", SERVICE,
+                      "--property=LoadState,ActiveState,MainPID"]).stdout.decode()
+    except SwitchError as exc:
+        detail = str(exc).lower()
+        if any(marker in detail for marker in _OFFLINE_ERRORS):
+            return OFFLINE
+        raise
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
     if values.get("LoadState") != "loaded":
         raise SwitchError(f"{SERVICE} is not installed")
@@ -177,6 +209,7 @@ def service_state():
         children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
         watchers = {}
         persistence = []
+        expected_daemon = os.fsencode(daemon_path())
         for child in children:
             args = Path(f"/proc/{child}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
             if not args:
@@ -184,7 +217,7 @@ def service_state():
             name = Path(os.fsdecode(args[0])).name
             if name == "wl-paste" and b"--type" in args:
                 kind = os.fsdecode(args[args.index(b"--type") + 1])
-                expected = [b"--watch", os.fsencode(DAEMON), b"--store"]
+                expected = [b"--watch", expected_daemon, b"--store"]
                 if args[-3:] != expected:
                     raise SwitchError(
                         "The running clipboard daemon needs a one-time update. Run "
@@ -241,14 +274,16 @@ def update_launch_environments(db):
 
 
 def switch(mode, migrate=False):
-    checked_path(STATE_DIR)
+    checked_path(state_dir())
+    env_path = db_env_file()
+    persist_path = state_file()
     target = ram_db() if mode == "ram" else disk_db()
     desired_state = b"false\n" if mode == "ram" else b"true\n"
     desired_env = f'CLIPHIST_DB_PATH="{target}"\n'.encode()
-    with locked(LOCK_FILE):
+    with locked(lock_file()):
         before = service_state()
         previous = current_db()
-        old_files = {p: p.read_bytes() if regular_file(p) else None for p in (DB_ENV_FILE, STATE_FILE)}
+        old_files = {p: p.read_bytes() if regular_file(p) else None for p in (env_path, persist_path)}
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         validate_db(target)
         if migrate:
@@ -261,11 +296,12 @@ def switch(mode, migrate=False):
         try:
             # Readers choose either the complete old path or complete new path.
             # Store callbacks hold the same lock shared until their DB commit.
-            write_atomic(DB_ENV_FILE, desired_env)
-            write_atomic(STATE_FILE, desired_state)
-            run(["systemctl", "--user", "set-environment", f"CLIPHIST_DB_PATH={target}"])
-            if service_state() != before:
-                raise SwitchError("Clipboard service changed during the switch")
+            write_atomic(env_path, desired_env)
+            write_atomic(persist_path, desired_state)
+            if before is not OFFLINE:
+                run(["systemctl", "--user", "set-environment", f"CLIPHIST_DB_PATH={target}"])
+                if service_state() != before:
+                    raise SwitchError("Clipboard service changed during the switch")
         except (OSError, SwitchError, KeyboardInterrupt) as exc:
             failures = []
             for path, data in old_files.items():
@@ -277,17 +313,24 @@ def switch(mode, migrate=False):
                         write_atomic(path, data)
                 except OSError as restore_error:
                     failures.append(str(restore_error))
-            try:
-                run(["systemctl", "--user", "set-environment", f"CLIPHIST_DB_PATH={previous}"])
-            except SwitchError as restore_error:
-                failures.append(str(restore_error))
+            if before is not OFFLINE:
+                try:
+                    run(["systemctl", "--user", "set-environment", f"CLIPHIST_DB_PATH={previous}"])
+                except SwitchError as restore_error:
+                    failures.append(str(restore_error))
             if failures:
                 raise SwitchError(f"Switch failed ({exc}); rollback needs attention: {'; '.join(failures)}") from exc
             raise SwitchError(f"Switch failed; previous configuration restored: {exc}") from exc
-        # Keep supplementary propagation serialized as well, so two concurrent
-        # callers cannot publish their session environments in reverse order.
-        update_launch_environments(target)
-    suffix = "" if before else " (clipboard service is stopped; applies when it starts)"
+        if before is not OFFLINE:
+            # Keep supplementary propagation serialized as well, so two concurrent
+            # callers cannot publish their session environments in reverse order.
+            update_launch_environments(target)
+    if before is OFFLINE:
+        suffix = " (no systemd user session; applies on next login)"
+    elif before is None:
+        suffix = " (clipboard service is stopped; applies when it starts)"
+    else:
+        suffix = ""
     say(f"Clipboard storage: {'RAM' if mode == 'ram' else 'disk'} → {target}{suffix}")
     return target
 
@@ -301,16 +344,26 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--ram", action="store_true")
     group.add_argument("--disk", action="store_true")
+    group.add_argument("--status", action="store_true", help="print active storage mode (ram or disk) without modifying state")
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--migrate", action="store_true", help="copy the other history only if the destination does not exist")
     args = parser.parse_args()
     QUIET = args.quiet
+    if args.status:
+        if args.migrate:
+            parser.error("--status cannot be combined with --migrate")
+        try:
+            print("ram" if current_db() == ram_db() else "disk")
+        except (OSError, ValueError, SwitchError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if os.geteuid() == 0:
         parser.error("Run as your desktop user, not root")
     mode = "ram" if args.ram else "disk" if args.disk else None
     if mode is None:
         if not sys.stdin.isatty():
-            parser.error("Use --ram or --disk outside an interactive terminal")
+            parser.error("Use --ram, --disk, or --status outside an interactive terminal")
         print("Clipboard storage\n1) RAM — lost on reboot\n2) Disk — retained across reboots")
         try:
             choice = input("Select [1/2] (default 1): ").strip()

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #d: Unified Dusky Wayland Clipboard Daemon (cliphist text, cliphist image, wl-clip-persist)
 set -euo pipefail
+shopt -s nullglob
 umask 077
 
 export LC_ALL=C
@@ -39,7 +40,10 @@ if [[ ${1:-} == --store ]]; then
     settings="${XDG_CONFIG_HOME:-$HOME/.config}/dusky/settings"
     mkdir -p -- "$settings"
     exec {backend_fd}<>"$settings/.clipboard_backend.lock"
-    flock --shared "$backend_fd"
+    if ! flock --shared --timeout 20 "$backend_fd"; then
+        printf '[ERROR] Timed out waiting for clipboard backend lock\n' >&2
+        exit 1
+    fi
     load_env
     # Capture app-marked private copies too; cliphist otherwise skips sensitive.
     export CLIPBOARD_STATE=data
@@ -65,7 +69,6 @@ if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
     exit 1
 fi
 
-
 load_env
 
 SELF=$(realpath -e -- "${BASH_SOURCE[0]}")
@@ -76,8 +79,19 @@ TEXT_PID=0
 IMAGE_PID=0
 RUNNING=1
 RELOAD_REQUESTED=0
+CLEANED_UP=0
 
-start_persist() {
+child_is_live() {
+    local pid="$1" stat state
+    (( pid > 0 )) || return 1
+    [[ -r /proc/$pid/stat ]] || return 1
+    IFS= read -r stat < "/proc/$pid/stat" 2>/dev/null || return 1
+    stat="${stat##*) }"
+    state="${stat%% *}"
+    [[ -n $state && $state != [ZXx] ]]
+}
+
+start_children() {
     /usr/bin/wl-clip-persist \
         --clipboard regular \
         --write-timeout 8000 \
@@ -85,49 +99,64 @@ start_persist() {
         --reconnect-tries 0 \
         --reconnect-delay 100 &
     PERSIST_PID=$!
-}
 
-start_watchers() {
     /usr/bin/wl-paste --type text --watch "$SELF" --store &
     TEXT_PID=$!
+
     /usr/bin/wl-paste --type image --watch "$SELF" --store &
     IMAGE_PID=$!
 }
 
-stop_watchers() {
-    local old_t=$TEXT_PID old_i=$IMAGE_PID
+cleanup_all() {
+    (( CLEANED_UP )) && return 0
+    CLEANED_UP=1
+    RUNNING=0
+
+    local -a pids=() remaining=()
+    local pid i
+
+    for pid in "$PERSIST_PID" "$TEXT_PID" "$IMAGE_PID"; do
+        (( pid > 0 )) && pids+=("$pid")
+    done
+    PERSIST_PID=0
     TEXT_PID=0
     IMAGE_PID=0
-    if [[ $old_t -gt 0 ]] && kill -0 "$old_t" 2>/dev/null; then
-        kill -TERM "$old_t" 2>/dev/null || true
-    fi
-    if [[ $old_i -gt 0 ]] && kill -0 "$old_i" 2>/dev/null; then
-        kill -TERM "$old_i" 2>/dev/null || true
-    fi
-    # Reap before replacing the watchers. HUP only sets a flag now, so it can
-    # interrupt wait without recursively launching another pair of children.
-    local pid
-    for pid in "$old_t" "$old_i"; do
-        (( pid > 0 )) || continue
-        while kill -0 "$pid" 2>/dev/null; do
-            wait "$pid" 2>/dev/null || :
-        done
-    done
-}
 
-cleanup_all() {
-    RUNNING=0
-    stop_watchers
-    if [[ $PERSIST_PID -gt 0 ]] && kill -0 "$PERSIST_PID" 2>/dev/null; then
-        kill -TERM "$PERSIST_PID" 2>/dev/null || true
-        PERSIST_PID=0
-    fi
+    (( ${#pids[@]} )) || return 0
+
+    for pid in "${pids[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+
+    # Reap zombies immediately via /proc state and bound graceful shutdown to
+    # ~1s so SIGKILL escalation always finishes inside systemd's TimeoutStopSec.
+    remaining=("${pids[@]}")
+    for (( i = 0; i < 50; i++ )); do
+        pids=()
+        for pid in "${remaining[@]}"; do
+            if child_is_live "$pid"; then
+                pids+=("$pid")
+            else
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        remaining=("${pids[@]}")
+        (( ${#remaining[@]} )) || return 0
+        sleep 0.02
+    done
+
+    for pid in "${remaining[@]}"; do
+        kill -KILL "$pid" 2>/dev/null || true
+    done
+    for pid in "${remaining[@]}"; do
+        wait "$pid" 2>/dev/null || true
+    done
 }
 
 # Invoked by the signal trap below.
 # shellcheck disable=SC2329
 on_term() {
-    cleanup_all
+    RUNNING=0
     exit 0
 }
 
@@ -143,8 +172,7 @@ trap on_term SIGTERM SIGINT
 trap on_hup SIGHUP
 trap cleanup_all EXIT
 
-start_persist
-start_watchers
+start_children
 
 # Kernel-sleeping supervisor loop using bash 5+ wait -p -n
 while [[ $RUNNING -eq 1 ]]; do
@@ -165,7 +193,7 @@ while [[ $RUNNING -eq 1 ]]; do
         continue
     fi
     # If any daemon unexpectedly terminates, trigger full clean restart via systemd
-    if ! kill -0 "$PERSIST_PID" 2>/dev/null || ! kill -0 "$TEXT_PID" 2>/dev/null || ! kill -0 "$IMAGE_PID" 2>/dev/null; then
+    if ! child_is_live "$PERSIST_PID" || ! child_is_live "$TEXT_PID" || ! child_is_live "$IMAGE_PID"; then
         printf '[ERROR] Clipboard child exited: pid=%s status=%s (persist=%s text=%s image=%s); requesting service restart\n' \
             "${FINISHED_PID:-unknown}" "$child_status" "$PERSIST_PID" "$TEXT_PID" "$IMAGE_PID" >&2
         cleanup_all

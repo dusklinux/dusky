@@ -7,6 +7,8 @@
 --
 -- NOTE: Environment variables are set directly in this file, which is
 -- sourced before Hyprland starts and applies to the full session.
+-- Do NOT statically override CLIPHIST_DB_PATH here; it is managed dynamically
+-- by the clipboard persistence switcher (~/.config/dusky/settings/cliphist_db_env).
 --
 -- Syntax:
 --   hl.env("XCURSOR_SIZE",    "24")
