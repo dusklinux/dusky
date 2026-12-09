@@ -829,7 +829,7 @@ show_tools_menu() {
                 run_app "$SCRIPTS_DIR/rofi/dusky_rofi_screenshot.sh"
                 ;;
             '  Calculator')
-                run_app "$SCRIPTS_DIR/rofi/calculator.sh"
+                run_app dusky_calculator
                 ;;
             '  Clipboard History')
                 run_app "$SCRIPTS_DIR/rofi/rofi_clipboard.sh"

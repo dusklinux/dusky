@@ -203,7 +203,7 @@
         "format": "",
         "tooltip": true,
         "tooltip-format": "Calculator",
-        "on-click": "dusky-run pkill rofi; ~/user_scripts/rofi/calculator.sh"
+        "on-click": "dusky_calculator"
     },
 
     "custom/net-speed": {

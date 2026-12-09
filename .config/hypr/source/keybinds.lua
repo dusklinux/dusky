@@ -95,7 +95,7 @@ hl.bind(
 
 hl.bind(
     "SUPER + CTRL + SHIFT + SPACE",
-    hl.dsp.exec_cmd("pkill rofi; " .. dusky_scripts .. "rofi/calculator.sh"),
+    hl.dsp.exec_cmd("dusky_calculator"),
     { description = "Calculator" }
 )
 
