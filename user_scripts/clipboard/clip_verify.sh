@@ -486,7 +486,7 @@ def suite(script):
         assert (f.root / 'regular.copy').read_bytes() == values[0]
         ok('real fzf Enter selection reaches copy sink unchanged')
 
-        # Fuzzy matching + chronological tie-breaking, Alt-R raw mode, Field 6 isolation, and icon-in-text filter isolation.
+        # Exact default search, cursor snap-to-top (no --track hijack), opt-in 'fuzzy history tie-breaking, Alt-R raw mode, and filter isolation.
         f.ui('--wipe')
         for pin in (f.root / 'data/rofi-cliphist/pins').glob('*.pin'):
             pin.unlink()
@@ -501,17 +501,45 @@ def suite(script):
             # Clean Field 1 without row-number prefixes: '1' must not match digit-free text entries.
             u.http('change-query(1)+wait')
             u.wait(lambda s: s['query'] == '1' and s['progress'] == 100 and s['matchCount'] == 0)
-            # Fuzzy query matches both entries and ranks the newer entry first via --scheme=history tiebreak=index.
+            # Default --exact search must NEVER match scattered characters across an unrelated clip.
             u.http('change-query(fztgo)+wait')
-            state = u.wait(lambda s: s['query'] == 'fztgo' and s['progress'] == 100 and s['matchCount'] == 2)
+            u.wait(lambda s: s['query'] == 'fztgo' and s['progress'] == 100 and s['matchCount'] == 0)
+            # Opt-in fuzzy ('term) matches both entries and ranks the newer entry first via --scheme=history tiebreak=index.
+            u.http("change-query('fztgo)+wait")
+            state = u.wait(lambda s: s['query'] == "'fztgo" and s['progress'] == 100 and s['matchCount'] == 2)
             assert state['current']['text'].split('\x1f')[2] == new_fuzzy
             assert old_fuzzy in [m['text'].split('\x1f')[2] for m in state['matches']]
-            # Alt-R toggles fzf raw mode (exposing FZF_RAW=0|1) and toggles back off cleanly.
+            # Scrolling to an older entry and typing real keystrokes must snap cursor to position 0 (newest match).
+            u.http('clear-query+wait+last')
+            u.wait(lambda s: s['query'] == '' and s['progress'] == 100 and s['current']['text'].split('\x1f')[2] == old_fuzzy)
+            u.key(b'fuzzy_target')
+            state = u.wait(lambda s: s['query'] == 'fuzzy_target' and s['progress'] == 100 and s['matchCount'] == 2 and s['position'] == 0)
+            assert state['current']['text'].split('\x1f')[2] == new_fuzzy
+            # Reloading (Ctrl-R) from an older entry tracks it, auto-clears +t on result-final, and typing snaps back to newest top match.
+            u.http('clear-query+wait+last')
+            u.wait(lambda s: s['query'] == '' and s['progress'] == 100 and s['current']['text'].split('\x1f')[2] == old_fuzzy)
+            u.key(b'\x12')
+            u.wait(lambda s: not s['reading'] and s['progress'] == 100 and s['current']['text'].split('\x1f')[2] == old_fuzzy)
+            u.key(b'fuzzy_target')
+            state = u.wait(lambda s: s['query'] == 'fuzzy_target' and s['progress'] == 100 and s['matchCount'] == 2 and s['position'] == 0)
+            assert state['current']['text'].split('\x1f')[2] == new_fuzzy
+            # Alt-R toggles raw mode while keeping focus anchored on the matched clip, then toggles back off cleanly.
             assert u.env_var('FZF_RAW', 'UNSET') == 'UNSET'
             u.key(b'\x1br')
-            assert u.env_var('FZF_RAW', 'UNSET') in ('0', '1')
+            assert u.env_var('FZF_RAW', 'UNSET') == '1'
+            assert u.http()['current']['text'].split('\x1f')[2] == new_fuzzy
             u.key(b'\x1br')
             assert u.env_var('FZF_RAW', 'UNSET') == 'UNSET'
+            # Preset filters (Alt-T) from an older scrolled entry after Ctrl-R must also clear tracking and snap to position 0.
+            u.http('clear-query+wait+last')
+            u.wait(lambda s: s['query'] == '' and s['progress'] == 100 and s['current']['text'].split('\x1f')[2] == old_fuzzy)
+            u.key(b'\x12')
+            u.wait(lambda s: not s['reading'] and s['progress'] == 100 and s['current']['text'].split('\x1f')[2] == old_fuzzy)
+            u.key(b'\x1bt')
+            state = u.wait(lambda s: s['progress'] == 100 and s['matchCount'] == 3 and s['position'] == 0)
+            assert state['current']['text'].split('\x1f')[2] == icon_text
+            u.key(b'\x1bx')
+            u.wait(lambda s: s['query'] == '' and s['progress'] == 100 and s['matchCount'] == 4 and s['position'] == 0)
             # Icon inside text must not trigger Alt-I image filter, and must remain visible under Alt-T text filter.
             u.key(b'\x1bi')
             state = u.wait(lambda s: s['query'] == '^󰋩 ' and s['progress'] == 100 and s['matchCount'] == 1)
@@ -522,7 +550,7 @@ def suite(script):
             assert icon_text in matched_ids and img_only not in matched_ids
         finally:
             assert u.close() == 0
-        ok('fuzzy history tie-breaking, Alt-R raw mode, digit search isolation, and icon-in-text filter isolation')
+        ok("exact default search, cursor snap-to-top, opt-in 'fuzzy tie-breaking, Alt-R raw mode, and filter isolation")
 
         # Wipe banner auto-restore (CLIPFZF_WIPE_ARM_SECONDS=1) and Ctrl-R reload disarm.
         f.setstate()

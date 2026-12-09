@@ -2234,7 +2234,7 @@ show_menu() {
     # Every command string below is pure ASCII and free of fzf's action-argument
     # metacharacters; the script path travels in $CLIPFZF_SELF instead.
     local -a args=(
-        --multi --ansi --cycle --layout=reverse --scheme=history
+        --multi --ansi --exact --cycle --layout=reverse --scheme=history
         --with-shell='bash -c'
         --margin=0 --padding=0 --highlight-line --ellipsis=''
         --scrollbar='│┃' --gutter-raw='▎'
@@ -2242,7 +2242,7 @@ show_menu() {
         --info=inline-right
         --pointer='▌' --marker='┃'
         --delimiter="$SEP" --with-nth=1 --nth=1
-        --track '--id-nth=2,3,4,5'
+        '--id-nth=2,3,4,5'
         --preview="$SELF_REF --preview {2} {3} {4} {5}"
         --preview-window="${STATE[PREVIEW_LAYOUT]}"
         --preview-wrap-sign=''
@@ -2250,7 +2250,7 @@ show_menu() {
         --color="label:bold,preview-scrollbar:${MATUGEN_ACCENT},nomatch:dim:strip"
 
         --bind="alt-m:transform:$SELF_REF --toggle-vim"
-        --bind="alt-r:toggle-raw"
+        --bind="alt-r:track-current+toggle-raw"
         --bind="f1:transform:$SELF_REF --toggle-help"
         --bind="esc:transform:$SELF_REF --key-escape"
         --bind="alt-w:transform:$SELF_REF --confirm-wipe"
@@ -2270,15 +2270,17 @@ show_menu() {
         --bind="alt-down:transform:$SELF_REF --resize-preview down"
 
         # Prefix-anchored filters target Field 1 only (never row numbers or icons mid-text).
-        --bind="alt-t:show-input+change-query(!^$ICON_IMG !^$ICON_PIN !^$ICON_BIN )+search(!^$ICON_IMG !^$ICON_PIN !^$ICON_BIN )+$filter_mode_action"
-        --bind="alt-i:show-input+change-query(^$ICON_IMG )+search(^$ICON_IMG )+$filter_mode_action"
-        --bind="alt-p:show-input+change-query(^$ICON_PIN )+search(^$ICON_PIN )+$filter_mode_action"
-        --bind="alt-b:show-input+change-query(^$ICON_BIN )+search(^$ICON_BIN )+$filter_mode_action"
-        --bind="alt-x:show-input+clear-query+search()+$filter_mode_action"
+        --bind="alt-t:untrack-current+first+show-input+change-query(!^$ICON_IMG !^$ICON_PIN !^$ICON_BIN )+search(!^$ICON_IMG !^$ICON_PIN !^$ICON_BIN )+$filter_mode_action"
+        --bind="alt-i:untrack-current+first+show-input+change-query(^$ICON_IMG )+search(^$ICON_IMG )+$filter_mode_action"
+        --bind="alt-p:untrack-current+first+show-input+change-query(^$ICON_PIN )+search(^$ICON_PIN )+$filter_mode_action"
+        --bind="alt-b:untrack-current+first+show-input+change-query(^$ICON_BIN )+search(^$ICON_BIN )+$filter_mode_action"
+        --bind="alt-x:untrack-current+first+show-input+clear-query+search()+$filter_mode_action"
 
         --bind="alt-a:execute-silent($SELF_REF --batch-pin {+f})+reload-sync($SELF_REF --list)+clear-multi"
         --bind="alt-d:execute-silent($SELF_REF --batch-delete {+f})+reload-sync($SELF_REF --list)+clear-multi"
-        --bind="ctrl-r:reload-sync($SELF_REF --list)"
+        --bind="ctrl-r:track-current+reload-sync($SELF_REF --list)"
+        --bind='result-final:untrack-current'
+        --bind='change:untrack-current+first'
 
         # Vim keys are declared once; standard mode unbinds them internally on start.
         --bind='j:down' --bind='k:up' --bind='g:first' --bind='G:last'
