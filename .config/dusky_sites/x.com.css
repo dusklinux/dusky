@@ -284,4 +284,27 @@
     .jetfuel-style-root a.jf-element {
         color: var(--primary) !important;
     }
+
+    /* Poll fill overlay: darken light primary fill so overlay text stays readable */
+    div[class*="--poll-choice-share"] {
+        background-color: var(--primary_container) !important;
+    }
+
+    div[class*="--poll-choice-share"] div {
+        background-color: var(--primary_container) !important;
+    }
+
+    div[class*="--poll-choice-share"] * {
+        color: var(--on_surface) !important;
+    }
+
+    /* Toast: dark surface with light text */
+    [class*="--x-toast-bg"] {
+        background-color: var(--surface_container_highest) !important;
+        color: var(--on_surface) !important;
+    }
+
+    [class*="--x-toast-bg"] * {
+        color: var(--on_surface) !important;
+    }
 }
