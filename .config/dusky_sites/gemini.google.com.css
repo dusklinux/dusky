@@ -88,11 +88,11 @@
         --gem-sys-color--image-stop: var(--surface_container_highest) !important;
         --gem-sys-color--universal-stop: var(--outline_variant) !important;
         --gem-sys-color--outline-gradient-stop-1: var(--secondary) !important;
-        --gem-sys-color--outline-gradient-stop-2: var(--on_primary_container) !important;
+        --gem-sys-color--outline-gradient-stop-2: var(--surface_container_highest) !important;
         --gem-sys-color--outline-gradient-stop-3: var(--primary) !important;
         --gem-sys-color--outline-solid-1: var(--secondary) !important;
         --gem-sys-color--outline-solid-2: var(--primary) !important;
-        --gem-sys-color--outline-solid-3: var(--on_surface) !important;
+        --gem-sys-color--outline-solid-3: var(--outline) !important;
         --gem-sys-color--text-basic-stop-high: var(--primary) !important;
         --gem-sys-color--text-basic-stop-low: var(--surface_container_high) !important;
         --gem-sys-color--text-advanced-stop-high: var(--tertiary) !important;
@@ -773,6 +773,14 @@
     }
 
     /* ── Verified Structural Exceptions ── */
+    bard-sidenav {
+        background-color: var(--surface_container_low) !important;
+    }
+
+    input-area-v2 {
+        background-color: var(--surface_container_low) !important;
+    }
+
     .ia-redesign infinite-scroller {
         --bottom-gradient-color: transparent !important;
         --top-gradient-color: transparent !important;
