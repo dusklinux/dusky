@@ -1,0 +1,57 @@
+# ==============================================================================
+# Outer Wilds Profile
+# ==============================================================================
+# Engine: Unity (Windows, Mono) via Wine-Staging + DXVK (D3D11 -> Vulkan).
+# Target: steamclient_loader_x64.exe (ColdClientLoader) -> OuterWilds.exe
+# Notes: jc141 e-w release. Game root is DwarFS + fuse-overlayfs union;
+# saves/settings persist in files/overlay-storage via the overlay.
+
+extends = "base_wine_dxvk"
+
+[meta]
+id = "outer_wilds"
+name = "Outer Wilds"
+version = "1.1.16.1372"
+icon = "applications-games"
+developer = "Mobius Digital"
+genre = "Adventure / Exploration"
+description = "Explore a handcrafted solar system trapped in an endless time loop. Every loop reveals new secrets — and the clock is always ticking."
+
+[paths]
+game_dir = "/mnt/media/games/good_quality/Outer.Wilds-jc141"
+dwarfs_image = "files/game-root.dwarfs"
+dwarfs_mount = "files/.game-root-mnt"
+overlay_dir = "files/game-root"
+overlay_storage = "files/overlay-storage"
+overlay_work = "files/.game-root-work"
+executable = "steamclient_loader_x64.exe"
+arguments = []
+
+[runtime]
+type = "wine"
+
+[runtime.wine]
+prefix_dir = "files/wine-prefix-ew"
+arch = "win64"
+sync_mode = "fsync"
+dxvk = true
+vkd3d = true
+
+[runtime.wine.dll_overrides]
+"winemenubuilder.exe" = "d"
+mshtml = "d"
+dxgi = "n,b"
+d3d11 = "n,b"
+d3d12 = "n,b"
+d3d9 = "n,b"
+
+[graphics]
+gpu = "auto"
+
+[graphics.gamescope]
+enabled = false
+
+[performance]
+gamemode = true
+mangohud = false
+fps_limit = 60
