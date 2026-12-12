@@ -269,7 +269,7 @@ def build_standard_glance(suffix, label_name, group_name="Modules", expanded=Fal
             key="layer",
             scope=scope,
             type_="cycle",
-            default="overlay" if suffix == "hud" else "top",
+            default="overlay" if suffix in ("hud", "gpu-power", "gpu-usage", "gpu-mem") else "top",
             options=["background", "bottom", "top", "overlay"],
             parent_ref=uid,
             extended_help="**Window Layering**\n\nArranges the widget at the specified layer relative to normal windows. Using `overlay` will cause notifications to be displayed above fullscreen windows."
