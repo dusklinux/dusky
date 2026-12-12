@@ -34,7 +34,7 @@ type = "wine"
 [runtime.wine]
 prefix_dir = "files/wine-prefix-ew"
 arch = "win64"
-sync_mode = "fsync"
+sync_mode = "auto"
 # dGPU via OpenGL/WineD3D: this system's Nvidia Vulkan ICD refuses loader
 # negotiation (vk_icdGetInstanceProcAddr returns NULL), while its GL/EGL
 # stack works when the vendor manifest is forced (see [env] below).
@@ -51,13 +51,14 @@ d3d9 = "n,b"
 
 [graphics]
 gpu = "discrete"
+gl_threaded = true
 
 [graphics.gamescope]
 enabled = false
 
 [performance]
 gamemode = true
-mangohud = false
+mangohud = true
 fps_limit = 60
 
 [env]
@@ -67,3 +68,5 @@ fps_limit = 60
 __EGL_VENDOR_LIBRARY_FILENAMES = "$HOME/.local/share/outer-wilds-nvidia/10_nvidia.json"
 __GLX_VENDOR_LIBRARY_NAME = "nvidia"
 __NV_PRIME_RENDER_OFFLOAD = "1"
+# Headless 60 FPS cap for WineD3D during normal play (overridden via --set during captures).
+MANGOHUD_CONFIG = "fps_limit=60,no_display"
