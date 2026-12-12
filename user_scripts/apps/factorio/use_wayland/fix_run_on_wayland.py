@@ -273,7 +273,8 @@ def find_game_dir(guess):
         # local.config is NOT required -- fresh jc141 repacks may not ship one
         # (the launcher auto-generates it, and we create+wiring it ourselves).
         if (os.path.isfile(os.path.join(c, "start.n.sh"))
-                or os.path.isfile(os.path.join(c, "space.age.sh"))):
+                or os.path.isfile(os.path.join(c, "space.age.sh"))
+                or os.path.isfile(os.path.join(c, "game", "bin", "x64", "factorio"))):
             return c
     return None
 
