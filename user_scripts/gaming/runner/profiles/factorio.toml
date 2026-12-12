@@ -14,7 +14,7 @@ genre = "Automation / Strategy"
 description = "Build and maintain automated factories on an alien planet. Factorio 2.1 Space Age (native Linux build)."
 
 [paths]
-game_dir = "/mnt/media/games/installed_games/factorio_2.1.26"
+game_dir = "/mnt/media/games/installed_games/factorio_2.1.26/Factorio"
 executable = "game/bin/x64/factorio"
 working_dir = "game"
 arguments = []
