@@ -922,7 +922,7 @@ GPU_IDLE_PATH="" GPU_IDLE_DISCOVER=-5
 GPU_RC6_LAST=-1 GPU_RC6_TIME=0
 GPU_MEM_LAST=-15 GPU_MEM_CACHE=N/A
 GPU_TEMP_LAST=-5
-GPU_NV_SEC=-1 GPU_NV_POWER=N/A GPU_NV_USAGE=N/A GPU_NV_MEM=N/A GPU_NV_TEMP=N/A
+GPU_NV_SEC=-2 GPU_NV_POWER=N/A GPU_NV_USAGE=N/A GPU_NV_MEM=N/A GPU_NV_TEMP=N/A
 GPU_TEMP_FILES=()
 
 if [[ "$MODE" == --gpu-power || "$MODE" == --gpu-usage ||
@@ -978,8 +978,8 @@ nvidia_snapshot() {
     if [[ "$memory" =~ ^[0-9]{1,12}$ ]]; then
         GPU_NV_MEM="$((10#$memory))MB"
     fi
-    if [[ "$temp" =~ ^[0-9]{1,3}$ ]]; then
-        GPU_NV_TEMP="$((10#$temp))°C"
+    if [[ "$temp" =~ ^([0-9]{1,3})(\.[0-9]+)?$ ]]; then
+        GPU_NV_TEMP="$((10#${BASH_REMATCH[1]}))°C"
     fi
     GPU_NV_SEC=$SECONDS
     return 0

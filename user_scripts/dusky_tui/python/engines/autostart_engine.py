@@ -369,23 +369,37 @@ class AutostartLuaEngine(HyprlandLuaEngine):
     @staticmethod
     def _canonical_command(key, meta):
         """Resolve hardware only when enabling a new dashboard command."""
-        gpu_modes = {'glance_gpu_power': '--gpu-power', 'glance_gpu_usage': '--gpu-usage', 'glance_gpu_mem': '--gpu-mem'}
+        gpu_modes = {
+            'glance_gpu_power': '--gpu-power',
+            'glance_gpu_usage': '--gpu-usage',
+            'glance_gpu_mem': '--gpu-mem',
+            'glance_hud': '--hud',
+        }
         disk_modes = {'glance_disk_read': '--disk-read', 'glance_disk_write': '--disk-write', 'glance_disk_temp': '--disk-temp'}
         arguments = None
         if key in gpu_modes:
             vendors = {'0x8086': 'intel', '0x1002': 'amd', '0x10de': 'nvidia'}
-            for card in sorted(Path('/sys/class/drm').glob('card*')):
+            candidates = []
+            for card in Path('/sys/class/drm').glob('card*'):
                 if not re.fullmatch(r'card[0-9]+', card.name):
                     continue
                 try:
-                    vendor = vendors.get((card / 'device/vendor').read_text(encoding='ascii').strip())
+                    vendor = vendors.get((card / 'device/vendor').read_text(encoding='ascii').strip().lower())
                 except OSError:
                     continue
-                if vendor:
-                    arguments = [gpu_modes[key], card.name, vendor]
-                    break
-            if arguments is None:
+                if not vendor:
+                    continue
+                try:
+                    boot_vga = (card / 'device/boot_vga').read_text(encoding='ascii').strip() == '1'
+                except OSError:
+                    boot_vga = False
+                candidates.append((boot_vga, int(card.name[4:]), card.name, vendor))
+            if not candidates:
+                if key == 'glance_hud':
+                    return meta['canonical']
                 raise ValueError('No supported DRM GPU found for this dashboard.')
+            _, _, card_name, vendor = min(candidates)
+            arguments = [gpu_modes[key], card_name, vendor]
         elif key in disk_modes:
             for device in sorted(Path('/sys/class/block').iterdir()):
                 if (device / 'device').exists() and not (device / 'partition').exists():

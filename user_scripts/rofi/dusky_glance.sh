@@ -330,19 +330,21 @@ while true; do
         '  Gaming HUD')
             # Dynamic GPU Scan for HUD
             gpu_list=()
-            for card in /sys/class/drm/card[0-9]; do
+            for card in /sys/class/drm/card[0-9]*; do
+                [[ "${card##*/}" =~ ^card[0-9]+$ ]] || continue
                 [[ -r "$card/device/vendor" ]] || continue
-                vendor=$(cat "$card/device/vendor")
+                vendor=""
+                { IFS= read -r vendor < "$card/device/vendor"; } 2>/dev/null || continue
                 vendor_lbl=""
                 case "${vendor,,}" in
                     0x8086) vendor_lbl="Intel" ;;
                     0x1002) vendor_lbl="AMD" ;;
                     0x10de) vendor_lbl="NVIDIA" ;;
-                    *)      vendor_lbl="GPU" ;;
+                    *)      continue ;;
                 esac
                 
                 power_state=""
-                [[ -r "$card/device/power_state" ]] && power_state=$(cat "$card/device/power_state" 2>/dev/null)
+                [[ -r "$card/device/power_state" ]] && { IFS= read -r power_state < "$card/device/power_state"; } 2>/dev/null || true
                 
                 card_name=""
                 if [[ "$power_state" != D3* ]]; then
@@ -355,12 +357,17 @@ while true; do
                 [[ -z "$card_name" ]] && card_name="${vendor_lbl} GPU"
                 
                 boot_vga=0
-                [[ -r "$card/device/boot_vga" ]] && boot_vga=$(cat "$card/device/boot_vga" 2>/dev/null)
+                [[ -r "$card/device/boot_vga" ]] && { IFS= read -r boot_vga < "$card/device/boot_vga"; } 2>/dev/null || true
                 
+                entry="${card##*/}|$card_name|$vendor_lbl|$power_state"
                 if [[ "$boot_vga" == "1" ]]; then
-                    gpu_list=("${card##*/}|$card_name|$vendor_lbl|$power_state" "${gpu_list[@]:-}")
+                    if (( ${#gpu_list[@]} > 0 )); then
+                        gpu_list=("$entry" "${gpu_list[@]}")
+                    else
+                        gpu_list=("$entry")
+                    fi
                 else
-                    gpu_list+=("${card##*/}|$card_name|$vendor_lbl|$power_state")
+                    gpu_list+=("$entry")
                 fi
             done
             
@@ -375,24 +382,26 @@ while true; do
             else
                 while true; do
                     declare -a card_opts=()
+                    declare -a card_entries=()
                     for entry in "${gpu_list[@]}"; do
+                        [[ -n "$entry" ]] || continue
                         IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
+                        [[ -n "$c_node" && -n "$c_vend" ]] || continue
                         if [[ "$c_pstate" == D3* ]]; then
-                            card_opts+=("󰤄  $c_vend ($c_pstate)")
+                            card_opts+=("󰤄  $c_vend ($c_node, $c_pstate)")
                         else
-                            card_opts+=("󰢮  $c_vend (Active)")
+                            card_opts+=("󰢮  $c_vend ($c_node, Active)")
                         fi
+                        card_entries+=("$entry")
                     done
                     card_opts+=("  Back")
-                    
+
                     cardchoice=$(printf '%s\n' "${card_opts[@]}" | "${ROFI_SUB[@]}" -p "Select HUD GPU") || break
                     [[ "$cardchoice" == "  Back" ]] && break
-                    
-                    for entry in "${gpu_list[@]}"; do
-                        IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
-                        if [[ "$cardchoice" == *"$c_vend"* ]]; then
-                            selected_card="$c_node"
-                            selected_vendor="$c_vend"
+
+                    for i in "${!card_entries[@]}"; do
+                        if [[ "$cardchoice" == "${card_opts[i]}" ]]; then
+                            IFS='|' read -r selected_card selected_name selected_vendor selected_pstate <<< "${card_entries[i]}"
                             break
                         fi
                     done
@@ -410,19 +419,21 @@ while true; do
         '󰢮  GPU')
             # Dynamic GPU Scan
             gpu_list=()
-            for card in /sys/class/drm/card[0-9]; do
+            for card in /sys/class/drm/card[0-9]*; do
+                [[ "${card##*/}" =~ ^card[0-9]+$ ]] || continue
                 [[ -r "$card/device/vendor" ]] || continue
-                vendor=$(cat "$card/device/vendor")
+                vendor=""
+                { IFS= read -r vendor < "$card/device/vendor"; } 2>/dev/null || continue
                 vendor_lbl=""
                 case "${vendor,,}" in
                     0x8086) vendor_lbl="Intel" ;;
                     0x1002) vendor_lbl="AMD" ;;
                     0x10de) vendor_lbl="NVIDIA" ;;
-                    *)      vendor_lbl="GPU" ;;
+                    *)      continue ;;
                 esac
                 
                 power_state=""
-                [[ -r "$card/device/power_state" ]] && power_state=$(cat "$card/device/power_state" 2>/dev/null)
+                [[ -r "$card/device/power_state" ]] && { IFS= read -r power_state < "$card/device/power_state"; } 2>/dev/null || true
                 
                 card_name=""
                 if [[ "$power_state" != D3* ]]; then
@@ -435,12 +446,17 @@ while true; do
                 [[ -z "$card_name" ]] && card_name="${vendor_lbl} GPU"
                 
                 boot_vga=0
-                [[ -r "$card/device/boot_vga" ]] && boot_vga=$(cat "$card/device/boot_vga" 2>/dev/null)
+                [[ -r "$card/device/boot_vga" ]] && { IFS= read -r boot_vga < "$card/device/boot_vga"; } 2>/dev/null || true
                 
+                entry="${card##*/}|$card_name|$vendor_lbl|$power_state"
                 if [[ "$boot_vga" == "1" ]]; then
-                    gpu_list=("${card##*/}|$card_name|$vendor_lbl|$power_state" "${gpu_list[@]:-}")
+                    if (( ${#gpu_list[@]} > 0 )); then
+                        gpu_list=("$entry" "${gpu_list[@]}")
+                    else
+                        gpu_list=("$entry")
+                    fi
                 else
-                    gpu_list+=("${card##*/}|$card_name|$vendor_lbl|$power_state")
+                    gpu_list+=("$entry")
                 fi
             done
             
@@ -459,26 +475,26 @@ while true; do
                     IFS='|' read -r selected_card selected_name selected_vendor selected_pstate <<< "${gpu_list[0]}"
                 else
                     declare -a card_opts=()
+                    declare -a card_entries=()
                     for entry in "${gpu_list[@]}"; do
+                        [[ -n "$entry" ]] || continue
                         IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
+                        [[ -n "$c_node" && -n "$c_vend" ]] || continue
                         if [[ "$c_pstate" == D3* ]]; then
-                            card_opts+=("󰤄  $c_vend ($c_pstate)")
+                            card_opts+=("󰤄  $c_vend ($c_node, $c_pstate)")
                         else
-                            card_opts+=("󰢮  $c_vend (Active)")
+                            card_opts+=("󰢮  $c_vend ($c_node, Active)")
                         fi
+                        card_entries+=("$entry")
                     done
                     card_opts+=("  Back")
-                    
+
                     cardchoice=$(printf '%s\n' "${card_opts[@]}" | "${ROFI_SUB[@]}" -p "GPU") || break
                     [[ "$cardchoice" == "  Back" ]] && break
-                    
-                    for entry in "${gpu_list[@]}"; do
-                        IFS='|' read -r c_node c_name c_vend c_pstate <<< "$entry"
-                        if [[ "$cardchoice" == *"$c_vend"* ]]; then
-                            selected_card="$c_node"
-                            selected_name="$c_name"
-                            selected_vendor="$c_vend"
-                            selected_pstate="$c_pstate"
+
+                    for i in "${!card_entries[@]}"; do
+                        if [[ "$cardchoice" == "${card_opts[i]}" ]]; then
+                            IFS='|' read -r selected_card selected_name selected_vendor selected_pstate <<< "${card_entries[i]}"
                             break
                         fi
                     done
