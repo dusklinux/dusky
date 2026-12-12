@@ -1,7 +1,8 @@
 # ==============================================================================
 # Outer Wilds Profile
 # ==============================================================================
-# Engine: Unity (Windows, Mono) via Wine-Staging + DXVK (D3D11 -> Vulkan).
+# Engine: Unity (Windows, Mono) via Wine-Staging + WineD3D (D3D11 -> OpenGL)
+# on the discrete Nvidia GPU (see [runtime.wine] / [env] notes below).
 # Target: steamclient_loader_x64.exe (ColdClientLoader) -> OuterWilds.exe
 # Notes: jc141 e-w release. Game root is DwarFS + fuse-overlayfs union;
 # saves/settings persist in files/overlay-storage via the overlay.
@@ -34,8 +35,11 @@ type = "wine"
 prefix_dir = "files/wine-prefix-ew"
 arch = "win64"
 sync_mode = "fsync"
-dxvk = true
-vkd3d = true
+# dGPU via OpenGL/WineD3D: this system's Nvidia Vulkan ICD refuses loader
+# negotiation (vk_icdGetInstanceProcAddr returns NULL), while its GL/EGL
+# stack works when the vendor manifest is forced (see [env] below).
+dxvk = false
+vkd3d = false
 
 [runtime.wine.dll_overrides]
 "winemenubuilder.exe" = "d"
@@ -46,7 +50,7 @@ d3d12 = "n,b"
 d3d9 = "n,b"
 
 [graphics]
-gpu = "auto"
+gpu = "discrete"
 
 [graphics.gamescope]
 enabled = false
@@ -55,3 +59,11 @@ enabled = false
 gamemode = true
 mangohud = false
 fps_limit = 60
+
+[env]
+# Force WineD3D/OpenGL onto the discrete Nvidia GPU. The system Nvidia EGL
+# vendor manifest is disabled (/usr/share/glvnd/egl_vendor.d/10_nvidia.json
+# _inactive), so point glvnd at a user copy explicitly.
+__EGL_VENDOR_LIBRARY_FILENAMES = "$HOME/.local/share/outer-wilds-nvidia/10_nvidia.json"
+__GLX_VENDOR_LIBRARY_NAME = "nvidia"
+__NV_PRIME_RENDER_OFFLOAD = "1"
