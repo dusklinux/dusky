@@ -2,6 +2,7 @@ use crate::{
     Result,
     capture::command,
     document::{Document, SavedDocument},
+    process::command_detached,
 };
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
@@ -151,10 +152,10 @@ pub fn clipboard_service_warning() -> Option<String> {
 }
 
 pub fn copy(bytes: Vec<u8>, mime: &str) -> Result<()> {
-    if let Err(err) = command(
+    if let Err(err) = command_detached(
         "wl-copy",
         &["--type", mime],
-        Some(bytes),
+        bytes,
         Duration::from_secs(5),
     ) {
         if let Some(warn_msg) = clipboard_service_warning() {

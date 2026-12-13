@@ -144,6 +144,7 @@ struct Finish {
     close: bool,
     preview: bool,
     pin: bool,
+    status: &'static str,
 }
 #[derive(Clone, Debug)]
 enum Platform {
@@ -688,6 +689,7 @@ impl App {
                     close: true,
                     preview: false,
                     pin: false,
+                    status: "",
                 })
             },
             Message::Finished,
@@ -723,6 +725,12 @@ impl App {
         let save = matches!(action, Action::Save | Action::Both);
         let pin = matches!(action, Action::Pin);
         let preview = !is_preview && pin;
+        let status = match (copy, save) {
+            (true, true) => "Copied and saved",
+            (true, false) => "Copied to clipboard",
+            (false, true) => "Saved",
+            (false, false) => "Done",
+        };
         job(
             move || {
                 let (path, doc) = finish(&doc, &config, copy, save, path)?;
@@ -732,6 +740,7 @@ impl App {
                     close: !is_preview,
                     preview,
                     pin,
+                    status,
                 })
             },
             Message::Finished,
@@ -1112,6 +1121,7 @@ impl App {
                                 close: true,
                                 preview: false,
                                 pin: false,
+                                status: "Saved",
                             })
                         },
                         Message::Finished,
@@ -1240,7 +1250,7 @@ impl App {
                             }
                             return iced::exit();
                         }
-                        self.status = "Done".into();
+                        self.status = f.status.into();
                     }
                     Err(e) => {
                         #[cfg(not(test))]
@@ -2244,7 +2254,7 @@ fn scroll_frame(&mut self) -> Task<Message> {
             ),
             icon_button(
                 "copy",
-                "Copy · Ctrl+C",
+                "Copy · Ctrl+C / right-click",
                 Message::Act(Action::Copy),
                 false,
                 ink
@@ -2287,7 +2297,7 @@ fn scroll_frame(&mut self) -> Task<Message> {
                 .content_fit(iced::ContentFit::Contain),
         )
         .on_press(Message::Drag)
-        .on_right_press(Message::Act(Action::Save));
+        .on_right_press(Message::Act(Action::Copy));
         let bar_width = width.min(270.0);
         widget::stack![
             widget::pin(image).position(iced::Point::new(
@@ -2477,14 +2487,14 @@ fn scroll_frame(&mut self) -> Task<Message> {
             container(horizontal(toolbar)).max_width((bar_width - 128.0).max(1.0)),
             icon_button(
                 "copy",
-                "Copy and close · Ctrl+C",
+                "Copy and close · Ctrl+C / right-click",
                 Message::Act(Action::Copy),
                 false,
                 self.theme.palette().primary
             ),
             icon_button(
                 "save",
-                "Save and close · Ctrl+S / right-click",
+                "Save and close · Ctrl+S",
                 Message::Act(Action::Save),
                 false,
                 ink
@@ -3318,7 +3328,7 @@ impl canvas::Program<Message> for Surface<'_> {
                     && self.app.save_path.is_none()
                     && view.rect.contains(p) =>
             {
-                return Some(canvas::Action::publish(Message::Act(Action::Save)).and_capture());
+                return Some(canvas::Action::publish(Message::Act(Action::Copy)).and_capture());
             }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
                 if cursor.is_over(bounds) =>
@@ -4127,5 +4137,58 @@ mod tests {
             let restored = view.source(view.screen(native));
             assert!((restored.x - native.x).abs() < 0.001 && (restored.y - native.y).abs() < 0.001);
         }
+    }
+
+    #[test]
+    fn preview_copy_finish_updates_status_without_closing_and_editor_right_click_respects_super() {
+        let cap = Capture {
+            document: Document::new(::image::RgbaImage::new(320, 240)),
+            monitor: Monitor {
+                width: 1280,
+                height: 720,
+                scale: 1.0,
+                ..Default::default()
+            },
+            windows: vec![],
+            pointer: None,
+        };
+        let (mut preview, _) = App::boot(
+            Options::default(),
+            Config::default(),
+            cap.clone(),
+            Phase::Preview,
+            Instant::now(),
+        );
+        let doc = preview.doc().clone();
+        let _ = preview.update(Message::Finished(Ok(Finish {
+            path: PathBuf::from("capture.json"),
+            doc,
+            close: false,
+            preview: false,
+            pin: false,
+            status: "Copied to clipboard",
+        })));
+        assert_eq!(preview.phase, Phase::Preview);
+        assert!(!preview.busy);
+        assert_eq!(preview.status, "Copied to clipboard");
+
+        let (editor, _) = App::boot(
+            Options {
+                editor: true,
+                ..Default::default()
+            },
+            Config::default(),
+            cap,
+            Phase::Edit,
+            Instant::now(),
+        );
+        let surface = Surface { app: &editor };
+        let bounds = Rectangle::with_size(Size::new(640.0, 480.0));
+        let inside = mouse::Cursor::Available(iced::Point::new(320.0, 240.0));
+        let right_click = canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+        let mut state = SurfaceState::default();
+        assert!(canvas::Program::update(&surface, &mut state, &right_click, bounds, inside).is_some());
+        state.logo = true;
+        assert!(canvas::Program::update(&surface, &mut state, &right_click, bounds, inside).is_none());
     }
 }
