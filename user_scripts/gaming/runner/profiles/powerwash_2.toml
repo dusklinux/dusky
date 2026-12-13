@@ -1,0 +1,94 @@
+# ==============================================================================
+# PowerWash Simulator 2 Profile
+# ==============================================================================
+# Engine: Unity IL2CPP (Windows x64) via Wine + WineD3D (D3D11 -> OpenGL) on the
+# discrete NVIDIA GPU while the host NVIDIA Vulkan ICD is inactive.
+# Switch `dxvk = true` (or `extends = "base_proton"`) once host NVIDIA Vulkan
+# negotiation is restored for full DXVK performance.
+# Target: PowerWash Simulator 2.exe (loose install from FitGirl Repack v1.3.0.50)
+
+extends = "base_wine_dxvk"
+
+[meta]
+id          = "powerwash_2"
+name        = "PowerWash Simulator 2"
+version     = "1.3.0.50"
+icon        = "applications-games"
+developer   = "FuturLab"
+genre       = "Simulation / Casual"
+description = "PowerWash Simulator 2 (Unity IL2CPP, v1.3.0.50 + DLCs) running on the discrete NVIDIA GPU via WineD3D/OpenGL."
+
+[paths]
+game_dir    = "/mnt/media/games/installed_games/powerwash_2"
+executable  = "PowerWash Simulator 2.exe"
+working_dir = ""
+arguments   = []
+
+[runtime]
+type = "wine"
+
+[runtime.wine]
+wine_binary         = "wine"
+prefix_dir          = "$XDG_DATA_HOME/wineprefixes/powerwash_2"
+arch                = "win64"
+sync_mode           = "auto"
+debug               = "-all"
+large_address_aware = true
+# WineD3D/OpenGL fallback while the host NVIDIA Vulkan ICD is inactive; the
+# runner handles NVIDIA PRIME + GLVND EGL offload automatically.
+dxvk                = false
+vkd3d               = false
+dxvk_nvapi          = false
+disable_menubuilder = true
+hide_wine           = false
+reprovision         = false
+dll_overrides       = { "winemenubuilder.exe" = "", "mscoree" = "", "mshtml" = "" }
+redistributables    = []
+winetricks          = []
+
+[graphics]
+gpu                  = "discrete"
+vulkan_icd           = "auto"
+gl_threaded          = true
+low_latency          = false
+vsync                = "default"
+hdr                  = false
+shader_cache         = true
+shader_cache_size_gb = 12
+
+[graphics.gamescope]
+enabled = false
+
+[performance]
+gamemode  = true
+mangohud  = false
+fps_limit = 0
+
+[audio]
+driver  = "pipewire"
+quantum = 1024
+rate    = 48000
+
+[input]
+raw_input = true
+
+[runner]
+auto_mount           = false
+auto_unmount_on_exit = false
+use_systemd_scope    = true
+scope_slice          = "app-games.slice"
+inhibit_idle         = true
+inhibit_sleep        = true
+notifications        = true
+
+[sandbox]
+enabled = false
+
+[hooks]
+pre_mount    = []
+post_mount   = []
+pre_launch   = []
+post_launch  = []
+post_unmount = []
+
+[env]
