@@ -181,7 +181,7 @@ class AuditTests(unittest.TestCase):
         builder = r.EnvironmentBuilder(profile, r.resolve_paths(profile), dry_run=True)
         builder.stage_profile_env()
         with patch.object(r, 'have', return_value=True):
-            builder.stage_wine(dry_run=True, under_gamescope=False)
+            builder.stage_wine(under_gamescope=False)
         self.assertEqual(builder.env['UMU_FOLDERS_PATH'], str(r.XDG_DATA_HOME))
 
     def test_umu_rejects_silently_ignored_provisioning(self):
@@ -275,15 +275,14 @@ class AuditTests(unittest.TestCase):
             builder = r.EnvironmentBuilder(profile, r.resolve_paths(profile), dry_run=True)
             builder.gpu = intel
             builder.env['WAYLAND_DISPLAY'] = 'wayland-1'
-            builder.stage_wine(dry_run=True, under_gamescope=False)
+            builder.stage_wine(under_gamescope=False)
             self.assertNotIn('DXVK_ENABLE_NVAPI', builder.env)
             self.assertNotIn('DXVK_NVAPIHACK', builder.env)
             self.assertNotIn('nvapi', builder.env.get('WINEDLLOVERRIDES', ''))
             self.assertEqual(builder.env.get('PROTON_HIDE_NVIDIA_GPU'), '1')
-            mock_prov.assert_called_once()
-            _, kwargs = mock_prov.call_args
-            self.assertFalse(kwargs['want_nvapi'])
-            self.assertFalse(kwargs['want_dlss'])
+            mock_prov.assert_not_called()
+            self.assertFalse(builder.want_nvapi)
+            self.assertFalse(builder.want_dlss)
 
     def test_case_insensitive_executable_resolution(self):
         with tempfile.TemporaryDirectory() as td:
@@ -318,7 +317,7 @@ class AuditTests(unittest.TestCase):
         profile = self.mgr.load('game', overrides={'runtime': {'type': 'wine'}})
         builder = r.EnvironmentBuilder(profile, r.resolve_paths(profile), dry_run=True)
         builder.env['WAYLAND_DISPLAY'] = 'wayland-1'
-        builder.stage_wine(dry_run=True, under_gamescope=False)
+        builder.stage_wine(under_gamescope=False)
         self.assertEqual(builder.env.get('WINE_SKIP_GECKO_INSTALLATION'), '1')
         self.assertEqual(builder.env.get('WINE_SKIP_MONO_INSTALLATION'), '1')
 
@@ -455,7 +454,7 @@ class AuditTests(unittest.TestCase):
             env = builder.build(under_gamescope=False)
         self.assertEqual(env.get('DXVK_NVAPIHACK'), '0')
         self.assertEqual(env.get('PROTON_ENABLE_NGX_UPDATER'), '1')
-        self.assertEqual(env.get('VKD3D_CONFIG'), 'force_static_cbv,upload_hvv,dxr,dxr11')
+        self.assertEqual(env.get('VKD3D_CONFIG'), 'upload_hvv,force_static_cbv,dxr,dxr11')
         self.assertNotIn('MANGOHUD_CONFIG', env)
         ov = env.get('WINEDLLOVERRIDES', '')
         self.assertIn('d3d8', ov)
@@ -533,7 +532,7 @@ class AuditTests(unittest.TestCase):
         })
         with self.assertRaises(r.ConfigError):
             r.EnvironmentBuilder(umu_prof, r.resolve_paths(umu_prof), dry_run=True).stage_wine(
-                dry_run=True, under_gamescope=False
+                under_gamescope=False
             )
 
         # Disallowed filesystem detection via MountTable.
@@ -555,7 +554,8 @@ class AuditTests(unittest.TestCase):
         sys32 = prefix.drive_c / 'windows/system32'
         sys32.mkdir(parents=True)
         with patch.object(r, 'XDG_DATA_HOME', self.root / 'data'), \
-             patch.object(r, 'NVIDIA_WINE_DIRS', (nv_wine,)):
+             patch.object(r, 'nvidia_wine_dirs', return_value=(nv_wine,)), \
+             patch.object(r, 'discover_proton_builds', return_value=()):
             prefix.link_translators(want_dxvk=False, want_vkd3d=False, want_nvapi=True, want_dlss=True)
             prefix.link_translators(want_dxvk=False, want_vkd3d=False, want_nvapi=True, want_dlss=True)
         self.assertEqual((sys32 / 'nvofapi64.dll').read_bytes(), b'nvapi')
@@ -755,6 +755,80 @@ class GamingSetupTests(unittest.TestCase):
             self.assertIn('\nParallelDownloads = 5\n', captured[0])
             self.assertIn('\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n', captured[0])
             self.assertNotIn('#[multilib]', captured[0])
+
+    def test_detect_gpus_skips_vfio_bmc_and_software_drivers(self):
+        with tempfile.TemporaryDirectory(prefix='gs-vfio-') as tmp:
+            pci = Path(tmp) / 'pci'
+            drm = Path(tmp) / 'drm'
+            drv_root = Path(tmp) / 'drv'
+            pci.mkdir()
+            drm.mkdir()
+            for name in ('i915', 'vfio-pci', 'ast', 'simpledrm'):
+                (drv_root / name).mkdir(parents=True)
+
+            def add_dev(slot: str, vid: str, did: str, boot: str, drv: str | None) -> None:
+                d = pci / slot
+                d.mkdir()
+                (d / 'class').write_text('0x030000\n', encoding='utf-8')
+                (d / 'vendor').write_text(f'{vid}\n', encoding='utf-8')
+                (d / 'device').write_text(f'{did}\n', encoding='utf-8')
+                (d / 'boot_vga').write_text(f'{boot}\n', encoding='utf-8')
+                if drv is not None:
+                    (d / 'driver').symlink_to(drv_root / drv)
+
+            add_dev('0000:00:02.0', '0x8086', '0x46a6', '1', 'i915')
+            add_dev('0000:01:00.0', '0x10de', '0x25a0', '0', 'vfio-pci')
+            add_dev('0000:02:00.0', '0x1a03', '0x2000', '0', 'ast')
+            add_dev('0000:03:00.0', '0x8086', '0x9999', '0', 'simpledrm')
+            add_dev('0000:04:00.0', '0x1002', '0x744c', '0', None)  # unbound real dGPU
+
+            orig_path = self.gs.Path
+            def fake_path(arg):
+                if arg == '/sys/class/drm':
+                    return drm
+                if arg == '/sys/bus/pci/devices':
+                    return pci
+                return orig_path(arg)
+
+            with patch.object(self.gs, 'Path', side_effect=fake_path):
+                devs = self.gs.detect_gpus()
+            self.assertEqual([d.pci_slot for d in devs], ['0000:00:02.0', '0000:04:00.0'])
+
+    def test_runtime_dlls_present_detects_flat_ge_proton_layout(self):
+        with tempfile.TemporaryDirectory(prefix='gs-proton-') as tmp:
+            data = Path(tmp)
+            for tech, dlls in (
+                ('dxvk', ('d3d11.dll', 'dxgi.dll', 'd3d9.dll')),
+                ('vkd3d-proton', ('d3d12.dll',)),
+                ('nvapi', ('nvapi64.dll',)),
+            ):
+                base = data / 'Steam/compatibilitytools.d/GE-Proton11-6-x86_64/files/lib64/wine' / tech
+                base.mkdir(parents=True)
+                for dll in dlls:
+                    (base / dll).write_bytes(b'MZ')
+            with patch.object(self.gs, 'xdg_data_home', return_value=data):
+                self.assertTrue(self.gs._runtime_dlls_present('dxvk', ('d3d11.dll', 'dxgi.dll', 'd3d9.dll')))
+                self.assertTrue(self.gs._runtime_dlls_present('vkd3d', ('d3d12.dll',)))
+                self.assertTrue(self.gs._runtime_dlls_present('dxvk-nvapi', ('nvapi64.dll',)))
+
+    def test_verify_vulkan_catches_disabled_secondary_nvidia_icd(self):
+        intel = self.gs.GPUInfo('/dev/dri/card0', '0000:00:02.0', '0x8086', 'Intel', 'Iris Xe', 1, 'i915')
+        nvidia = self.gs.GPUInfo('/dev/dri/card1', '0000:01:00.0', '0x10de', 'NVIDIA', 'RTX', 0, 'nvidia')
+        ctx = self.gs.SetupContext(dry_run=False, auto_yes=True)
+
+        def fake_manifests(vkey):
+            if vkey == 'intel':
+                return [Path('/usr/share/vulkan/icd.d/intel_icd.json')], []
+            return [], [Path('/usr/share/vulkan/icd.d/nvidia_icd.json_inactive')]
+
+        def fake_subproc(cmd, **_kw):
+            return subprocess.CompletedProcess(cmd, 0, 'deviceName = Intel(R) Iris(R) Xe\n', '')
+
+        with patch.object(self.gs, '_vulkan_icd_manifests', side_effect=fake_manifests), \
+             patch.object(self.gs.subprocess, 'run', side_effect=fake_subproc):
+            self.gs.verify_vulkan(ctx, [intel, nvidia])
+        self.assertEqual(len(ctx.failures), 1)
+        self.assertIn('nvidia_icd.json_inactive', ctx.failures[0])
 
 
 class DBusTests(unittest.TestCase):

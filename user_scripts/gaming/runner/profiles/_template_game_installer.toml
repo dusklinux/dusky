@@ -19,7 +19,7 @@
 #      ~/Games/<GameName>) and uncheck bundled DirectX / VC++ redistributables.
 #   6. After installation finishes, delete <game>_install.toml and scaffold the
 #      real game profile:
-#        python3 master_runner.py init ~/Games/<GameName> --preset base_wine_dxvk
+#        python3 master_runner.py init ~/Games/<GameName> --preset base_proton
 # ==============================================================================
 
 extends = "base_wine_dxvk"
@@ -53,8 +53,11 @@ sync_mode           = "auto"
 debug               = "-all"
 large_address_aware = true
 dxvk                = true
+dxvk_config         = ""
 vkd3d               = false                   # Installer UI does not need D3D12
 dxvk_nvapi          = false
+dpi                 = 0
+desktop_integration = "preserve"
 disable_menubuilder = true
 hide_wine           = false
 reprovision         = false
@@ -66,6 +69,7 @@ winetricks          = []
 gpu                  = "integrated"           # Avoid waking dGPU for a 2D installer wizard (falls back cleanly on single-GPU hosts)
 vulkan_icd           = "auto"
 gl_threaded          = true
+low_latency          = false
 vsync                = "default"
 hdr                  = false
 shader_cache         = false                  # No shaders to cache during extraction

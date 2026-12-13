@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import shlex
 import subprocess
@@ -252,7 +253,8 @@ class SessionResults(unittest.TestCase):
         self.assertEqual(prefix.base_env()['WINEPREFIX'], str(prefix.pfx))
         p = profile(self.root, paths={'prefix_dir': str(prefix_path)}, runtime={'type': 'wine'})
         builder = r.EnvironmentBuilder(p, r.resolve_paths(p), dry_run=True)
-        builder.stage_wine(dry_run=True, under_gamescope=False)
+        builder.env['WAYLAND_DISPLAY'] = 'wayland-1'
+        builder.stage_wine(under_gamescope=False)
         self.assertEqual(builder.env['WINEPREFIX'], str(prefix.pfx))
 
     def test_interruption_after_game_success_records_failing_phase(self):
@@ -275,7 +277,14 @@ class SessionResults(unittest.TestCase):
                 source = self.root / 'custom-data/lutris/runtime' / tech / 'fixture' / arch
                 source.mkdir(parents=True)
                 (source / dll).write_text(arch)
-        with patch.object(r, 'XDG_DATA_HOME', self.root / 'custom-data'):
+        real_is_dir = Path.is_dir
+        def fake_is_dir(p_obj: Path) -> bool:
+            if str(p_obj).startswith('/usr/share/'):
+                return False
+            return real_is_dir(p_obj)
+        with patch.object(r, 'XDG_DATA_HOME', self.root / 'custom-data'), \
+             patch.object(r, 'discover_proton_builds', return_value=()), \
+             patch.object(Path, 'is_dir', fake_is_dir):
             for arch in ('win32', 'win64'):
                 with self.subTest(arch=arch):
                     prefix = r.WinePrefix(self.root / arch, arch=arch)
@@ -304,7 +313,7 @@ class SessionResults(unittest.TestCase):
             source.mkdir(parents=True)
             (source / 'nvngx.dll').write_text(arch)
             sources.append(source)
-        with patch.object(r, 'NVIDIA_WINE_DIRS', sources):
+        with patch.object(r, 'nvidia_wine_dirs', return_value=tuple(sources)):
             for arch, wow64 in (('win32', False), ('win64', False), ('win64', True)):
                 with self.subTest(arch=arch, wow64=wow64):
                     prefix = r.WinePrefix(self.root / f'{arch}-{wow64}', arch=arch)
@@ -360,7 +369,13 @@ class RealLifecycle(unittest.TestCase):
         cls.root = Path(cls.temp.name)
         cls.source = cls.root / 'source'
         cls.source.mkdir()
-        (cls.source / 'game.sh').write_text(f'#!/bin/bash\nexec {shlex.quote(sys.executable)} "$(dirname "$0")/entry.py" "$@"\n')
+        py_exec = Path(sys.executable)
+        if py_exec.is_relative_to(r.HOME):
+            py_exec = Path(shutil.which('python3', path='/usr/bin:/bin') or '/usr/bin/python3')
+        (cls.source / 'game.sh').write_text(
+            f'#!/bin/bash\nexec {shlex.quote(str(py_exec))} "$(dirname "$0")/entry.py" "$@"\n',
+            encoding='utf-8',
+        )
         (cls.source / 'game.sh').chmod(0o755)
         (cls.source / 'entry.py').write_text('''import os,sys,time,signal,subprocess,json
 from pathlib import Path

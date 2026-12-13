@@ -1,0 +1,26 @@
+# ==============================================================================
+# Base Proton Preset
+# Runs Windows titles with discovered Proton builds (GE-Proton / Valve Proton).
+# Uses umu-run automatically when installed, or launches the local Proton script
+# directly when umu-run is absent (ideal for minimal or offline installs).
+# ==============================================================================
+
+extends = "base_wine_dxvk"
+
+[runtime]
+type = "proton"
+
+[runtime.wine]
+arch       = "win64"
+sync_mode  = "auto"
+dxvk       = true
+vkd3d      = true
+dxvk_nvapi = "auto"
+
+[runtime.umu]
+use_umu     = "auto"
+proton      = "GE-Proton"
+store       = "none"
+game_id     = ""
+verb        = "waitforexitandrun"
+protonfixes = true

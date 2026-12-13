@@ -23,7 +23,7 @@ rate    = 48000
 [storage]
 dwarfs_cache_percent = 25
 dwarfs_tidy_interval = "5m"
-dwarfs_tidy_max_age  = "10m"
+dwarfs_tidy_max_age  = "30m"
 auto_clean_workdir   = true
 
 [runner]

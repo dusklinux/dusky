@@ -1,8 +1,10 @@
 # ==============================================================================
 # Outer Wilds Profile
 # ==============================================================================
-# Engine: Unity (Windows, Mono) via Wine-Staging + WineD3D (D3D11 -> OpenGL)
-# on the discrete Nvidia GPU (see [runtime.wine] / [env] notes below).
+# Engine: Unity (Windows, Mono) via Wine + WineD3D (D3D11 -> OpenGL) on the
+# discrete NVIDIA GPU while the host NVIDIA Vulkan ICD is inactive.
+# Switch `dxvk = true` (or `extends = "base_proton"`) once host NVIDIA Vulkan
+# negotiation is restored for full DXVK performance.
 # Target: steamclient_loader_x64.exe (ColdClientLoader) -> OuterWilds.exe
 # Notes: jc141 e-w release. Game root is DwarFS + fuse-overlayfs union;
 # saves/settings persist in files/overlay-storage via the overlay.
@@ -10,63 +12,51 @@
 extends = "base_wine_dxvk"
 
 [meta]
-id = "outer_wilds"
-name = "Outer Wilds"
-version = "1.1.16.1372"
-icon = "applications-games"
-developer = "Mobius Digital"
-genre = "Adventure / Exploration"
+id          = "outer_wilds"
+name        = "Outer Wilds"
+version     = "1.1.16.1372"
+icon        = "applications-games"
+developer   = "Mobius Digital"
+genre       = "Adventure / Exploration"
 description = "Explore a handcrafted solar system trapped in an endless time loop. Every loop reveals new secrets — and the clock is always ticking."
 
 [paths]
-game_dir = "/mnt/media/games/good_quality/Outer.Wilds-jc141"
-dwarfs_image = "files/game-root.dwarfs"
-dwarfs_mount = "files/.game-root-mnt"
-overlay_dir = "files/game-root"
+game_dir        = "/mnt/media/games/good_quality/Outer.Wilds-jc141"
+dwarfs_image    = "files/game-root.dwarfs"
+dwarfs_mount    = "files/.game-root-mnt"
+overlay_dir     = "files/game-root"
 overlay_storage = "files/overlay-storage"
-overlay_work = "files/.game-root-work"
-executable = "steamclient_loader_x64.exe"
-arguments = []
+overlay_work    = "files/.game-root-work"
+executable      = "steamclient_loader_x64.exe"
+arguments       = []
 
 [runtime]
 type = "wine"
 
 [runtime.wine]
-prefix_dir = "files/wine-prefix-ew"
-arch = "win64"
-sync_mode = "auto"
-# dGPU via OpenGL/WineD3D: this system's Nvidia Vulkan ICD refuses loader
-# negotiation (vk_icdGetInstanceProcAddr returns NULL), while its GL/EGL
-# stack works when the vendor manifest is forced (see [env] below).
-dxvk = false
-vkd3d = false
-
-[runtime.wine.dll_overrides]
-"winemenubuilder.exe" = "d"
-mshtml = "d"
-dxgi = "n,b"
-d3d11 = "n,b"
-d3d12 = "n,b"
-d3d9 = "n,b"
+prefix_dir          = "files/wine-prefix-ew"
+arch                = "win64"
+sync_mode           = "auto"
+# WineD3D/OpenGL fallback while the host NVIDIA Vulkan ICD is inactive; the
+# runner handles NVIDIA PRIME + GLVND EGL offload automatically.
+dxvk                = false
+vkd3d               = false
+dxvk_nvapi          = false
+disable_menubuilder = true
+dll_overrides       = { "winemenubuilder.exe" = "", "mscoree" = "", "mshtml" = "" }
 
 [graphics]
-gpu = "discrete"
+gpu         = "discrete"
 gl_threaded = true
+low_latency = false
 
 [graphics.gamescope]
 enabled = false
 
 [performance]
-gamemode = true
-mangohud = true
+gamemode  = true
+# Headless 60 FPS cap via WineD3D MangoHud integration; pass --mangohud to show the HUD.
+mangohud  = false
 fps_limit = 60
 
 [env]
-# Force WineD3D/OpenGL onto the discrete Nvidia GPU. The system Nvidia EGL
-# vendor manifest is disabled (/usr/share/glvnd/egl_vendor.d/10_nvidia.json
-# _inactive), so point glvnd at a user copy explicitly.
-__EGL_VENDOR_LIBRARY_FILENAMES = "$HOME/.local/share/outer-wilds-nvidia/10_nvidia.json"
-__GLX_VENDOR_LIBRARY_NAME = "nvidia"
-__NV_PRIME_RENDER_OFFLOAD = "1"
-# Headless 60 FPS cap for WineD3D during normal play (overridden via --set during captures).
-MANGOHUD_CONFIG = "fps_limit=60,no_display"

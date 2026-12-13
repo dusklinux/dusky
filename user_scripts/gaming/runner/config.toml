@@ -8,24 +8,24 @@ schema = 3
 config_patches = []
 
 [runner]
-auto_mount            = true
-auto_unmount_on_exit  = true
-mount_timeout_s       = 20.0
-use_systemd_scope     = true
-scope_slice           = "app-games.slice"
-inhibit_idle          = true
-inhibit_sleep         = true
-notifications         = true
-kill_grace_s          = 8.0
-enable_io_shim        = true
-shim_readonly_assets  = false
+auto_mount           = true
+auto_unmount_on_exit = true
+mount_timeout_s      = 20.0
+use_systemd_scope    = true
+scope_slice          = "app-games.slice"
+inhibit_idle         = true
+inhibit_sleep        = true
+notifications        = true
+kill_grace_s         = 8.0
+enable_io_shim       = true
+shim_readonly_assets = false
 
 [storage]
 dwarfs_cache_percent    = 25
 dwarfs_workers          = 0
 dwarfs_tidy_strategy    = "time"
 dwarfs_tidy_interval    = "5m"
-dwarfs_tidy_max_age     = "10m"
+dwarfs_tidy_max_age     = "30m"
 dwarfs_seq_detector     = 4
 dwarfs_readahead        = "0"
 dwarfs_preload_all      = false
@@ -40,7 +40,8 @@ radv_perftest        = ""
 raytracing           = false
 hdr                  = false
 gl_threaded          = true
-vsync                = "default"
+low_latency          = false
+vsync                = "default" # default|on|off|mailbox
 shader_cache         = true
 shader_cache_size_gb = 12
 
@@ -79,8 +80,8 @@ scope_memory_high = ""
 
 [audio]
 driver        = "pipewire"
-quantum       = 1024
-rate          = 48000
+quantum       = 1024  # 0 = leave PipeWire default untouched
+rate          = 48000 # 0 = leave PipeWire default untouched
 openal_driver = ""
 
 [input]
@@ -98,9 +99,12 @@ sync_mode           = "auto"
 debug               = "-all"
 large_address_aware = true
 dxvk                = true
+dxvk_config         = ""
 vkd3d               = true
 vkd3d_config        = ""
-dxvk_nvapi          = false
+dxvk_nvapi          = false      # false | true | "auto"
+dpi                 = 0          # 0 = untouched | "auto" | integer DPI
+desktop_integration = "preserve" # preserve | isolated | home
 hide_wine           = false
 reprovision         = false
 disable_menubuilder = true
@@ -109,6 +113,7 @@ redistributables    = []
 winetricks          = []
 
 [runtime.umu]
+use_umu     = "auto" # auto | always | never (applies to runtime.type="proton")
 game_id     = ""
 store       = "none"
 proton      = "GE-Proton"

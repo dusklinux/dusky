@@ -1,0 +1,21 @@
+# ==============================================================================
+# Base Proton + UMU Preset
+# Strict UMU launcher mode: requires umu-run and runs Proton inside the Steam
+# Linux Runtime (Sniper / pressure-vessel) container with umu-protonfixes.
+# ==============================================================================
+
+extends = "base_proton"
+
+[runtime]
+type = "umu"
+
+[runtime.wine]
+wine_binary = "umu-run"
+
+[runtime.umu]
+use_umu     = "always"
+proton      = "GE-Proton"
+store       = "none"
+game_id     = ""
+verb        = "waitforexitandrun"
+protonfixes = true

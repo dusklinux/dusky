@@ -2,9 +2,11 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -16,19 +18,25 @@
  * runner_shim: opt-in game-specific I/O workarounds for Linux >= 7.3 / glibc.
  *
  * 1. Mono / .NET File Sharing Violation Fix (MASTER_RUNNER_SHIM_MONO_INODES=1):
- *    Many Linux native games built on Mono (FNA, XNA, MonoGame, Unity) call
+ *    Native Linux games built on Mono (FNA, XNA, MonoGame, Unity) often call
  *    new FileStream(path, FileMode.Open), which defaults to ReadWrite +
  *    FileShare.Read. Concurrent asset-streaming threads collide in Mono's
- *    internal file_share_table keyed by (dev, ino), triggering false
+ *    internal file_share_table keyed by (dev, ino), causing false
  *    ERROR_SHARING_VIOLATION (32) crashes. Rewriting st_ino/stx_ino for
  *    open-fd stat queries isolates each descriptor stably without breaking
  *    path-based stat calls.
  *
+ *    Mono detection runs once during library initialization and lazily via a
+ *    targeted dlopen() hook when a *mono* shared object is loaded, keeping the
+ *    fstat/fstatat/statx hot path to a single atomic load with zero dlsym
+ *    lock contention.
+ *
  * 2. DwarFS / fuse-overlayfs Copy-Up Protection (MASTER_RUNNER_SHIM_READONLY_ASSETS=1):
  *    Opening static read-only archives with O_RDWR on fuse-overlayfs forces a
- *    full multi-gigabyte copy-up to the upper layer. Demoting non-mutating
- *    O_RDWR opens of static asset extensions to O_RDONLY avoids copy-up stalls
- *    and disk bloat across open, open64, openat, and openat64.
+ *    multi-gigabyte copy-up to the upper layer. Demoting non-mutating O_RDWR
+ *    opens of static asset extensions under MASTER_RUNNER_GAME_ROOT (and never
+ *    inside MASTER_RUNNER_PREFIX_DIR or system paths) to O_RDONLY avoids
+ *    copy-up stalls and disk bloat across open, open64, openat, and openat64.
  */
 
 typedef int (*fxstat_fn)(int ver, int fd, struct stat *buf);
@@ -42,6 +50,7 @@ typedef int (*open_fn)(const char *pathname, int flags, ...);
 typedef int (*open64_fn)(const char *pathname, int flags, ...);
 typedef int (*openat_fn)(int dirfd, const char *pathname, int flags, ...);
 typedef int (*openat64_fn)(int dirfd, const char *pathname, int flags, ...);
+typedef void *(*dlopen_fn)(const char *filename, int flags);
 
 static _Atomic(fxstat_fn) real_fxstat = NULL;
 static _Atomic(fxstat64_fn) real_fxstat64 = NULL;
@@ -54,51 +63,126 @@ static _Atomic(open_fn) real_open = NULL;
 static _Atomic(open64_fn) real_open64 = NULL;
 static _Atomic(openat_fn) real_openat = NULL;
 static _Atomic(openat64_fn) real_openat64 = NULL;
+static _Atomic(dlopen_fn) real_dlopen = NULL;
 
-static _Atomic(int) g_init_done = 0;
+/* 0 = uninitialized, 1 = initializing, 2 = initialized */
+static _Atomic(int) g_init_state = 0;
 static _Atomic(int) g_enable_mono = 0;
 static _Atomic(int) g_enable_ro_assets = 0;
 static _Atomic(int) g_mono_detected = 0;
 
-static int detect_game_process(void) {
+static char g_game_root[PATH_MAX];
+static size_t g_game_root_len = 0;
+static char g_prefix_dir[PATH_MAX];
+static size_t g_prefix_dir_len = 0;
+
+static int is_infra_process(void) {
     extern char *program_invocation_short_name;
     if (!program_invocation_short_name || !program_invocation_short_name[0]) {
-        return 1;
+        return 0;
     }
     const char *name = program_invocation_short_name;
     if (strncmp(name, "python", 6) == 0) {
-        return 0;
+        return 1;
     }
     static const char *const excluded[] = {
         "bash", "sh", "cp", "mv", "rm", "mkdir", "tar",
         "systemd-run", "bwrap", "gamescope", "gamemoderun",
         "mangohud", "taskset", "umu-run", "wineserver",
         "dwarfs", "fuse-overlayfs", "fusermount3",
+        "proton", "pressure-vessel-wrap", "pv-bwrap",
     };
     for (size_t i = 0; i < sizeof(excluded) / sizeof(excluded[0]); i++) {
         if (strcmp(name, excluded[i]) == 0) {
-            return 0;
+            return 1;
         }
     }
-    return 1;
+    return 0;
+}
+
+static int is_wine_process(void) {
+    extern char *program_invocation_short_name;
+    if (!program_invocation_short_name || !program_invocation_short_name[0]) {
+        return 0;
+    }
+    const char *name = program_invocation_short_name;
+    static const char *const wine_bins[] = {
+        "wine", "wine64", "wine-preloader", "wine64-preloader",
+    };
+    for (size_t i = 0; i < sizeof(wine_bins) / sizeof(wine_bins[0]); i++) {
+        if (strcmp(name, wine_bins[i]) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static size_t copy_dir_env(const char *env_name, char *dst, size_t cap) {
+    const char *val = getenv(env_name);
+    if (!val || val[0] != '/') {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t len = strlen(val);
+    if (len >= cap) {
+        dst[0] = '\0';
+        return 0;
+    }
+    memcpy(dst, val, len + 1);
+    while (len > 1 && dst[len - 1] == '/') {
+        dst[--len] = '\0';
+    }
+    return len;
+}
+
+static int path_is_under(const char *path, const char *root, size_t root_len) {
+    if (!path || !root || root_len == 0) {
+        return 0;
+    }
+    if (root_len == 1 && root[0] == '/') {
+        return path[0] == '/';
+    }
+    return strncmp(path, root, root_len) == 0 &&
+           (path[root_len] == '\0' || path[root_len] == '/');
+}
+
+static int has_mono_symbols(void *handle) {
+    return dlsym(handle, "mono_init") != NULL ||
+           dlsym(handle, "mono_jit_init_version") != NULL ||
+           dlsym(handle, "mono_w32file_create") != NULL ||
+           dlsym(handle, "mono_runtime_init") != NULL;
 }
 
 static void shim_ensure_init(void) {
-    if (atomic_load_explicit(&g_init_done, memory_order_acquire)) {
+    int state = atomic_load_explicit(&g_init_state, memory_order_acquire);
+    if (state == 2) {
         return;
     }
-    int is_game = detect_game_process();
-    int enable_mono = is_game && getenv("MASTER_RUNNER_SHIM_MONO_INODES") != NULL;
-    int enable_ro = is_game && getenv("MASTER_RUNNER_SHIM_READONLY_ASSETS") != NULL;
+    int expected = 0;
+    if (atomic_compare_exchange_strong_explicit(
+            &g_init_state, &expected, 1, memory_order_acq_rel, memory_order_acquire)) {
+        int infra = is_infra_process();
+        int wine = is_wine_process();
+        int enable_mono = !infra && !wine && getenv("MASTER_RUNNER_SHIM_MONO_INODES") != NULL;
+        int enable_ro = !infra && getenv("MASTER_RUNNER_SHIM_READONLY_ASSETS") != NULL;
 
-    atomic_store_explicit(&g_enable_mono, enable_mono, memory_order_relaxed);
-    atomic_store_explicit(&g_enable_ro_assets, enable_ro, memory_order_relaxed);
+        if (enable_ro) {
+            g_game_root_len = copy_dir_env("MASTER_RUNNER_GAME_ROOT", g_game_root, sizeof(g_game_root));
+            g_prefix_dir_len = copy_dir_env("MASTER_RUNNER_PREFIX_DIR", g_prefix_dir, sizeof(g_prefix_dir));
+        }
 
-    if (enable_mono && getenv("MONO_PATH") != NULL) {
-        atomic_store_explicit(&g_mono_detected, 1, memory_order_relaxed);
+        atomic_store_explicit(&g_enable_mono, enable_mono, memory_order_relaxed);
+        atomic_store_explicit(&g_enable_ro_assets, enable_ro, memory_order_relaxed);
+
+        if (enable_mono && getenv("MONO_PATH") != NULL) {
+            atomic_store_explicit(&g_mono_detected, 1, memory_order_release);
+        }
+        atomic_store_explicit(&g_init_state, 2, memory_order_release);
+        return;
     }
-
-    atomic_store_explicit(&g_init_done, 1, memory_order_release);
+    while (atomic_load_explicit(&g_init_state, memory_order_acquire) != 2) {
+        /* Spin briefly until the initializing thread publishes config. */
+    }
 }
 
 __attribute__((constructor))
@@ -116,6 +200,12 @@ static void shim_constructor(void) {
     if (!atomic_load_explicit(&real_openat64, memory_order_relaxed)) {
         atomic_store_explicit(&real_openat64, (openat64_fn)dlsym(RTLD_NEXT, "openat64"), memory_order_relaxed);
     }
+    if (!atomic_load_explicit(&real_fxstat, memory_order_relaxed)) {
+        atomic_store_explicit(&real_fxstat, (fxstat_fn)dlsym(RTLD_NEXT, "__fxstat"), memory_order_relaxed);
+    }
+    if (!atomic_load_explicit(&real_fxstat64, memory_order_relaxed)) {
+        atomic_store_explicit(&real_fxstat64, (fxstat64_fn)dlsym(RTLD_NEXT, "__fxstat64"), memory_order_relaxed);
+    }
     if (!atomic_load_explicit(&real_fstat, memory_order_relaxed)) {
         atomic_store_explicit(&real_fstat, (fstat_fn)dlsym(RTLD_NEXT, "fstat"), memory_order_relaxed);
     }
@@ -131,25 +221,46 @@ static void shim_constructor(void) {
     if (!atomic_load_explicit(&real_statx, memory_order_relaxed)) {
         atomic_store_explicit(&real_statx, (statx_fn)dlsym(RTLD_NEXT, "statx"), memory_order_relaxed);
     }
+    if (!atomic_load_explicit(&real_dlopen, memory_order_relaxed)) {
+        atomic_store_explicit(&real_dlopen, (dlopen_fn)dlsym(RTLD_NEXT, "dlopen"), memory_order_relaxed);
+    }
+
+    if (atomic_load_explicit(&g_enable_mono, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_mono_detected, memory_order_relaxed)) {
+        if (has_mono_symbols(RTLD_DEFAULT)) {
+            atomic_store_explicit(&g_mono_detected, 1, memory_order_release);
+        }
+        (void)dlerror();
+    }
 }
 
-static int is_mono_runtime(void) {
+void *dlopen(const char *filename, int flags) {
     shim_ensure_init();
-    if (!atomic_load_explicit(&g_enable_mono, memory_order_relaxed)) {
-        return 0;
+    dlopen_fn fn = atomic_load_explicit(&real_dlopen, memory_order_relaxed);
+    if (!fn) {
+        fn = (dlopen_fn)dlsym(RTLD_NEXT, "dlopen");
+        if (!fn) {
+            return NULL;
+        }
+        atomic_store_explicit(&real_dlopen, fn, memory_order_relaxed);
     }
-    /* Fast path once Mono symbols have been observed (supports dlopen-ed libmono). */
-    if (atomic_load_explicit(&g_mono_detected, memory_order_relaxed)) {
-        return 1;
+    void *handle = fn(filename, flags);
+    if (handle != NULL &&
+        filename != NULL &&
+        atomic_load_explicit(&g_enable_mono, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_mono_detected, memory_order_relaxed) &&
+        strcasestr(filename, "mono") != NULL) {
+        if (has_mono_symbols(handle)) {
+            atomic_store_explicit(&g_mono_detected, 1, memory_order_release);
+        }
+        /* Clear any dlerror state created by our internal dlsym() probes. */
+        (void)dlerror();
     }
-    if (dlsym(RTLD_DEFAULT, "mono_init") != NULL ||
-        dlsym(RTLD_DEFAULT, "mono_w32file_create") != NULL ||
-        dlsym(RTLD_DEFAULT, "mono_runtime_init") != NULL ||
-        getenv("MONO_PATH") != NULL) {
-        atomic_store_explicit(&g_mono_detected, 1, memory_order_relaxed);
-        return 1;
-    }
-    return 0;
+    return handle;
+}
+
+static inline int is_mono_runtime(void) {
+    return atomic_load_explicit(&g_mono_detected, memory_order_acquire) != 0;
 }
 
 static uint64_t descriptor_inode_u64(uint64_t ino, uint64_t dev, int fd) {
@@ -278,7 +389,9 @@ static int is_static_asset(const char *path) {
     if (!path) {
         return 0;
     }
-    const char *ext = strrchr(path, '.');
+    const char *slash = strrchr(path, '/');
+    const char *base = slash ? slash + 1 : path;
+    const char *ext = strrchr(base, '.');
     if (!ext) {
         return 0;
     }
@@ -294,11 +407,56 @@ static int is_static_asset(const char *path) {
     return 0;
 }
 
+static int is_excluded_asset_path(const char *abs_path) {
+    if (path_is_under(abs_path, "/dev", 4) ||
+        path_is_under(abs_path, "/proc", 5) ||
+        path_is_under(abs_path, "/run", 4)) {
+        return 1;
+    }
+    if (g_prefix_dir_len > 0 && path_is_under(abs_path, g_prefix_dir, g_prefix_dir_len)) {
+        return 1;
+    }
+    if (g_game_root_len > 0) {
+        return !path_is_under(abs_path, g_game_root, g_game_root_len);
+    }
+    return 0;
+}
+
+static int is_allowed_asset_scope(int dirfd, const char *pathname) {
+    if (!pathname || !pathname[0]) {
+        return 0;
+    }
+    if (pathname[0] == '/') {
+        return !is_excluded_asset_path(pathname);
+    }
+    /* Refuse relative parent traversal out of the checked base directory. */
+    if (strstr(pathname, "..") != NULL) {
+        return 0;
+    }
+    char base[PATH_MAX];
+    if (dirfd == AT_FDCWD) {
+        if (!getcwd(base, sizeof(base))) {
+            return 0;
+        }
+    } else if (dirfd >= 0) {
+        char fd_link[64];
+        snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", dirfd);
+        ssize_t n = readlink(fd_link, base, sizeof(base) - 1);
+        if (n <= 0 || (size_t)n >= sizeof(base)) {
+            return 0;
+        }
+        base[n] = '\0';
+    } else {
+        return 0;
+    }
+    return !is_excluded_asset_path(base);
+}
+
 static int needs_open_mode(int flags) {
     return (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE;
 }
 
-static int readonly_asset_flags(const char *pathname, int flags) {
+static int readonly_asset_flags(int dirfd, const char *pathname, int flags) {
     shim_ensure_init();
     if (!atomic_load_explicit(&g_enable_ro_assets, memory_order_relaxed)) {
         return flags;
@@ -306,7 +464,8 @@ static int readonly_asset_flags(const char *pathname, int flags) {
     if ((flags & O_ACCMODE) == O_RDWR &&
         (flags & (O_CREAT | O_TRUNC | O_APPEND)) == 0 &&
         (flags & O_TMPFILE) != O_TMPFILE &&
-        is_static_asset(pathname)) {
+        is_static_asset(pathname) &&
+        is_allowed_asset_scope(dirfd, pathname)) {
         return (flags & ~O_ACCMODE) | O_RDONLY;
     }
     return flags;
@@ -319,7 +478,7 @@ int open(const char *pathname, int flags, ...) {
         if (!fn) { errno = ENOSYS; return -1; }
         atomic_store_explicit(&real_open, fn, memory_order_relaxed);
     }
-    int effective_flags = readonly_asset_flags(pathname, flags);
+    int effective_flags = readonly_asset_flags(AT_FDCWD, pathname, flags);
     if (needs_open_mode(effective_flags)) {
         va_list args;
         va_start(args, flags);
@@ -337,7 +496,7 @@ int open64(const char *pathname, int flags, ...) {
         if (!fn) { errno = ENOSYS; return -1; }
         atomic_store_explicit(&real_open64, fn, memory_order_relaxed);
     }
-    int effective_flags = readonly_asset_flags(pathname, flags);
+    int effective_flags = readonly_asset_flags(AT_FDCWD, pathname, flags);
     if (needs_open_mode(effective_flags)) {
         va_list args;
         va_start(args, flags);
@@ -355,7 +514,7 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
         if (!fn) { errno = ENOSYS; return -1; }
         atomic_store_explicit(&real_openat, fn, memory_order_relaxed);
     }
-    int effective_flags = readonly_asset_flags(pathname, flags);
+    int effective_flags = readonly_asset_flags(dirfd, pathname, flags);
     if (needs_open_mode(effective_flags)) {
         va_list args;
         va_start(args, flags);
@@ -373,7 +532,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
         if (!fn) { errno = ENOSYS; return -1; }
         atomic_store_explicit(&real_openat64, fn, memory_order_relaxed);
     }
-    int effective_flags = readonly_asset_flags(pathname, flags);
+    int effective_flags = readonly_asset_flags(dirfd, pathname, flags);
     if (needs_open_mode(effective_flags)) {
         va_list args;
         va_start(args, flags);
