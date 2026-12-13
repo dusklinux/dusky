@@ -125,6 +125,12 @@ GPU_VENDOR_MAP: frozendict[str, str] = frozendict({
     "0x1b36": "RedHat QXL (VM)",
 })
 
+# Drivers excluded from playable GPU selection / driver package provisioning
+_EXCLUDED_PCI_DRIVERS: frozenset[str] = frozenset({
+    "vfio-pci", "ast", "mgag200", "simpledrm", "vesadrm",
+    "ofdrm", "efifb", "simple-framebuffer", "vkms",
+})
+
 # GPU Driver Packages Matrix (Pure Wayland)
 GPU_DRIVER_CATALOG: dict[str, GPUProfile] = {
     "amd": {
@@ -605,18 +611,30 @@ def probe_vaapi_drivers() -> dict[str, bool]:
 def nvidia_modeset_confirmed() -> bool:
     """Confirm the running nvidia_drm module's modeset setting."""
     path = Path("/sys/module/nvidia_drm/parameters/modeset")
+    val = ""
     try:
-        return path.read_text(encoding="utf-8").strip().lower() in {"y", "1"}
+        val = path.read_text(encoding="utf-8").strip().lower()
     except PermissionError:
         with suppress(OSError, subprocess.SubprocessError):
             cp = subprocess.run(
                 ["sudo", "-n", "cat", "--", str(path)],
                 capture_output=True, encoding="utf-8", errors="replace", timeout=5, check=False,
             )
-            return cp.returncode == 0 and cp.stdout.strip().lower() in {"y", "1"}
-        return False
+            if cp.returncode == 0:
+                val = cp.stdout.strip().lower()
     except OSError:
+        val = ""
+    if val in {"y", "1"}:
+        return True
+    if val in {"n", "0"}:
         return False
+    with suppress(OSError):
+        cmdline = Path("/proc/cmdline").read_text(encoding="utf-8")
+        if re.search(r"\bnvidia[-_]drm\.modeset=0\b", cmdline):
+            return False
+        if re.search(r"\bnvidia[-_]drm\.modeset=1\b", cmdline):
+            return True
+    return False
 
 
 def _lookup_pci_names(wanted: set[tuple[int, int]]) -> dict[tuple[int, int], str]:
@@ -687,6 +705,8 @@ def detect_gpus() -> list[GPUInfo]:
                     drv_link = device / "driver"
                     if drv_link.exists():
                         driver = drv_link.resolve().name
+                if driver in _EXCLUDED_PCI_DRIVERS:
+                    continue
                 raw.append((device, vid, did, boot_vga, driver))
             except (OSError, ValueError):
                 continue
@@ -830,40 +850,149 @@ def select_gpu_packages(ctx: SetupContext, detected_gpus: list[GPUInfo]) -> list
     return sorted({*target_pkgs, "vulkan-tools"})
 
 
-def verify_gpu_configuration(ctx: SetupContext) -> None:
+def _vulkan_icd_manifests(vendor_key: str) -> tuple[list[Path], list[Path]]:
+    """Return (active_json_paths, inactive_manifest_paths) for a GPU vendor ('intel'|'amd'|'nvidia')."""
+    needles = {
+        "intel": ("intel",),
+        "amd": ("radeon", "amd", "amdvlk"),
+        "nvidia": ("nvidia",),
+    }.get(vendor_key, ())
+    if not needles:
+        return [], []
+    icd_dirs = (Path("/etc/vulkan/icd.d"), Path("/usr/share/vulkan/icd.d"))
+    active: list[Path] = []
+    inactive: list[Path] = []
+    seen: set[str] = set()
+    for d in icd_dirs:
+        if not d.is_dir():
+            continue
+        for entry in sorted(d.iterdir()):
+            low = entry.name.lower()
+            if entry.name in seen or not any(n in low for n in needles):
+                continue
+            if entry.is_file() and low.endswith(".json"):
+                seen.add(entry.name)
+                active.append(entry)
+            elif entry.is_file() and ".json_" in low:
+                inactive.append(entry)
+    # Prefer modern Intel ANV over legacy hasvk when both exist
+    if vendor_key == "intel":
+        anv = [p for p in active if "hasvk" not in p.name.lower()]
+        if anv:
+            active = anv
+    elif vendor_key == "amd":
+        radv = [p for p in active if "radeon" in p.name.lower()]
+        if radv:
+            active = radv
+    return active, inactive
+
+
+def verify_gpu_configuration(ctx: SetupContext, detected_gpus: list[GPUInfo] | None = None) -> None:
     if ctx.dry_run:
         return
-    if any(g.vendor_id == "0x10de" for g in detect_gpus()) and not nvidia_modeset_confirmed():
-        console.print(
-            "[yellow]NVIDIA DRM modesetting could not be confirmed. "
-            "After installing a driver, reboot and verify nvidia_drm.modeset=1.[/yellow]"
+    gpus = detected_gpus if detected_gpus is not None else detect_gpus()
+    if any(g.vendor_id == "0x10de" for g in gpus):
+        if not nvidia_modeset_confirmed():
+            console.print(
+                "[yellow]NVIDIA DRM modesetting could not be confirmed. "
+                "After installing a driver, reboot and verify nvidia_drm.modeset=1.[/yellow]"
+            )
+        active_vk, inactive_vk = _vulkan_icd_manifests("nvidia")
+        if not active_vk:
+            hint = f" (disabled manifest: {', '.join(str(p) for p in inactive_vk)})" if inactive_vk else ""
+            console.print(
+                f"[yellow]NVIDIA Vulkan ICD is missing or inactive{hint}. "
+                "DXVK/VKD3D/Proton Vulkan apps on NVIDIA will fail until nvidia_icd.json is restored.[/yellow]"
+            )
+        egl_dirs = (Path("/etc/glvnd/egl_vendor.d"), Path("/usr/share/glvnd/egl_vendor.d"))
+        has_egl = any(
+            p.is_file() and "nvidia" in p.name.lower() and p.name.endswith(".json")
+            for d in egl_dirs if d.is_dir() for p in d.iterdir()
         )
+        inactive_egl = [
+            p for d in egl_dirs if d.is_dir()
+            for p in d.iterdir() if p.is_file() and "nvidia" in p.name.lower() and ".json_" in p.name.lower()
+        ]
+        if not has_egl and inactive_egl:
+            console.print(
+                f"[yellow]NVIDIA GLVND EGL vendor manifest is disabled ({', '.join(str(p) for p in inactive_egl)}). "
+                "Pure Wayland OpenGL/EGL PRIME offload requires an active manifest (master_runner caches one automatically).[/yellow]"
+            )
 
 
-def verify_vulkan(ctx: SetupContext) -> None:
-    """Enumerate running Vulkan devices once; package presence alone is insufficient."""
+def verify_vulkan(ctx: SetupContext, detected_gpus: list[GPUInfo] | None = None) -> None:
+    """Enumerate running Vulkan devices once overall and per physical GPU vendor."""
     if ctx.dry_run:
         console.print("[dim][DRY RUN] Would verify Vulkan device enumeration after installation.[/dim]")
         return
-    env = os.environ.copy()
-    env["LC_ALL"] = "C"
-    env.pop("DISPLAY", None)
-    try:
-        result = subprocess.run(
-            ["vulkaninfo", "--summary"],
-            capture_output=True, encoding="utf-8", errors="replace", timeout=20, check=True, env=env,
-        )
-        devices = re.findall(r"^\s*deviceName\s*=\s*(.+)$", result.stdout, flags=re.MULTILINE)
-        if not devices:
-            ctx.failures.append("Vulkan enumeration returned no devices; inspect vulkaninfo --summary")
-            return
-        console.print(Text("Vulkan enumerated: " + "; ".join(devices), style="green"))
+    gpus = detected_gpus if detected_gpus is not None else detect_gpus()
+    base_env = os.environ.copy()
+    base_env["LC_ALL"] = "C"
+    base_env.pop("DISPLAY", None)
+
+    vendor_keys = sorted({
+        {"0x8086": "intel", "0x1002": "amd", "0x1022": "amd", "0x10de": "nvidia"}.get(g.vendor_id.lower(), "")
+        for g in gpus
+    } - {""})
+
+    if len(vendor_keys) <= 1:
+        if vendor_keys:
+            active, inactive = _vulkan_icd_manifests(vendor_keys[0])
+            if not active and inactive:
+                ctx.failures.append(
+                    f"Vulkan ICD for {vendor_keys[0]} is disabled ({', '.join(str(p) for p in inactive)})"
+                )
+                return
+        try:
+            result = subprocess.run(
+                ["vulkaninfo", "--summary"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=20, check=True, env=base_env,
+            )
+            devices = re.findall(r"^\s*deviceName\s*=\s*(.+)$", result.stdout, flags=re.MULTILINE)
+            if not devices:
+                ctx.failures.append("Vulkan enumeration returned no devices; inspect vulkaninfo --summary")
+                return
+            console.print(Text("Vulkan enumerated: " + "; ".join(devices), style="green"))
+            console.print(
+                "[dim]Enumeration does not test game rendering or 32-bit Vulkan. "
+                "New kernel drivers may require a reboot.[/dim]"
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            ctx.failures.append(f"Vulkan enumeration failed: {exc}; a newly installed driver may need a reboot")
+        return
+
+    all_devices: list[str] = []
+    for vkey in vendor_keys:
+        active, inactive = _vulkan_icd_manifests(vkey)
+        if not active:
+            hint = f" (disabled manifest: {', '.join(str(p) for p in inactive)})" if inactive else ""
+            ctx.failures.append(f"No active Vulkan ICD for {vkey}{hint}")
+            continue
+        env = dict(base_env)
+        env["VK_DRIVER_FILES"] = ":".join(str(p) for p in active)
+        if vkey != "nvidia":
+            env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
+            env["DISABLE_LAYER_NV_PRESENT_1"] = "1"
+            env["__NV_PRIME_RENDER_OFFLOAD"] = "0"
+        try:
+            result = subprocess.run(
+                ["vulkaninfo", "--summary"],
+                capture_output=True, encoding="utf-8", errors="replace", timeout=20, check=True, env=env,
+            )
+            devs = re.findall(r"^\s*deviceName\s*=\s*(.+)$", result.stdout, flags=re.MULTILINE)
+            if not devs:
+                ctx.failures.append(f"Vulkan enumeration for {vkey} returned no devices")
+            else:
+                all_devices.extend(devs)
+        except (OSError, subprocess.SubprocessError) as exc:
+            ctx.failures.append(f"Vulkan enumeration failed for {vkey}: {exc}")
+
+    if all_devices:
+        console.print(Text("Vulkan enumerated: " + "; ".join(all_devices), style="green"))
         console.print(
             "[dim]Enumeration does not test game rendering or 32-bit Vulkan. "
             "New kernel drivers may require a reboot.[/dim]"
         )
-    except (OSError, subprocess.SubprocessError) as exc:
-        ctx.failures.append(f"Vulkan enumeration failed: {exc}; a newly installed driver may need a reboot")
 
 
 def configure_ntsync(ctx: SetupContext) -> None:
@@ -1118,10 +1247,14 @@ def _runtime_dlls_present(tech: str, required_dlls: Sequence[str]) -> bool:
                 continue
             for ptech in proton_techs:
                 for libdir in ("lib64", "lib"):
+                    base = pd / "files" / libdir / "wine" / ptech
                     for sub in ("x86_64-windows", "x64"):
-                        cand = pd / "files" / libdir / "wine" / ptech / sub
+                        cand = base / sub
                         if cand.is_dir() and all((cand / dll).is_file() for dll in required_dlls):
                             return True
+                    # Flat Proton layout (e.g. GE-Proton11-6: files/lib64/wine/dxvk/d3d11.dll)
+                    if libdir == "lib64" and base.is_dir() and all((base / dll).is_file() for dll in required_dlls):
+                        return True
     return False
 
 
@@ -1830,8 +1963,8 @@ def main() -> None:
             else:
                 console.print("[green]All selected native packages are already installed.[/green]")
         if gpu_packages:
-            verify_gpu_configuration(ctx)
-            verify_vulkan(ctx)
+            verify_gpu_configuration(ctx, detected_gpus)
+            verify_vulkan(ctx, detected_gpus)
 
         if modules.sysctl_tuning:
             console.print("\n[bold cyan]Step 3: Kernel 7.3+ Sysctl, Limits & ntsync[/bold cyan]")
