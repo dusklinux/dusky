@@ -56,14 +56,13 @@ wine_binary           = "wine"                     # "wine" or absolute GE-Proto
 prefix_dir            = "$HOME/.local/share/wineprefixes/portal-collection"  # PERSISTENT outside /mnt/zram1
 arch                  = "win64"                    # win64 with WoW64 for 32-bit hl2.exe/portal2.exe
 sync_mode             = "auto"                     # auto -> ntsync (7.1+) -> fsync -> esync (fastest available, master_runner.py:1481)
-debug                 = "fixme-all"
+debug                 = "-all"
 large_address_aware   = true                       # Prevent 2GB 32-bit OOM for portal2.exe (large maps/mods)
 dxvk                  = true                       # D3D9 -> Vulkan (Source uses D3D9, NOT D3D12)
 vkd3d                 = false                      # Source is D3D9 only; false saves provisioning/linking
 dxvk_nvapi            = false
 disable_menubuilder   = true
 hide_wine             = false
-dll_overrides = { "winemenubuilder.exe" = "d", "mshtml" = "d", "dxgi" = "n,b", "d3d11" = "n,b", "d3d12" = "n,b", "d3d9" = "n,b" }
 redistributables = []                              # _Redist/vc_redist.* already handled by FitGirl installer; prefix gets DXVK/VKD3D auto-linked
 winetricks       = []
 

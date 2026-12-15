@@ -37,13 +37,12 @@ wine_binary = "wine"
 prefix_dir = "$HOME/.local/share/wineprefixes/portal-collection-fitgirl"
 arch = "win64"
 sync_mode = "auto"
-debug = "fixme-all"
+debug = "-all"
 large_address_aware = true
 dxvk = true
 vkd3d = false
 dxvk_nvapi = false
 disable_menubuilder = true
-dll_overrides = { "winemenubuilder.exe" = "d", "mshtml" = "d", "dxgi" = "n,b", "d3d11" = "n,b", "d3d12" = "n,b", "d3d9" = "n,b" }
 redistributables = []
 winetricks = []
 

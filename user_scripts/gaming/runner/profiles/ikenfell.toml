@@ -31,18 +31,15 @@ type = "wine"
 [runtime.wine]
 prefix_dir = "files/prefix"
 arch = "win64"
-sync_mode = "fsync"
+sync_mode = "auto"
 dxvk = true
 vkd3d = true
 redistributables = ["$GAME_DIR/files/wine-mono-10.3.0-x86.msi"]
 
 [runtime.wine.dll_overrides]
-"winemenubuilder.exe" = "d"
-mshtml = "d"
-dxgi = "n,b"
-d3d11 = "n,b"
-d3d12 = "n,b"
-d3d9 = "n,b"
+"winemenubuilder.exe" = ""
+mscoree = "b"
+mshtml = ""
 
 [graphics]
 gpu = "auto"

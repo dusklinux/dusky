@@ -30,21 +30,13 @@ prefix_dir = "files/wine-prefix"
 arch = "win64"
 sync_mode = "auto"
 large_address_aware = true
-debug = "fixme-all"
+debug = "-all"
 dxvk = true
 vkd3d = true
 dxvk_nvapi = false
 disable_menubuilder = true
 redistributables = []
 winetricks = []
-
-[runtime.wine.dll_overrides]
-"winemenubuilder.exe" = "d"
-mshtml = "d"
-dxgi = "n,b"
-d3d11 = "n,b"
-d3d12 = "n,b"
-d3d9 = "n,b"
 
 [graphics]
 gpu = "integrated"

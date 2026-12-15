@@ -28,19 +28,11 @@ type = "wine"
 wine_binary = "~/.local/share/Steam/compatibilitytools.d/GE-Proton11-6-x86_64/files/bin/wine"
 prefix_dir = "/mnt/media/games/installed_games/fatal-flaw"
 arch = "win64"
-sync_mode = "fsync"
-debug = "fixme-all"
+sync_mode = "auto"
+debug = "-all"
 dxvk = true
 vkd3d = true
 dxvk_nvapi = false
-
-[runtime.wine.dll_overrides]
-"winemenubuilder.exe" = "d"
-mshtml = "d"
-dxgi = "n,b"
-d3d11 = "n,b"
-d3d12 = "n,b"
-d3d9 = "n,b"
 
 [graphics]
 gpu = "integrated"

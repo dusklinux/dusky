@@ -48,7 +48,7 @@ wine_binary         = "~/.local/share/Steam/compatibilitytools.d/GE-Proton11-6-x
 prefix_dir          = "$XDG_DATA_HOME/wineprefixes/escape_the_backrooms"
 arch                = "win64"
 sync_mode           = "auto"                  # ntsync -> fsync -> esync
-debug               = "fixme-all"
+debug               = "-all"
 large_address_aware = true
 dxvk                = true
 vkd3d               = true
@@ -58,14 +58,6 @@ hide_wine           = false
 reprovision         = false
 redistributables    = []                      # Wine supplies the VC runtime builtins
 winetricks          = []
-
-[runtime.wine.dll_overrides]
-"winemenubuilder.exe" = "d"
-mshtml                = "d"
-dxgi                  = "n,b"
-d3d11                 = "n,b"
-d3d12                 = "n,b"
-d3d9                  = "n,b"
 
 [graphics]
 # "discrete" = RTX 3050 Ti Mobile via PRIME render offload.
@@ -147,7 +139,3 @@ pre_launch   = [
 post_launch  = []
 post_unmount = []
 
-[env]
-WINE_LARGE_ADDRESS_AWARE = "1"
-DXVK_LOG_LEVEL = "none"
-VKD3D_DEBUG = "none"

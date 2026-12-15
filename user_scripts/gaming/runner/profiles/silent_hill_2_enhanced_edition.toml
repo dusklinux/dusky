@@ -33,13 +33,14 @@ type = "wine"
 [runtime.wine]
 prefix_dir = "files/wine-prefix-ew"
 arch = "win64"
-sync_mode = "fsync"
+sync_mode = "auto"
 dxvk = true
 vkd3d = true
 
 [runtime.wine.dll_overrides]
-"winemenubuilder.exe" = "d"
-mshtml = "d"
+"winemenubuilder.exe" = ""
+mscoree = ""
+mshtml = ""
 dxgi = "n,b"
 d3d11 = "n,b"
 d3d12 = "n,b"

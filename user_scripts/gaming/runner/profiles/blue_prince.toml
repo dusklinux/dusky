@@ -25,19 +25,11 @@ type = "wine"
 [runtime.wine]
 prefix_dir = "files/wine-prefix-blue-prince"
 arch = "win64"
-sync_mode = "fsync"
+sync_mode = "auto"
 dxvk = true
 vkd3d = true
 redistributables = ["Redist/vc_redist.x64.exe"]
 winetricks = []
-
-[runtime.wine.dll_overrides]
-"winemenubuilder.exe" = "d"
-mshtml = "d"
-dxgi = "n,b"
-d3d11 = "n,b"
-d3d12 = "n,b"
-d3d9 = "n,b"
 
 [graphics]
 gpu = "auto"
