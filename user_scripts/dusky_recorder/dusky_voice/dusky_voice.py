@@ -22,6 +22,8 @@ if sys.version_info < (3, 15):
 import argparse
 import asyncio
 from collections import deque
+from collections.abc import Callable
+import contextvars
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -30,7 +32,7 @@ from pathlib import Path
 import signal
 import threading
 import time
-from typing import Any, Callable, Final
+from typing import Any, Final
 
 # Python 3.15 explicit lazy imports (PEP 810) for deferred runtime modules
 lazy import hashlib
@@ -57,11 +59,10 @@ from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.events import Click
+from textual.events import Click, Key
 from textual.geometry import Offset, Region, Size, Spacing
 from textual.layout import Layout, WidgetPlacement
 from textual.message import Message
-from textual.reactive import reactive
 from textual.screen import ModalScreen
 from textual.theme import Theme
 from textual.widget import Widget
@@ -70,17 +71,20 @@ from textual.widgets import (
     DataTable,
     Input,
     Label,
+    OptionList,
     Select,
     Static,
     Tab,
     Tabs,
 )
+from textual.widgets.data_table import CellDoesNotExist
 
 # =============================================================================
 # CONSTANTS & XDG PATH DEFINITIONS
 # =============================================================================
 
 APP_NAME: Final[str] = "Dusky Voice Memos"
+CLIENT_NAME: Final[str] = "Dusky Voice"
 VERSION: Final[str] = "2.0.0"
 
 
@@ -103,12 +107,17 @@ THEME_FILE: Final[Path] = XDG_CONFIG_HOME / "matugen" / "generated" / "dusky_tui
 
 # Audio constants
 SAMPLE_RATE: Final[int] = 48000
-LEVEL_INTERVAL_NS: Final[int] = 50_000_000          # 50 ms = 20 Hz telemetry
-MIXER_LATENCY_NS: Final[int] = 60_000_000           # 60 ms low-latency live mixing
-ENCODER_TOLERANCE_NS: Final[int] = 1_000_000_000_000_000  # 10^15 ns gapless pause/resume
-GST_PLAY_FLAG_AUDIO: Final[int] = 0x00000002        # Audio-only playback flag
+LEVEL_INTERVAL_NS: Final[int] = 50_000_000                  # 50 ms = 20 Hz live telemetry
+WAVEFORM_MIN_INTERVAL_NS: Final[int] = 10_000_000           # 10 ms floor for short clips
+WAVEFORM_UNKNOWN_INTERVAL_NS: Final[int] = 25_000_000       # 25 ms when duration is unknown
+MIXER_LATENCY_NS: Final[int] = 60_000_000                   # 60 ms low-latency live mixing
+BRANCH_QUEUE_TIME_NS: Final[int] = 200_000_000              # 200 ms leaky capture decoupling
+ENCODER_TOLERANCE_NS: Final[int] = 1_000_000_000_000_000    # 10^15 ns gapless pause/resume
+GST_PLAY_FLAG_AUDIO: Final[int] = 0x00000002                # Enable audio stream decoding
+GST_PLAY_FLAG_SOFT_VOLUME: Final[int] = 0x00000010          # Keep software volume for mute seeks
+GST_PLAY_FLAGS_AUDIO_ONLY: Final[int] = GST_PLAY_FLAG_AUDIO | GST_PLAY_FLAG_SOFT_VOLUME
 
-UNICODE_BLOCKS: Final[tuple[str, ...]] = (" ", " ", "▂", "▃", "▄", "▅", "▆", "▇", "█")
+UNICODE_BLOCKS: Final[tuple[str, ...]] = (" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
 
 # System & user Papirus icon search roots (user data dir takes precedence)
 PAPIRUS_BASE_PATHS: Final[tuple[Path, ...]] = (
@@ -133,6 +142,59 @@ DEFAULT_THEME: Final[dict[str, str]] = {
 }
 
 _PAPIRUS_ICON_CACHE: dict[str, str] = {}
+
+
+# =============================================================================
+# SHARED FORMATTING & ATOMIC IO HELPERS
+# =============================================================================
+
+def format_duration(seconds: float) -> str:
+    """Format seconds as MM:SS.t."""
+    clamped = max(0.0, float(seconds))
+    total = int(clamped)
+    tenths = int((clamped - total) * 10)
+    return f"{total // 60:02d}:{total % 60:02d}.{tenths}"
+
+
+def format_clock(seconds: float) -> str:
+    """Format seconds as MM:SS."""
+    total = int(max(0.0, float(seconds)))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def format_size(size_bytes: int) -> str:
+    """Format byte size cleanly for HUD and library tables."""
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB"
+    return f"{size_bytes / (1024 * 1024):.1f} MB"
+
+
+def _atomic_write_json(target: Path, payload: Any) -> bool:
+    """Write JSON atomically via a temporary sibling file."""
+    temporary: Path | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            delete=False,
+        ) as tmp:
+            temporary = Path(tmp.name)
+            json.dump(payload, tmp)
+        temporary.replace(target)
+        temporary = None
+        return True
+    except OSError:
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 # =============================================================================
@@ -196,6 +258,9 @@ class PipeWireNode:
     description: str
     media_class: str
     is_default: bool = False
+    serial: int = 0
+    target: str = ""
+    disambiguated: bool = False
 
 
 @dataclass(slots=True)
@@ -212,19 +277,11 @@ class VoiceMemo:
 
     @property
     def formatted_duration(self) -> str:
-        total = int(self.duration_sec)
-        minutes = total // 60
-        seconds = total % 60
-        tenths = int((self.duration_sec - total) * 10)
-        return f"{minutes:02d}:{seconds:02d}.{tenths}"
+        return format_duration(self.duration_sec)
 
     @property
     def formatted_size(self) -> str:
-        if self.size_bytes < 1024:
-            return f"{self.size_bytes} B"
-        if self.size_bytes < 1024 * 1024:
-            return f"{self.size_bytes / 1024:.1f} KB"
-        return f"{self.size_bytes / (1024 * 1024):.1f} MB"
+        return format_size(self.size_bytes)
 
     @property
     def formatted_date(self) -> str:
@@ -233,19 +290,36 @@ class VoiceMemo:
 
 @dataclass(slots=True)
 class RuntimeCapabilities:
-    capture_backend: str = "pipewiresrc"
+    has_pipewiresrc: bool = False
+    has_core_capture: bool = False
+    missing_capture_plugins: tuple[str, ...] = field(default_factory=tuple)
     has_pipewiresink: bool = False
-    playbin_element: str = "playbin3"
+    has_playbin3: bool = False
+    has_xingmux: bool = False
     available_formats: tuple[AudioFormat, ...] = field(default_factory=tuple)
 
     @property
-    def backend_label(self) -> str:
-        if self.capture_backend == "pipewiresrc":
-            return "PIPEWIRE NATIVE"
-        if self.capture_backend == "pulsesrc":
-            return "PIPEWIRE-PULSE"
-        return "NO CAPTURE PLUGIN"
+    def can_record(self) -> bool:
+        return self.has_pipewiresrc and self.has_core_capture and bool(self.available_formats)
 
+    @property
+    def backend_label(self) -> str:
+        if self.has_pipewiresrc and self.has_core_capture:
+            return "PIPEWIRE NATIVE"
+        if not self.has_pipewiresrc:
+            return "NO PIPEWIRE CAPTURE"
+        return "MISSING GST PLUGINS"
+
+
+CORE_CAPTURE_PLUGINS: Final[tuple[str, ...]] = (
+    "audioconvert",
+    "audioresample",
+    "audiomixer",
+    "valve",
+    "level",
+    "queue",
+    "filesink",
+)
 
 FORMAT_PLUGIN_DEPS: Final[dict[AudioFormat, tuple[str, ...]]] = {
     AudioFormat.OPUS: ("opusenc", "oggmux"),
@@ -257,27 +331,28 @@ FORMAT_PLUGIN_DEPS: Final[dict[AudioFormat, tuple[str, ...]]] = {
 
 
 def probe_runtime_capabilities() -> RuntimeCapabilities:
-    """Discover installed GStreamer capture, playback, and codec plugins at runtime."""
+    """Discover installed GStreamer 1.28+ native PipeWire, playback, and codec plugins."""
     def _has(name: str) -> bool:
         return Gst.ElementFactory.find(name) is not None
 
-    if _has("pipewiresrc"):
-        capture_backend = "pipewiresrc"
-    elif _has("pulsesrc"):
-        capture_backend = "pulsesrc"
-    else:
-        capture_backend = ""
-
-    playbin_element = "playbin3" if _has("playbin3") else ("playbin" if _has("playbin") else "")
+    has_pipewiresrc = _has("pipewiresrc")
+    missing_core = tuple(dep for dep in CORE_CAPTURE_PLUGINS if not _has(dep))
+    missing_capture = (
+        (("pipewiresrc",) if not has_pipewiresrc else ())
+        + missing_core
+    )
     available = tuple(
         fmt
         for fmt, deps in FORMAT_PLUGIN_DEPS.items()
         if all(_has(dep) for dep in deps)
     )
     return RuntimeCapabilities(
-        capture_backend=capture_backend,
+        has_pipewiresrc=has_pipewiresrc,
+        has_core_capture=not missing_core,
+        missing_capture_plugins=missing_capture,
         has_pipewiresink=_has("pipewiresink"),
-        playbin_element=playbin_element,
+        has_playbin3=_has("playbin3"),
+        has_xingmux=_has("xingmux"),
         available_formats=available,
     )
 
@@ -314,7 +389,6 @@ def _silence_dead_stdio() -> None:
             os.close(devnull_fd)
         except OSError:
             pass
-
 
 
 def ensure_storage_environment() -> None:
@@ -360,6 +434,22 @@ def find_papirus_icon(name: str) -> str:
     return name
 
 
+async def _kill_and_reap(proc: asyncio.subprocess.Process | None) -> None:
+    """Terminate and reap an async subprocess without leaking zombies."""
+    if proc is None or proc.returncode is not None:
+        return
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        return
+    except OSError:
+        pass
+    try:
+        await asyncio.shield(proc.wait())
+    except (OSError, asyncio.CancelledError):
+        pass
+
+
 async def copy_to_wayland_clipboard_async(text: str) -> bool:
     """
     Copy UTF-8 text to the Wayland clipboard via wl-copy without blocking
@@ -367,6 +457,7 @@ async def copy_to_wayland_clipboard_async(text: str) -> bool:
     """
     if not shutil.which("wl-copy"):
         return False
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "wl-copy",
@@ -383,7 +474,11 @@ async def copy_to_wayland_clipboard_async(text: str) -> bool:
         proc.stdin.close()
         await asyncio.wait_for(proc.wait(), timeout=2.0)
         return proc.returncode == 0
-    except (OSError, TimeoutError, asyncio.CancelledError):
+    except asyncio.CancelledError:
+        await _kill_and_reap(proc)
+        raise
+    except (OSError, TimeoutError):
+        await _kill_and_reap(proc)
         return False
 
 
@@ -396,6 +491,7 @@ async def send_desktop_notification_async(
     if not shutil.which("notify-send"):
         return
     icon_path = find_papirus_icon(icon_name)
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             "notify-send",
@@ -413,12 +509,31 @@ async def send_desktop_notification_async(
             start_new_session=True,
         )
         await asyncio.wait_for(proc.wait(), timeout=5.0)
-    except (OSError, TimeoutError, asyncio.CancelledError):
-        pass
+    except asyncio.CancelledError:
+        await _kill_and_reap(proc)
+        raise
+    except (OSError, TimeoutError):
+        await _kill_and_reap(proc)
+
+
+def _finalize_node_list(nodes: list[PipeWireNode]) -> list[PipeWireNode]:
+    """Sort PipeWire nodes (defaults first) and disambiguate duplicate node names."""
+    nodes.sort(key=lambda n: (not n.is_default, n.description.lower(), n.id))
+    counts: dict[str, int] = {}
+    for node in nodes:
+        counts[node.name] = counts.get(node.name, 0) + 1
+    for node in nodes:
+        if counts[node.name] > 1:
+            node.target = str(node.serial) if node.serial > 0 else str(node.id)
+            node.disambiguated = True
+        else:
+            node.target = node.name
+            node.disambiguated = False
+    return nodes
 
 
 def _parse_pipewire_dump(raw_json: str) -> tuple[list[PipeWireNode], list[PipeWireNode]]:
-    """Parse pw-dump JSON into PipeWire audio sources and sinks (including virtual/duplex)."""
+    """Parse pw-dump JSON into PipeWire 1.6+ audio sources and sinks (including virtual/duplex)."""
     sources: list[PipeWireNode] = []
     sinks: list[PipeWireNode] = []
     try:
@@ -430,25 +545,37 @@ def _parse_pipewire_dump(raw_json: str) -> tuple[list[PipeWireNode], list[PipeWi
 
     default_source_name = ""
     default_sink_name = ""
+    configured_source_name = ""
+    configured_sink_name = ""
 
     for obj in objects:
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Metadata":
             continue
         props = obj.get("props") or {}
-        if props.get("metadata.name") == "default":
-            for item in obj.get("metadata") or ():
-                if isinstance(item, dict) and item.get("subject") == 0:
-                    key = item.get("key")
-                    val = item.get("value")
-                    name = val.get("name") if isinstance(val, dict) else val
-                    if isinstance(name, str):
-                        if key == "default.audio.source":
-                            default_source_name = name
-                        elif key == "default.audio.sink":
-                            default_sink_name = name
+        if props.get("metadata.name") != "default":
+            continue
+        for item in obj.get("metadata") or ():
+            if not isinstance(item, dict) or item.get("subject") != 0:
+                continue
+            key = item.get("key")
+            val = item.get("value")
+            name = val.get("name") if isinstance(val, dict) else val
+            if not isinstance(name, str) or not name:
+                continue
+            if key == "default.audio.source":
+                default_source_name = name
+            elif key == "default.audio.sink":
+                default_sink_name = name
+            elif key == "default.configured.audio.source":
+                configured_source_name = name
+            elif key == "default.configured.audio.sink":
+                configured_sink_name = name
+
+    effective_source = default_source_name or configured_source_name
+    effective_sink = default_sink_name or configured_sink_name
 
     for obj in objects:
-        if not isinstance(obj, dict):
+        if not isinstance(obj, dict) or obj.get("type") != "PipeWire:Interface:Node":
             continue
         info = obj.get("info") or {}
         props = info.get("props") or obj.get("props") or {}
@@ -458,34 +585,42 @@ def _parse_pipewire_dump(raw_json: str) -> tuple[list[PipeWireNode], list[PipeWi
             continue
         if node_name.endswith(".monitor"):
             continue
+
         desc = props.get("node.description") or props.get("node.nick") or node_name
-        node_id = int(obj.get("id", 0))
+        try:
+            node_id = int(obj.get("id", 0))
+        except (TypeError, ValueError):
+            node_id = 0
+        try:
+            serial = int(props.get("object.serial", 0))
+        except (TypeError, ValueError):
+            serial = 0
 
         is_duplex = media_class.startswith("Audio/Duplex")
         if media_class.startswith("Audio/Source") or is_duplex:
             sources.append(
                 PipeWireNode(
                     id=node_id,
+                    serial=serial,
                     name=node_name,
                     description=str(desc),
                     media_class=media_class,
-                    is_default=(node_name == default_source_name),
+                    is_default=(node_name == effective_source),
                 )
             )
         if media_class.startswith("Audio/Sink") or is_duplex:
             sinks.append(
                 PipeWireNode(
                     id=node_id,
+                    serial=serial,
                     name=node_name,
                     description=str(desc),
                     media_class=media_class,
-                    is_default=(node_name == default_sink_name),
+                    is_default=(node_name == effective_sink),
                 )
             )
 
-    sources.sort(key=lambda n: (not n.is_default, n.description.lower()))
-    sinks.sort(key=lambda n: (not n.is_default, n.description.lower()))
-    return sources, sinks
+    return _finalize_node_list(sources), _finalize_node_list(sinks)
 
 
 async def discover_pipewire_nodes_async() -> tuple[list[PipeWireNode], list[PipeWireNode]]:
@@ -505,13 +640,11 @@ async def discover_pipewire_nodes_async() -> tuple[list[PipeWireNode], list[Pipe
         if proc.returncode != 0 or not stdout:
             return [], []
         return _parse_pipewire_dump(stdout.decode("utf-8", errors="replace"))
-    except (OSError, TimeoutError, asyncio.CancelledError):
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except OSError:
-                pass
+    except asyncio.CancelledError:
+        await _kill_and_reap(proc)
+        raise
+    except (OSError, TimeoutError):
+        await _kill_and_reap(proc)
         return [], []
 
 
@@ -552,6 +685,24 @@ def remove_waveform_cache(path: Path) -> None:
         pass
 
 
+def migrate_waveform_cache(old_path: Path, new_path: Path) -> None:
+    """Re-key cached waveform JSON files across a rename without re-decoding audio."""
+    old_key = _waveform_cache_prefix(old_path)
+    new_key = _waveform_cache_prefix(new_path)
+    if old_key == new_key:
+        return
+    try:
+        for cache in CACHE_DIR.glob(f"{old_key}_*.json"):
+            suffix = cache.name[len(old_key):]
+            dest = CACHE_DIR / f"{new_key}{suffix}"
+            try:
+                cache.replace(dest)
+            except OSError:
+                cache.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def prune_orphaned_waveform_caches(valid_paths: set[Path]) -> None:
     """Inline cleanup of waveform JSON caches whose source memo no longer exists."""
     valid_prefixes = {_waveform_cache_prefix(p) for p in valid_paths}
@@ -566,6 +717,20 @@ def prune_orphaned_waveform_caches(valid_paths: set[Path]) -> None:
         pass
 
 
+def _teardown_pipeline(pipeline: Gst.Element | None, wait_ms: int = 400) -> None:
+    """Flush bus and transition a GStreamer pipeline to NULL with a bounded wait."""
+    if pipeline is None:
+        return
+    try:
+        bus = pipeline.get_bus()
+        if bus is not None:
+            bus.set_flushing(True)
+        pipeline.set_state(Gst.State.NULL)
+        pipeline.get_state(wait_ms * Gst.MSECOND)
+    except Exception:
+        pass
+
+
 def compute_waveform_peaks(
     file_path: Path,
     duration_sec: float = 0.0,
@@ -574,7 +739,8 @@ def compute_waveform_peaks(
 ) -> list[float]:
     """
     Extract or load cached audio amplitude peaks for a recording.
-    Scales GStreamer level interval dynamically to keep long-file decoding fast.
+    Links only the first decoded audio pad (immune to cover-art streams), disables
+    level peak-ttl smearing, and adapts bucket intervals for short and long clips.
     """
     if num_points <= 0 or (cancelled and cancelled.is_set()):
         return []
@@ -592,37 +758,73 @@ def compute_waveform_peaks(
             if (
                 isinstance(data, list)
                 and len(data) == num_points
-                and all(isinstance(x, (int, float)) and math.isfinite(x) and 0.0 <= x <= 1.0 for x in data)
+                and all(
+                    isinstance(x, (int, float)) and math.isfinite(x) and 0.0 <= x <= 1.0
+                    for x in data
+                )
             ):
                 return [float(x) for x in data]
         except (OSError, ValueError):
             pass
 
-    # Target ~320 peak buckets across any duration (floored at 50 ms) to minimize bus traffic
     if duration_sec > 0.0:
-        interval_ns = max(LEVEL_INTERVAL_NS, int((duration_sec * Gst.SECOND) / 320))
+        interval_ns = max(WAVEFORM_MIN_INTERVAL_NS, int((duration_sec * Gst.SECOND) / 320))
     else:
-        interval_ns = LEVEL_INTERVAL_NS
+        interval_ns = WAVEFORM_UNKNOWN_INTERVAL_NS
 
-    pipe_str = (
-        "uridecodebin name=decoder ! "
-        "audioconvert ! audio/x-raw,channels=1 ! "
-        f"level interval={interval_ns} ! fakesink sync=false qos=false"
-    )
-    try:
-        pipeline = Gst.parse_launch(pipe_str)
-    except GLib.Error:
+    pipeline = Gst.Pipeline.new("dusky_waveform")
+    decoder = Gst.ElementFactory.make("uridecodebin", "decoder")
+    convert = Gst.ElementFactory.make("audioconvert", "conv")
+    capsfilter = Gst.ElementFactory.make("capsfilter", "caps")
+    level = Gst.ElementFactory.make("level", "lvl")
+    sink = Gst.ElementFactory.make("fakesink", "sink")
+    if not all((pipeline, decoder, convert, capsfilter, level, sink)):
+        _teardown_pipeline(pipeline, wait_ms=100)
         return []
+
+    assert decoder is not None and convert is not None and capsfilter is not None
+    assert level is not None and sink is not None
+
+    capsfilter.set_property("caps", Gst.Caps.from_string("audio/x-raw,channels=1"))
+    level.set_property("interval", interval_ns)
+    if level.find_property("peak-ttl") is not None:
+        level.set_property("peak-ttl", 0)
+    if level.find_property("post-messages") is not None:
+        level.set_property("post-messages", True)
+    sink.set_property("sync", False)
+    sink.set_property("qos", False)
+
+    for elem in (decoder, convert, capsfilter, level, sink):
+        pipeline.add(elem)
+
+    if not (convert.link(capsfilter) and capsfilter.link(level) and level.link(sink)):
+        _teardown_pipeline(pipeline, wait_ms=100)
+        return []
+
+    convert_sink = convert.get_static_pad("sink")
+    if convert_sink is None:
+        _teardown_pipeline(pipeline, wait_ms=100)
+        return []
+
+    def _on_pad_added(_src: Gst.Element, new_pad: Gst.Pad) -> None:
+        if convert_sink.is_linked():
+            return
+        caps = new_pad.get_current_caps() or new_pad.query_caps(None)
+        if caps is None or caps.is_empty():
+            return
+        struct = caps.get_structure(0)
+        if struct is None or not struct.get_name().startswith("audio/"):
+            return
+        new_pad.link(convert_sink)
+
+    handler_id = decoder.connect("pad-added", _on_pad_added)
+    decoder.set_property("uri", file_path.resolve().as_uri())
 
     raw_peaks: list[float] = []
     complete = False
     bus = pipeline.get_bus()
     try:
-        decoder = pipeline.get_by_name("decoder")
-        if decoder is None:
-            return []
-        decoder.set_property("uri", file_path.resolve().as_uri())
-        if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+        if bus is None or pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
             return []
 
         deadline = time.monotonic() + 30.0
@@ -651,10 +853,11 @@ def compute_waveform_peaks(
             elif msg.type == Gst.MessageType.ERROR:
                 break
     finally:
-        if bus is not None:
-            bus.set_flushing(True)
-        pipeline.set_state(Gst.State.NULL)
-        pipeline.get_state(250 * Gst.MSECOND)
+        try:
+            decoder.disconnect(handler_id)
+        except Exception:
+            pass
+        _teardown_pipeline(pipeline, wait_ms=250)
 
     if not complete or not raw_peaks or (cancelled and cancelled.is_set()):
         return []
@@ -664,56 +867,34 @@ def compute_waveform_peaks(
     else:
         total = len(raw_peaks)
         resampled = [
-            max(raw_peaks[i * total // num_points : max(i * total // num_points + 1, (i + 1) * total // num_points)])
+            max(
+                raw_peaks[
+                    i * total // num_points : max(
+                        i * total // num_points + 1,
+                        (i + 1) * total // num_points,
+                    )
+                ]
+            )
             for i in range(num_points)
         ]
 
-    temporary: Path | None = None
     try:
         current = file_path.stat()
         if (current.st_size, current.st_mtime_ns) != (stat.st_size, stat.st_mtime_ns):
             return []
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CACHE_DIR, delete=False) as cache:
-            temporary = Path(cache.name)
-            json.dump(resampled, cache)
-        temporary.replace(cache_file)
-        temporary = None
+        _atomic_write_json(cache_file, resampled)
     except OSError:
         pass
-    finally:
-        if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
 
     return resampled
 
 
 # =============================================================================
-# GSTREAMER BUS & PIPELINE CLEANUP HELPER
-# =============================================================================
-
-def _teardown_pipeline(pipeline: Gst.Element | None, wait_ms: int = 400) -> None:
-    """Flush bus and transition a GStreamer pipeline to NULL with a bounded wait."""
-    if pipeline is None:
-        return
-    try:
-        bus = pipeline.get_bus()
-        if bus is not None:
-            bus.set_flushing(True)
-        pipeline.set_state(Gst.State.NULL)
-        pipeline.get_state(wait_ms * Gst.MSECOND)
-    except Exception:
-        pass
-
-
-# =============================================================================
-# DUSKY AUDIO RECORDING ENGINE (NATIVE PIPEWIRE 1.6+ WITH PULSE FALLBACK)
+# DUSKY AUDIO RECORDING ENGINE (NATIVE PIPEWIRE 1.6+ / GSTREAMER 1.28+)
 # =============================================================================
 
 class DuskyAudioEngine:
-    """High-performance GStreamer PipeWire recording engine with gapless pause/resume."""
+    """High-performance native PipeWire recording engine with gapless pause/resume."""
 
     def __init__(self, caps: RuntimeCapabilities) -> None:
         self.caps = caps
@@ -721,7 +902,9 @@ class DuskyAudioEngine:
         self.state: RecordState = RecordState.IDLE
         self.pipeline: Gst.Pipeline | None = None
         self._valve: Gst.Element | None = None
+        self._channels: int = 2
         self._finalize_thread: threading.Thread | None = None
+        self._finalize_deadline: float = 0.0
 
         self.output_path: Path | None = None
         self.start_time: float = 0.0
@@ -747,14 +930,15 @@ class DuskyAudioEngine:
 
     @property
     def elapsed_seconds(self) -> float:
-        state = self.state
-        if state in (RecordState.IDLE, RecordState.COUNTDOWN):
-            return 0.0
-        if state == RecordState.FINALIZING:
-            return self._frozen_elapsed
-        if state == RecordState.PAUSED:
-            return max(0.0, self.pause_start - self.start_time - self.paused_duration)
-        return max(0.0, time.monotonic() - self.start_time - self.paused_duration)
+        with self._lock:
+            state = self.state
+            if state in (RecordState.IDLE, RecordState.COUNTDOWN):
+                return 0.0
+            if state == RecordState.FINALIZING:
+                return self._frozen_elapsed
+            if state == RecordState.PAUSED:
+                return max(0.0, self.pause_start - self.start_time - self.paused_duration)
+            return max(0.0, time.monotonic() - self.start_time - self.paused_duration)
 
     def _build_pipeline_string(
         self,
@@ -763,41 +947,45 @@ class DuskyAudioEngine:
         channels: int,
         sample_rate: int,
     ) -> str:
-        encoder_str = {
-            AudioFormat.OPUS: "opusenc name=enc bitrate=128000 ! oggmux",
-            AudioFormat.FLAC: "flacenc name=enc",
-            AudioFormat.WAV: "wavenc name=enc",
-            AudioFormat.MP3: "lamemp3enc name=enc target=quality quality=2 ! id3v2mux",
-            AudioFormat.OGG: "vorbisenc name=enc quality=0.6 ! oggmux",
-        }[format_]
-
         if format_ == AudioFormat.OPUS:
             sample_rate = 48000  # Opus spec requires 48 kHz (or sub-multiples), never 44.1 kHz
 
-        src_elem = self.caps.capture_backend
+        mp3_chain = (
+            "lamemp3enc name=enc target=quality quality=2 ! xingmux ! id3v2mux"
+            if self.caps.has_xingmux
+            else "lamemp3enc name=enc target=bitrate bitrate=192 cbr=true ! id3v2mux"
+        )
+        encoder_str = {
+            AudioFormat.OPUS: "audioconvert ! opusenc name=enc bitrate=128000 ! oggmux",
+            AudioFormat.FLAC: "audioconvert ! flacenc name=enc",
+            AudioFormat.WAV: "audioconvert ! audio/x-raw,format=S16LE ! wavenc name=enc",
+            AudioFormat.MP3: f"audioconvert ! {mp3_chain}",
+            AudioFormat.OGG: "audioconvert ! vorbisenc name=enc quality=0.6 ! oggmux",
+        }[format_]
+
+        work_caps = f"audio/x-raw,format=F32LE,channels={channels},rate={sample_rate}"
+        branch_q = (
+            "audio/x-raw ! "
+            f"queue max-size-buffers=0 max-size-bytes=0 max-size-time={BRANCH_QUEUE_TIME_NS} leaky=downstream ! "
+            f"audioconvert ! audioresample ! {work_caps}"
+        )
         tail = (
-            f"audioconvert ! audioresample ! "
-            f"audio/x-raw,channels={channels},rate={sample_rate} ! "
             f"valve name=pause_valve drop=false ! "
             f"level interval={LEVEL_INTERVAL_NS} name=lvl ! "
             f"{encoder_str} ! filesink name=output"
         )
 
         if source == RecordSource.MIC:
-            return f"{src_elem} name=mic ! audio/x-raw ! {tail}"
+            return f"pipewiresrc name=mic ! {branch_q} ! {tail}"
         if source == RecordSource.SYSTEM:
-            return f"{src_elem} name=desktop ! audio/x-raw ! {tail}"
+            return f"pipewiresrc name=desktop ! {branch_q} ! {tail}"
 
-        # Simultaneous dual capture via low-latency live audiomixer with leaky branch queues
-        branch_q = (
-            "audio/x-raw ! "
-            "queue max-size-buffers=0 max-size-bytes=0 max-size-time=200000000 leaky=downstream ! "
-            "audioconvert ! audioresample"
-        )
+        # Simultaneous dual capture via force-live audiomixer resilient to suspended PipeWire sinks
         return (
-            f"audiomixer name=mix latency={MIXER_LATENCY_NS} ! {tail} "
-            f"{src_elem} name=mic ! {branch_q} ! mix.sink_0 "
-            f"{src_elem} name=desktop ! {branch_q} ! mix.sink_1"
+            f"audiomixer name=mix latency={MIXER_LATENCY_NS} force-live=true ignore-inactive-pads=true ! "
+            f"{work_caps} ! {tail} "
+            f"pipewiresrc name=mic ! {branch_q} ! mix.sink_0 "
+            f"pipewiresrc name=desktop ! {branch_q} ! mix.sink_1"
         )
 
     @staticmethod
@@ -807,10 +995,18 @@ class DuskyAudioEngine:
         is_desktop_monitor: bool,
         target_node: str,
     ) -> None:
+        if element.find_property("client-name") is not None:
+            element.set_property("client-name", CLIENT_NAME)
+
         props = Gst.Structure.new_empty("props")
+        props.set_value("application.name", APP_NAME)
         props.set_value("media.type", "Audio")
         props.set_value("media.category", "Capture")
         props.set_value("media.role", "Production")
+        props.set_value(
+            "node.description",
+            f"{CLIENT_NAME} Desktop Monitor" if is_desktop_monitor else f"{CLIENT_NAME} Microphone",
+        )
         if is_desktop_monitor:
             props.set_value("stream.capture.sink", "true")
         if element.find_property("stream-properties") is not None:
@@ -832,23 +1028,29 @@ class DuskyAudioEngine:
         custom_sink_node: str = "",
         sample_rate: int = SAMPLE_RATE,
     ) -> bool:
-        """Build and configure the capture pipeline without starting it."""
+        """Build and configure the native PipeWire capture pipeline without starting it."""
         with self._lock:
             if self.state != RecordState.IDLE or self.pipeline is not None:
                 return False
-            if not self.caps.capture_backend:
-                err = "No GStreamer PipeWire capture plugin (pipewiresrc or pulsesrc) found."
+            if not self.caps.has_pipewiresrc:
+                err = "Missing GStreamer PipeWire capture plugin (install gst-plugin-pipewire)."
+            elif not self.caps.has_core_capture:
+                missing = ", ".join(self.caps.missing_capture_plugins)
+                err = f"Missing core GStreamer capture plugins: {missing}."
             elif format_ not in self.caps.available_formats:
                 err = f"Encoder plugins for {format_.value.upper()} are not installed."
             else:
                 err = ""
 
         if err:
-            if self.on_error:
-                self.on_error(err)
+            cb = self.on_error
+            if cb is not None:
+                cb(err)
             return False
 
-        pipe_str = self._build_pipeline_string(source, format_, channels, sample_rate)
+        effective_channels = max(1, min(2, int(channels)))
+        effective_rate = 48000 if format_ == AudioFormat.OPUS else int(sample_rate)
+        pipe_str = self._build_pipeline_string(source, format_, effective_channels, effective_rate)
         pipeline: Gst.Pipeline | None = None
         try:
             parsed = Gst.parse_launch(pipe_str)
@@ -863,34 +1065,52 @@ class DuskyAudioEngine:
 
             mic = pipeline.get_by_name("mic")
             desktop = pipeline.get_by_name("desktop")
-            if self.caps.capture_backend == "pipewiresrc":
-                if mic is not None:
-                    self._configure_pipewire_source(
-                        mic, is_desktop_monitor=False, target_node=custom_source_node
-                    )
-                if desktop is not None:
-                    self._configure_pipewire_source(
-                        desktop, is_desktop_monitor=True, target_node=custom_sink_node
-                    )
-            else:
-                if mic is not None:
-                    mic.set_property("device", custom_source_node or "@DEFAULT_SOURCE@")
-                if desktop is not None:
-                    desktop.set_property(
-                        "device",
-                        f"{custom_sink_node}.monitor" if custom_sink_node else "@DEFAULT_MONITOR@",
-                    )
-
+            if mic is not None:
+                self._configure_pipewire_source(
+                    mic, is_desktop_monitor=False, target_node=custom_source_node
+                )
+            if desktop is not None:
+                self._configure_pipewire_source(
+                    desktop, is_desktop_monitor=True, target_node=custom_sink_node
+                )
 
             enc = pipeline.get_by_name("enc")
             if enc is not None and enc.find_property("tolerance") is not None:
                 enc.set_property("tolerance", ENCODER_TOLERANCE_NS)
 
             valve = pipeline.get_by_name("pause_valve")
+            if valve is not None:
+                valve_src = valve.get_static_pad("src")
+                if valve_src is not None:
+                    bytes_per_frame = 4 * effective_channels  # F32LE
+                    base_pts: int | None = None
+                    sample_pos = 0
+
+                    def _restamp_contiguous(_pad: Gst.Pad, info: Gst.PadProbeInfo) -> Gst.PadProbeReturn:
+                        nonlocal base_pts, sample_pos
+                        buf = info.get_buffer()
+                        if buf is None:
+                            return Gst.PadProbeReturn.OK
+                        if base_pts is None:
+                            base_pts = buf.pts if buf.pts != Gst.CLOCK_TIME_NONE else 0
+                        n_samples = buf.get_size() // bytes_per_frame
+                        pts = base_pts + (sample_pos * Gst.SECOND) // effective_rate
+                        next_sample_pos = sample_pos + n_samples
+                        next_pts = base_pts + (next_sample_pos * Gst.SECOND) // effective_rate
+                        buf.pts = pts
+                        buf.dts = Gst.CLOCK_TIME_NONE
+                        buf.duration = next_pts - pts
+                        buf.offset = sample_pos
+                        buf.offset_end = next_sample_pos
+                        buf.unset_flags(Gst.BufferFlags.DISCONT)
+                        sample_pos = next_sample_pos
+                        return Gst.PadProbeReturn.OK
+
+                    valve_src.add_probe(Gst.PadProbeType.BUFFER, _restamp_contiguous)
 
             tag_list = Gst.TagList.new_empty()
             tag_list.add_value(Gst.TagMergeMode.REPLACE, Gst.TAG_APPLICATION_NAME, APP_NAME)
-            tag_list.add_value(Gst.TagMergeMode.REPLACE, Gst.TAG_ARTIST, "Dusky Voice")
+            tag_list.add_value(Gst.TagMergeMode.REPLACE, Gst.TAG_ARTIST, CLIENT_NAME)
             tag_list.add_value(Gst.TagMergeMode.REPLACE, Gst.TAG_TITLE, title or output_path.stem)
             recorded_at = Gst.DateTime.new_now_local_time()
             tag_list.add_value(Gst.TagMergeMode.REPLACE, Gst.TAG_DATE_TIME, recorded_at)
@@ -912,18 +1132,35 @@ class DuskyAudioEngine:
                     Gst.TagSetter.merge_tags(elem, tag_list, Gst.TagMergeMode.REPLACE)
         except (GLib.Error, RuntimeError, TypeError) as exc:
             _teardown_pipeline(pipeline)
-            if self.on_error:
-                self.on_error(f"Pipeline initialization failed: {exc}")
+            cb = self.on_error
+            if cb is not None:
+                cb(f"Pipeline initialization failed: {exc}")
             return False
 
         with self._lock:
+            if self.state != RecordState.IDLE or self.pipeline is not None:
+                # Another caller raced while parsing
+                _teardown_pipeline(pipeline)
+                return False
             self.pipeline = pipeline
             self._valve = valve
+            self._channels = max(1, min(2, int(channels)))
             self.output_path = output_path
             self.max_duration = max_duration
             self.paused_duration = 0.0
             self._frozen_elapsed = 0.0
             self.stopped_by_timer = False
+        return True
+
+    def enter_countdown(self) -> bool:
+        """Transition a prepared pipeline into pre-roll COUNTDOWN state under lock."""
+        with self._lock:
+            if self.state != RecordState.IDLE or self.pipeline is None:
+                return False
+            self.state = RecordState.COUNTDOWN
+        cb = self.on_state_change
+        if cb is not None:
+            cb(RecordState.COUNTDOWN)
         return True
 
     def start(self) -> bool:
@@ -936,15 +1173,24 @@ class DuskyAudioEngine:
         ret = pipeline.set_state(Gst.State.PLAYING)
         if ret == Gst.StateChangeReturn.FAILURE:
             self.cancel()
-            if self.on_error:
-                self.on_error("Failed to activate PipeWire recording pipeline.")
+            cb = self.on_error
+            if cb is not None:
+                cb("Failed to activate PipeWire recording pipeline.")
             return False
 
         with self._lock:
+            if self.pipeline is not pipeline:
+                return False
             self.start_time = time.monotonic()
             self.state = RecordState.RECORDING
-        if self.on_state_change:
-            self.on_state_change(RecordState.RECORDING)
+            channels = self._channels
+
+        cb_lvl = self.on_level_callback
+        if cb_lvl is not None:
+            cb_lvl([-80.0] * channels)
+        cb_state = self.on_state_change
+        if cb_state is not None:
+            cb_state(RecordState.RECORDING)
         return True
 
     def pause(self) -> bool:
@@ -955,11 +1201,14 @@ class DuskyAudioEngine:
             self._valve.set_property("drop", True)
             self.pause_start = time.monotonic()
             self.state = RecordState.PAUSED
+            channels = self._channels
 
-        if self.on_level_callback:
-            self.on_level_callback([-80.0, -80.0])
-        if self.on_state_change:
-            self.on_state_change(RecordState.PAUSED)
+        cb_lvl = self.on_level_callback
+        if cb_lvl is not None:
+            cb_lvl([-80.0] * channels)
+        cb_state = self.on_state_change
+        if cb_state is not None:
+            cb_state(RecordState.PAUSED)
         return True
 
     def resume(self) -> bool:
@@ -971,8 +1220,9 @@ class DuskyAudioEngine:
             self._valve.set_property("drop", False)
             self.state = RecordState.RECORDING
 
-        if self.on_state_change:
-            self.on_state_change(RecordState.RECORDING)
+        cb_state = self.on_state_change
+        if cb_state is not None:
+            cb_state(RecordState.RECORDING)
         return True
 
     def stop(
@@ -983,7 +1233,7 @@ class DuskyAudioEngine:
         eos_timeout_sec: float = 4.0,
     ) -> bool:
         """
-        Finalize recording with clean EOS flushing.
+        Finalize recording with clean serialized EOS flushing.
         When blocking=False, flushes on a daemon thread so the TUI paints FINALIZING immediately.
         """
         with self._lock:
@@ -997,6 +1247,7 @@ class DuskyAudioEngine:
 
             self.stopped_by_timer = stopped_by_timer
             self.state = RecordState.FINALIZING
+            self._finalize_deadline = time.monotonic() + max(0.2, float(eos_timeout_sec))
             pipeline = self.pipeline
             valve = self._valve
             output_path = self.output_path
@@ -1004,15 +1255,16 @@ class DuskyAudioEngine:
             self.pipeline = None
             self._valve = None
 
-        if self.on_state_change:
-            self.on_state_change(RecordState.FINALIZING)
+        cb_state = self.on_state_change
+        if cb_state is not None:
+            cb_state(RecordState.FINALIZING)
 
         if blocking:
-            return self._finalize_worker(pipeline, valve, output_path, stopped_by_timer, eos_timeout_sec)
+            return self._finalize_worker(pipeline, valve, output_path, stopped_by_timer)
 
         worker = threading.Thread(
             target=self._finalize_worker,
-            args=(pipeline, valve, output_path, stopped_by_timer, eos_timeout_sec),
+            args=(pipeline, valve, output_path, stopped_by_timer),
             name="dusky-finalize",
             daemon=True,
         )
@@ -1027,29 +1279,30 @@ class DuskyAudioEngine:
         valve: Gst.Element | None,
         output_path: Path | None,
         stopped_by_timer: bool,
-        eos_timeout_sec: float,
     ) -> bool:
         finalized = False
         if pipeline is not None:
             try:
-                # Close valve so zero stray audio leaks while flushing; push EOS on valve's src pad
-                # so stop-while-paused always delivers EOS to encoder/muxer/filesink.
+                # Close valve so zero stray audio leaks while flushing; send EOS on level's
+                # sink pad (acquires GST_PAD_STREAM_LOCK safely downstream of valve).
                 if valve is not None:
                     valve.set_property("drop", True)
-                    src_pad = valve.get_static_pad("src")
-                else:
-                    src_pad = None
 
-                if src_pad is None or not src_pad.push_event(Gst.Event.new_eos()):
+                lvl = pipeline.get_by_name("lvl")
+                lvl_sink = lvl.get_static_pad("sink") if lvl is not None else None
+                if lvl_sink is None or not lvl_sink.send_event(Gst.Event.new_eos()):
                     pipeline.send_event(Gst.Event.new_eos())
 
                 bus = pipeline.get_bus()
                 if bus is not None:
-                    deadline = time.monotonic() + eos_timeout_sec
-                    while time.monotonic() < deadline:
-                        rem_ns = max(1, int((deadline - time.monotonic()) * Gst.SECOND))
+                    while True:
+                        with self._lock:
+                            remaining = self._finalize_deadline - time.monotonic()
+                        if remaining <= 0.0:
+                            break
+                        wait_ns = min(int(remaining * Gst.SECOND), 100 * Gst.MSECOND)
                         msg = bus.timed_pop_filtered(
-                            min(rem_ns, 200 * Gst.MSECOND),
+                            max(1, wait_ns),
                             Gst.MessageType.EOS | Gst.MessageType.ERROR,
                         )
                         if msg is None:
@@ -1057,25 +1310,35 @@ class DuskyAudioEngine:
                         finalized = msg.type == Gst.MessageType.EOS
                         break
             finally:
-                _teardown_pipeline(pipeline, wait_ms=500)
+                _teardown_pipeline(pipeline, wait_ms=350)
 
         with self._lock:
             self.state = RecordState.IDLE
             if self._finalize_thread is threading.current_thread():
                 self._finalize_thread = None
 
-        if self.on_state_change:
-            self.on_state_change(RecordState.IDLE)
+        cb_state = self.on_state_change
+        if cb_state is not None:
+            cb_state(RecordState.IDLE)
 
         if not finalized:
+            retained = False
             if output_path is not None:
                 try:
-                    if output_path.is_file() and output_path.stat().st_size == 0:
-                        output_path.unlink(missing_ok=True)
+                    if output_path.is_file():
+                        if output_path.stat().st_size == 0:
+                            output_path.unlink(missing_ok=True)
+                        else:
+                            retained = True
                 except OSError:
                     pass
-            if self.on_error:
-                self.on_error("Finalization timed out; any non-empty partial recording was retained.")
+            cb_err = self.on_error
+            if cb_err is not None:
+                cb_err(
+                    "Finalization timed out; partial recording retained."
+                    if retained
+                    else "Finalization timed out; empty recording discarded."
+                )
             return False
 
         if output_path is not None and output_path.is_file():
@@ -1088,17 +1351,21 @@ class DuskyAudioEngine:
                     output_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-                if self.on_error:
-                    self.on_error("Recording was too short (0 bytes) and was discarded.")
+                cb_err = self.on_error
+                if cb_err is not None:
+                    cb_err("Recording was too short (0 bytes) and was discarded.")
                 return False
-            if self.on_finished:
-                self.on_finished(output_path, stopped_by_timer)
+            cb_fin = self.on_finished
+            if cb_fin is not None:
+                cb_fin(output_path, stopped_by_timer)
             return True
         return False
 
     def cancel(self) -> bool:
         """Abort capture or countdown immediately and remove the partial file."""
         with self._lock:
+            if self.state == RecordState.FINALIZING:
+                return False
             if self.state == RecordState.IDLE and self.pipeline is None:
                 return False
             pipeline = self.pipeline
@@ -1117,11 +1384,13 @@ class DuskyAudioEngine:
             except OSError as exc:
                 unlink_error = exc
 
-        if self.on_state_change:
-            self.on_state_change(RecordState.IDLE)
+        cb_state = self.on_state_change
+        if cb_state is not None:
+            cb_state(RecordState.IDLE)
         if unlink_error is not None:
-            if self.on_error:
-                self.on_error(f"Capture stopped, but could not remove {output_path.name}: {unlink_error}")
+            cb_err = self.on_error
+            if cb_err is not None:
+                cb_err(f"Capture stopped, but could not remove {output_path.name}: {unlink_error}")
             return False
         return True
 
@@ -1130,12 +1399,18 @@ class DuskyAudioEngine:
         with self._lock:
             state = self.state
             finalize_thread = self._finalize_thread
+            if state == RecordState.FINALIZING:
+                # Compress any in-flight EOS deadline so teardown completes before join returns
+                self._finalize_deadline = min(
+                    self._finalize_deadline,
+                    time.monotonic() + max(0.2, float(eos_timeout_sec)),
+                )
 
         if state in (RecordState.RECORDING, RecordState.PAUSED):
             self.stop(stopped_by_timer=False, blocking=True, eos_timeout_sec=eos_timeout_sec)
         elif state == RecordState.FINALIZING:
             if finalize_thread is not None and finalize_thread.is_alive():
-                finalize_thread.join(timeout=eos_timeout_sec)
+                finalize_thread.join(timeout=eos_timeout_sec + 0.5)
         else:
             self.cancel()
 
@@ -1168,18 +1443,40 @@ class DuskyAudioEngine:
                 with self._lock:
                     if self.pipeline is not pipeline:
                         break
+                    output_path = self.output_path
                     self.pipeline = None
                     self._valve = None
                     self.state = RecordState.IDLE
                 _teardown_pipeline(pipeline, wait_ms=300)
-                if self.on_state_change:
-                    self.on_state_change(RecordState.IDLE)
-                if self.on_error:
-                    self.on_error(f"{err_text} Non-empty partial recording retained.")
+
+                retained = False
+                if output_path is not None:
+                    try:
+                        if output_path.is_file():
+                            if output_path.stat().st_size == 0:
+                                output_path.unlink(missing_ok=True)
+                            else:
+                                retained = True
+                    except OSError:
+                        pass
+
+                cb_state = self.on_state_change
+                if cb_state is not None:
+                    cb_state(RecordState.IDLE)
+                cb_err = self.on_error
+                if cb_err is not None:
+                    suffix = (
+                        "Partial recording retained."
+                        if retained
+                        else "Empty recording discarded."
+                    )
+                    cb_err(f"{err_text} {suffix}")
                 return
 
-        if latest_peaks is not None and self.on_level_callback and self.state == RecordState.RECORDING:
-            self.on_level_callback(latest_peaks)
+        if latest_peaks is not None:
+            cb_lvl = self.on_level_callback
+            if cb_lvl is not None and self.state == RecordState.RECORDING:
+                cb_lvl(latest_peaks)
 
 
 # =============================================================================
@@ -1187,7 +1484,7 @@ class DuskyAudioEngine:
 # =============================================================================
 
 class DuskyAudioPlayer:
-    """Interactive playback engine with lazy playbin3 init, audio-only flags, and deadlock-free scrubbing."""
+    """Interactive playback engine with lazy playbin3 init, software mute, and deadlock-free scrubbing."""
 
     def __init__(self, caps: RuntimeCapabilities) -> None:
         self.caps = caps
@@ -1200,25 +1497,36 @@ class DuskyAudioPlayer:
         self._pending_seek_sec: float | None = None
         self._seek_hold_target: float = 0.0
         self._seek_hold_until: float = 0.0
+        self._last_known_pos: float = 0.0
 
         self.on_state_change: Callable[[PlayerState], None] | None = None
         self.on_eos: Callable[[], None] | None = None
         self.on_error: Callable[[str], None] | None = None
         self.on_position_changed: Callable[[float], None] | None = None
+        self.on_duration_changed: Callable[[float], None] | None = None
 
     def _ensure_player(self) -> Gst.Element | None:
         if self.player is not None:
             return self.player
-        if not self.caps.playbin_element:
+        if not self.caps.has_playbin3:
             return None
-        elem = Gst.ElementFactory.make(self.caps.playbin_element, "dusky_audio_player")
+        elem = Gst.ElementFactory.make("playbin3", "dusky_audio_player")
         if elem is None:
             return None
         if elem.find_property("flags") is not None:
-            elem.set_property("flags", GST_PLAY_FLAG_AUDIO)
+            elem.set_property("flags", GST_PLAY_FLAGS_AUDIO_ONLY)
         if self.caps.has_pipewiresink and elem.find_property("audio-sink") is not None:
             sink = Gst.ElementFactory.make("pipewiresink", "dusky_pw_sink")
             if sink is not None:
+                if sink.find_property("client-name") is not None:
+                    sink.set_property("client-name", CLIENT_NAME)
+                if sink.find_property("stream-properties") is not None:
+                    props = Gst.Structure.new_empty("props")
+                    props.set_value("application.name", APP_NAME)
+                    props.set_value("media.type", "Audio")
+                    props.set_value("media.category", "Playback")
+                    props.set_value("node.description", f"{CLIENT_NAME} Playback")
+                    sink.set_property("stream-properties", props)
                 elem.set_property("audio-sink", sink)
         self.player = elem
         return elem
@@ -1227,11 +1535,20 @@ class DuskyAudioPlayer:
         if self.player is not None and self.player.find_property("mute") is not None:
             self.player.set_property("mute", muted)
 
+    def _notify_duration(self, new_duration: float) -> None:
+        if new_duration <= 0.0 or abs(new_duration - self.duration_sec) < 0.05:
+            return
+        self.duration_sec = new_duration
+        cb = self.on_duration_changed
+        if cb is not None:
+            cb(new_duration)
+
     def load(self, file_path: Path, duration: float = 0.0) -> bool:
-        """Bind a memo URI to the playback engine without blocking on media discovery."""
+        """Bind a memo URI to playbin3 without blocking on media discovery."""
         self.stop()
         self.current_path = file_path
         self.duration_sec = max(0.0, float(duration))
+        self._last_known_pos = 0.0
         player = self._ensure_player()
         if player is None:
             return False
@@ -1261,19 +1578,22 @@ class DuskyAudioPlayer:
         else:
             self._is_prerolled = False
 
-        if self.on_state_change:
-            self.on_state_change(self.state)
+        cb = self.on_state_change
+        if cb is not None:
+            cb(self.state)
         return True
 
     def pause(self) -> bool:
-        """Pause active playback."""
+        """Pause active playback and ensure temporary seek muting is cleared."""
         if self.player is None or self.state != PlayerState.PLAYING:
             return False
+        self._set_muted(False)
         if self.player.set_state(Gst.State.PAUSED) == Gst.StateChangeReturn.FAILURE:
             return False
         self.state = PlayerState.PAUSED
-        if self.on_state_change:
-            self.on_state_change(self.state)
+        cb = self.on_state_change
+        if cb is not None:
+            cb(self.state)
         return True
 
     def stop(self) -> None:
@@ -1282,43 +1602,42 @@ class DuskyAudioPlayer:
         self._is_prerolled = False
         self._pending_seek_sec = None
         self._seek_hold_until = 0.0
+        self._last_known_pos = 0.0
         self._set_muted(False)
         if self.player is not None:
-            bus = self.player.get_bus()
-            if bus is not None:
-                bus.set_flushing(True)
-            self.player.set_state(Gst.State.NULL)
-            self.player.get_state(250 * Gst.MSECOND)
-            if bus is not None:
-                bus.set_flushing(False)
+            _teardown_pipeline(self.player, wait_ms=250)
         self.state = PlayerState.STOPPED
-        if was_active and self.on_state_change:
-            self.on_state_change(self.state)
+        if was_active:
+            cb = self.on_state_change
+            if cb is not None:
+                cb(self.state)
 
     def shutdown(self) -> None:
-        """Release playbin completely on application exit."""
+        """Release playbin3 completely on application exit."""
         self._is_prerolled = False
         self._pending_seek_sec = None
         self._seek_hold_until = 0.0
+        self._last_known_pos = 0.0
         _teardown_pipeline(self.player, wait_ms=300)
         self.player = None
         self.state = PlayerState.STOPPED
 
     def seek_relative(self, delta_seconds: float) -> float:
         """Seek relative to current playhead and return clamped target position."""
-        target = max(0.0, min(self.duration_sec, self.get_position() + delta_seconds))
-        self.seek_to(target)
-        return target
+        target = self.get_position() + delta_seconds
+        return self.seek_to(target)
 
     def seek_to(self, seconds: float, *, auto_play_if_stopped: bool = False) -> float:
         """
-        Seek to an absolute timestamp.
+        Seek to an absolute timestamp, clamped slightly inside EOF for container safety.
         Executes immediately when PLAYING; defers cleanly while STOPPED or PAUSED
         to avoid GStreamer playbin3/oggdemux PAUSED-preroll deadlocks.
         """
         if self.current_path is None or self.duration_sec <= 0.0:
             return 0.0
-        target = max(0.0, min(self.duration_sec, seconds))
+        upper = self.duration_sec - 0.05 if self.duration_sec > 0.1 else self.duration_sec
+        target = max(0.0, min(upper, seconds))
+        self._last_known_pos = target
         self._seek_hold_target = target
         self._seek_hold_until = time.monotonic() + 0.25
 
@@ -1330,8 +1649,9 @@ class DuskyAudioPlayer:
             if self.state == PlayerState.STOPPED and auto_play_if_stopped:
                 self.play()
 
-        if self.on_position_changed:
-            self.on_position_changed(target)
+        cb = self.on_position_changed
+        if cb is not None:
+            cb(target)
         return target
 
     def _flush_pending_seek(self) -> None:
@@ -1339,6 +1659,7 @@ class DuskyAudioPlayer:
             return
         pending = self._pending_seek_sec
         self._pending_seek_sec = None
+        self._last_known_pos = pending
         self._seek_hold_target = pending
         self._seek_hold_until = time.monotonic() + 0.25
         try:
@@ -1357,7 +1678,7 @@ class DuskyAudioPlayer:
         )
 
     def get_position(self) -> float:
-        """Return current or parked playback position in seconds."""
+        """Return current or parked playback position in seconds without transient 0-flicker."""
         if self._pending_seek_sec is not None:
             return self._pending_seek_sec
         if self.player is None or self.state == PlayerState.STOPPED:
@@ -1366,8 +1687,12 @@ class DuskyAudioPlayer:
             return self._seek_hold_target
         ok, pos_ns = self.player.query_position(Gst.Format.TIME)
         if not ok or pos_ns < 0:
-            return 0.0
-        return min(self.duration_sec, pos_ns / Gst.SECOND) if self.duration_sec > 0 else pos_ns / Gst.SECOND
+            return self._last_known_pos
+        pos = pos_ns / Gst.SECOND
+        if self.duration_sec > 0.0:
+            pos = min(self.duration_sec, pos)
+        self._last_known_pos = pos
+        return pos
 
     def poll(self) -> None:
         """Drain the entire playback bus so no GStreamer messages accumulate."""
@@ -1389,24 +1714,25 @@ class DuskyAudioPlayer:
                 if cur_state == Gst.State.PLAYING:
                     self._is_prerolled = True
                     self._flush_pending_seek()
-                if self.duration_sec <= 0.0:
-                    ok, dur_ns = self.player.query_duration(Gst.Format.TIME)
-                    if ok and dur_ns > 0:
-                        self.duration_sec = dur_ns / Gst.SECOND
+                ok, dur_ns = self.player.query_duration(Gst.Format.TIME)
+                if ok and dur_ns > 0:
+                    self._notify_duration(dur_ns / Gst.SECOND)
             elif mtype == Gst.MessageType.DURATION_CHANGED:
                 ok, dur_ns = self.player.query_duration(Gst.Format.TIME)
                 if ok and dur_ns > 0:
-                    self.duration_sec = dur_ns / Gst.SECOND
+                    self._notify_duration(dur_ns / Gst.SECOND)
             elif mtype == Gst.MessageType.ERROR:
                 err_msg = msg.parse_error()[0].message
                 self.stop()
-                if self.on_error:
-                    self.on_error(err_msg)
+                cb = self.on_error
+                if cb is not None:
+                    cb(err_msg)
                 return
             elif mtype == Gst.MessageType.EOS:
                 self.stop()
-                if self.on_eos:
-                    self.on_eos()
+                cb = self.on_eos
+                if cb is not None:
+                    cb()
                 return
 
 
@@ -1450,23 +1776,19 @@ class VoiceLibrary:
 
     @classmethod
     def _save_duration_cache_locked(cls) -> None:
-        temporary: Path | None = None
-        try:
-            ensure_storage_environment()
-            payload = {k: [v[0], v[1], v[2]] for k, v in cls._durations.items()}
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=CACHE_DIR, delete=False) as tmp:
-                temporary = Path(tmp.name)
-                json.dump(payload, tmp)
-            temporary.replace(DURATION_CACHE_FILE)
-            temporary = None
-        except OSError:
-            pass
-        finally:
-            if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        ensure_storage_environment()
+        payload = {k: [v[0], v[1], v[2]] for k, v in cls._durations.items()}
+        _atomic_write_json(DURATION_CACHE_FILE, payload)
+
+    @classmethod
+    def update_cached_duration(cls, memo: VoiceMemo, duration_sec: float) -> None:
+        """Persist a newly discovered playback duration for an existing memo."""
+        if duration_sec <= 0.0:
+            return
+        with cls._cache_lock:
+            cls._load_duration_cache_locked()
+            cls._durations[memo.name] = (memo.size_bytes, memo.mtime_ns, duration_sec)
+            cls._save_duration_cache_locked()
 
     @classmethod
     def scan_memos(
@@ -1523,13 +1845,13 @@ class VoiceLibrary:
                         discoverer = GstPbutils.Discoverer.new(Gst.SECOND)
                     info = discoverer.discover_uri(entry.resolve().as_uri())
                     dur_ns = info.get_duration()
-                    if dur_ns != Gst.CLOCK_TIME_NONE:
+                    if dur_ns != Gst.CLOCK_TIME_NONE and info.get_result() == GstPbutils.DiscovererResult.OK:
                         duration = dur_ns / Gst.SECOND
-                        if info.get_result() == GstPbutils.DiscovererResult.OK:
-                            updated_cache[entry.name] = (stat.st_size, stat.st_mtime_ns, duration)
-                            cache_dirty = True
                 except GLib.Error:
                     pass
+                # Cache both successful and failed discoveries keyed by (size, mtime_ns)
+                updated_cache[entry.name] = (stat.st_size, stat.st_mtime_ns, duration)
+                cache_dirty = True
 
             memos.append(
                 VoiceMemo(
@@ -1549,7 +1871,6 @@ class VoiceLibrary:
             return []
 
         if exclude_resolved is None:
-            # Prune removed entries and orphaned waveform cache files when full scan completes
             if cache_dirty or set(updated_cache.keys()) != set(previous.keys()):
                 with cls._cache_lock:
                     cls._durations = updated_cache
@@ -1564,19 +1885,30 @@ class VoiceLibrary:
         return memos
 
     @classmethod
-    def rename_memo(cls, memo: VoiceMemo, new_stem: str) -> VoiceMemo | None:
-        """Rename a memo, migrate its duration index entry, and clear stale waveform cache."""
-        clean_stem = clean_memo_stem(new_stem)
+    def validate_rename_target(cls, memo: VoiceMemo, new_stem: str) -> tuple[str, Path] | None:
+        """Sanitize and validate a rename target without mutating disk state."""
+        raw = new_stem.strip()
+        if raw.lower().endswith(memo.ext.lower()):
+            raw = raw[: -len(memo.ext)]
+        clean_stem = clean_memo_stem(raw)
         if not clean_stem or clean_stem == memo.stem:
             return None
-
         new_path = memo.path.with_name(f"{clean_stem}{memo.ext}")
         if new_path.exists():
             return None
+        return clean_stem, new_path
+
+    @classmethod
+    def rename_memo(cls, memo: VoiceMemo, new_stem: str) -> VoiceMemo | None:
+        """Rename a memo, migrate its duration index entry and waveform cache."""
+        validated = cls.validate_rename_target(memo, new_stem)
+        if validated is None:
+            return None
+        _, new_path = validated
 
         try:
             memo.path.rename(new_path)
-            remove_waveform_cache(memo.path)
+            migrate_waveform_cache(memo.path, new_path)
             stat = new_path.stat()
         except OSError:
             return None
@@ -1620,6 +1952,46 @@ class VoiceLibrary:
 # DUSKYTUI DESIGN SYSTEM WIDGETS & MODALS
 # =============================================================================
 
+def _render_block_bars(
+    values: list[float],
+    height: int,
+    style_for_col: Callable[[int, float], str],
+    muted_style: str,
+    *,
+    playhead_col: int | None = None,
+    playhead_style: str = "",
+) -> Text:
+    """Render vertical Unicode sub-cell bar columns with optional playhead line."""
+    lines = [Text() for _ in range(height)]
+    for col, frac in enumerate(values):
+        if playhead_col is not None and col == playhead_col:
+            for r in range(height):
+                lines[r].append("│", style=playhead_style)
+            continue
+
+        bar_style = style_for_col(col, frac)
+        total_steps = int(frac * height * 8)
+        for r in range(height):
+            row_from_bottom = (height - 1) - r
+            row_base = row_from_bottom * 8
+            if total_steps >= row_base + 8:
+                lines[r].append("█", style=bar_style)
+            elif total_steps <= row_base:
+                if row_from_bottom == 0:
+                    lines[r].append("·", style=muted_style)
+                else:
+                    lines[r].append(" ", style="dim")
+            else:
+                lines[r].append(UNICODE_BLOCKS[total_steps - row_base], style=bar_style)
+
+    result = Text()
+    for idx, line in enumerate(lines):
+        result.append_text(line)
+        if idx < height - 1:
+            result.append("\n")
+    return result
+
+
 class ShortcutFlowLayout(Layout):
     """Arrange shortcut items in a responsive wrapping flow row."""
     name = "shortcut_flow"
@@ -1660,11 +2032,11 @@ class FlowContainer(Widget):
 
 
 class Shortcut(Label):
-    """Clickable DuskyTUI shortcut pill with accurate flow sizing and blink feedback."""
+    """Clickable DuskyTUI shortcut pill with accurate plain-text flow sizing and blink feedback."""
 
     def __init__(self, key_text: str, label: str, action_name: str | None = None, **kwargs: Any) -> None:
-        # Pass plain text to Label so ShortcutFlowLayout measures exact pill width
-        super().__init__(f"[{key_text}] {label}", classes="footer-shortcut", **kwargs)
+        # Disable markup parsing so "[r]" / "[/]" measure exact literal cell width
+        super().__init__(f"[{key_text}] {label}", classes="footer-shortcut", markup=False, **kwargs)
         self.key_text = key_text
         self.label_text = label
         self.action_name = action_name
@@ -1682,9 +2054,12 @@ class Shortcut(Label):
         return txt
 
     async def on_click(self) -> None:
+        if not self.action_name:
+            return
+        if self.app.check_action(self.action_name, ()) is not True:
+            return
         self.blink()
-        if self.action_name:
-            await self.app.run_action(self.action_name)
+        await self.app.run_action(self.action_name)
 
     def blink(self) -> None:
         self.add_class("-active")
@@ -1698,6 +2073,9 @@ class Shortcut(Label):
 
 class FooterPathLink(Label):
     """Clickable storage path label in AppFooter that copies RECORDINGS_DIR."""
+
+    def __init__(self, text: str, **kwargs: Any) -> None:
+        super().__init__(text, markup=False, **kwargs)
 
     async def on_click(self) -> None:
         await self.app.run_action("copy_recordings_dir")
@@ -1713,7 +2091,7 @@ class NoticeBox(Vertical):
         self.add_class(f"-{level}")
 
     def compose(self) -> ComposeResult:
-        yield Label(self.message, id="notice-label")
+        yield Label(self.message, id="notice-label", markup=False)
 
     def update_notice(self, message: str, level: str) -> None:
         if message == self.message and level == self.level:
@@ -1729,12 +2107,11 @@ class NoticeBox(Vertical):
 class AppFooter(Vertical):
     """Unified DuskyTUI footer with FlowContainer shortcuts, storage link & status readout."""
 
-    status_msg = reactive("")
-    status_level = reactive("info")
-
     def __init__(self, backend_label: str = "PIPEWIRE NATIVE", **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._backend_label = backend_label
+        self._status_msg: str = ""
+        self._status_level: str = "info"
 
     def compose(self) -> ComposeResult:
         with FlowContainer(id="footer-shortcuts-container"):
@@ -1750,19 +2127,29 @@ class AppFooter(Vertical):
         with Horizontal(id="footer-bottom-row"):
             yield FooterPathLink(f"󰈔 {RECORDINGS_DIR}", id="file-link")
             yield Label("│", classes="footer-sep")
-            yield Label(self._backend_label, id="mode-btn")
+            yield Label(self._backend_label, id="mode-btn", markup=False)
             yield Label("│", classes="footer-sep")
             yield Label("", id="status-bar")
 
-    def watch_status_msg(self, new_val: str) -> None:
+    def set_status(self, msg: str, level: str = "info") -> None:
+        if msg == self._status_msg and level == self._status_level:
+            return
+        self._status_msg = msg
+        self._status_level = level
+        self._render_status()
+
+    def refresh_theme(self) -> None:
+        self._render_status()
+
+    def _render_status(self) -> None:
         if not self.is_mounted:
             return
         bar = self.query_one("#status-bar", Label)
         tc = getattr(self.app, "theme_colors", DEFAULT_THEME)
-        if new_val:
+        if self._status_msg:
             txt = Text()
             txt.append("Status: ", style=tc["accent"])
-            txt.append(new_val, style=tc.get(self.status_level, tc["fg"]))
+            txt.append(self._status_msg, style=tc.get(self._status_level, tc["fg"]))
             bar.update(txt)
             bar.display = True
         else:
@@ -1810,7 +2197,6 @@ class LiveVuMeter(Static):
         bar_width = max(14, full_width - prefix_len - suffix_len)
         tc = getattr(self.app, "theme_colors", DEFAULT_THEME)
 
-        # Build proportionally aligned dB scale header
         scale_chars = [" "] * (prefix_len + bar_width)
         for db_val, label in self._DB_TICKS:
             frac = (db_val + 60.0) / 60.0
@@ -1822,17 +2208,12 @@ class LiveVuMeter(Static):
                     scale_chars[pos + offset] = ch
         scale_str = "".join(scale_chars).rstrip()
 
-        # Integrated timecode on far right
-        total = int(self.elapsed)
-        tenths = int((self.elapsed - total) * 10)
-        clock_str = f"{total // 60:02d}:{total % 60:02d}.{tenths}"
-
         time_part = Text()
         time_part.append("TIMECODE  ", style=f"bold {tc['accent']}")
-        time_part.append(clock_str, style=f"bold {tc['fg']}")
-        if self.max_limit > 0:
-            rem_total = int(max(0.0, self.max_limit - self.elapsed))
-            time_part.append(f"  (-{rem_total // 60:02d}:{rem_total % 60:02d})", style=tc["warning"])
+        time_part.append(format_duration(self.elapsed), style=f"bold {tc['fg']}")
+        if self.max_limit > 0.0:
+            rem = max(0.0, self.max_limit - self.elapsed)
+            time_part.append(f"  (-{format_clock(rem)})", style=tc["warning"])
 
         header = Text()
         max_scale = max(0, full_width - len(time_part.plain) - 2)
@@ -1869,7 +2250,7 @@ class LiveVuMeter(Static):
             line.append("╴ ", style=tc["muted"])
 
             if peak_db <= -60.0:
-                line.append("  -∞ dB", style=f"bold {tc['muted']}")
+                line.append("   -∞ dB", style=f"bold {tc['muted']}")
             else:
                 style = f"bold {tc['error']}" if peak_db > -3.0 else f"bold {tc['fg']}"
                 line.append(f"{peak_db:5.1f} dB", style=style)
@@ -1916,40 +2297,20 @@ class RollingOscilloscope(Static):
             data = [0.0] * (width - len(data)) + data
 
         tc = getattr(self.app, "theme_colors", DEFAULT_THEME)
-        lines = [Text() for _ in range(height)]
+        muted_style = f"dim {tc['muted']}"
 
-        for frac in data:
-            total_steps = int(frac * height * 8)
+        def _col_style(_col: int, frac: float) -> str:
             if frac >= 0.88:
-                bar_color = f"bold {tc['error']}"
-            elif frac >= 0.65:
-                bar_color = tc["warning"]
-            elif frac > 0.08:
-                bar_color = tc["accent"]
-            else:
-                bar_color = f"dim {tc['muted']}"
+                return f"bold {tc['error']}"
+            if frac >= 0.65:
+                return tc["warning"]
+            if frac > 0.08:
+                return tc["accent"]
+            return muted_style
 
-            for r in range(height):
-                row_from_bottom = (height - 1) - r
-                row_base = row_from_bottom * 8
-                if total_steps >= row_base + 8:
-                    lines[r].append("█", style=bar_color)
-                elif total_steps <= row_base:
-                    if row_from_bottom == 0:
-                        lines[r].append("·", style=f"dim {tc['muted']}")
-                    else:
-                        lines[r].append(" ", style="dim")
-                else:
-                    lines[r].append(UNICODE_BLOCKS[total_steps - row_base], style=bar_color)
-
-        res = Text()
-        for idx, line in enumerate(lines):
-            res.append_text(line)
-            if idx < height - 1:
-                res.append("\n")
-
+        bars = _render_block_bars(data, height, _col_style, muted_style)
         return Panel(
-            res,
+            bars,
             padding=(0, 1),
             border_style=tc["muted"],
             title=f"[bold {tc['accent']}]󰮔  LIVE VOICE SPECTRUM[/]",
@@ -1972,17 +2333,45 @@ class PlayerWaveformWidget(Static):
         self.peaks: list[float] = []
         self.progress_fraction: float = 0.0
         self._is_loading_peaks: bool = False
+        self._has_selection: bool = False
+        self._last_progress_key: tuple[int, int] = (-1, -1)
 
-    def set_data(self, peaks: list[float], progress_fraction: float = 0.0, *, loading: bool = False) -> None:
+    def _inner_width(self) -> int:
+        return max(10, self.size.width - 4)
+
+    def set_data(
+        self,
+        peaks: list[float],
+        progress_fraction: float = 0.0,
+        *,
+        loading: bool = False,
+        has_selection: bool = True,
+    ) -> None:
         self.peaks = peaks
         self.progress_fraction = max(0.0, min(1.0, progress_fraction))
         self._is_loading_peaks = loading
+        self._has_selection = has_selection
+        self._last_progress_key = (-1, -1)
         self.refresh()
+
+    def update_progress(self, progress_fraction: float) -> None:
+        """Dirty-tracked progress update so 20 Hz ticks repaint only when playhead or % moves."""
+        clamped = max(0.0, min(1.0, progress_fraction))
+        self.progress_fraction = clamped
+        if not self.peaks:
+            return
+        width = self._inner_width()
+        col = min(width - 1, max(0, round(clamped * (width - 1))))
+        pct = int(clamped * 100)
+        key = (col, pct)
+        if key != self._last_progress_key:
+            self._last_progress_key = key
+            self.refresh()
 
     def on_click(self, event: Click) -> None:
         if not self.peaks:
             return
-        inner_width = max(1, self.size.width - 4)
+        inner_width = self._inner_width()
         # Panel border (1) + horizontal padding (1) = 2 cells left inset
         rel_x = event.x - 2
         if 0 <= rel_x < inner_width:
@@ -1990,16 +2379,17 @@ class PlayerWaveformWidget(Static):
             self.post_message(self.SeekRequested(max(0.0, min(1.0, frac))))
 
     def render(self) -> RenderableType:
-        width = max(10, self.size.width - 4)
+        width = self._inner_width()
         height = 4
         tc = getattr(self.app, "theme_colors", DEFAULT_THEME)
 
         if not self.peaks:
-            msg = (
-                "\n  Extracting audio waveform peaks...  \n"
-                if self._is_loading_peaks
-                else "\n  Select a voice memo to inspect audio waveform & playback  \n"
-            )
+            if self._is_loading_peaks:
+                msg = "\n  Extracting audio waveform peaks...  \n"
+            elif self._has_selection:
+                msg = "\n  Waveform unavailable for this recording  \n"
+            else:
+                msg = "\n  Select a voice memo to inspect audio waveform & playback  \n"
             placeholder = Text(msg, style=f"italic dim {tc['muted']}")
             return Panel(
                 placeholder,
@@ -2011,39 +2401,21 @@ class PlayerWaveformWidget(Static):
 
         peak_count = len(self.peaks)
         resampled = [self.peaks[min(int(i * peak_count / width), peak_count - 1)] for i in range(width)]
-        playhead_col = min(width - 1, max(0, int(self.progress_fraction * width)))
-        lines = [Text() for _ in range(height)]
-
-        for x, frac in enumerate(resampled):
-            if x == playhead_col:
-                for r in range(height):
-                    lines[r].append("│", style=f"bold {tc['bg']} on {tc['accent']}")
-                continue
-
-            color = tc["success"] if x < playhead_col else f"dim {tc['muted']}"
-            total_steps = int(frac * height * 8)
-            for r in range(height):
-                row_from_bottom = (height - 1) - r
-                row_base = row_from_bottom * 8
-                if total_steps >= row_base + 8:
-                    lines[r].append("█", style=color)
-                elif total_steps <= row_base:
-                    if row_from_bottom == 0:
-                        lines[r].append("·", style=f"dim {tc['muted']}")
-                    else:
-                        lines[r].append(" ", style="dim")
-                else:
-                    lines[r].append(UNICODE_BLOCKS[total_steps - row_base], style=color)
-
-        full = Text()
-        for i, row in enumerate(lines):
-            full.append_text(row)
-            if i < height - 1:
-                full.append("\n")
-
+        playhead_col = min(width - 1, max(0, round(self.progress_fraction * (width - 1))))
         pct = int(self.progress_fraction * 100)
+        self._last_progress_key = (playhead_col, pct)
+
+        muted_style = f"dim {tc['muted']}"
+        bars = _render_block_bars(
+            resampled,
+            height,
+            lambda col, _f: tc["success"] if col < playhead_col else muted_style,
+            muted_style,
+            playhead_col=playhead_col,
+            playhead_style=f"bold {tc['bg']} on {tc['accent']}",
+        )
         return Panel(
-            full,
+            bars,
             padding=(0, 1),
             border_style=tc["muted"],
             title=f"[bold {tc['accent']}]󰮔  AUDIO WAVEFORM[/] [dim]({pct}% • click to scrub)[/]",
@@ -2104,6 +2476,7 @@ class DeleteMemoModal(ModalScreen[bool]):
                 f"Permanently delete '{self.memo.name}'?\n"
                 f"Duration: {self.memo.formatted_duration}  •  Size: {self.memo.formatted_size}",
                 id="confirm-message",
+                markup=False,
             )
             with Horizontal(classes="modal-btn-container"):
                 yield Button("Cancel", id="btn-cancel", classes="modal-cancel-btn")
@@ -2117,6 +2490,7 @@ class DeleteMemoModal(ModalScreen[bool]):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         self.dismiss(event.button.id == "btn-confirm")
+
 
 # =============================================================================
 # PRIMARY APPLICATION TUI (TEXTUAL 8.2+ / DUSKYTUI DESIGN SYSTEM)
@@ -2506,7 +2880,7 @@ class DuskyVoiceApp(App[None]):
 
     #library_table {
         height: 1fr;
-        min-height: 8;
+        min-height: 5;
         background: transparent;
         border: solid $secondary 40%;
     }
@@ -2521,13 +2895,13 @@ class DuskyVoiceApp(App[None]):
         height: auto;
         border: solid $secondary 40%;
         background: $surface 30%;
-        padding: 1 1;
+        padding: 0 1;
         margin-top: 1;
     }
 
     #lbl_player_title {
         content-align: center middle;
-        margin-bottom: 1;
+        margin-bottom: 0;
         text-style: bold;
     }
 
@@ -2537,18 +2911,29 @@ class DuskyVoiceApp(App[None]):
     }
 
     #player_controls {
-        height: 3;
+        height: auto;
+        min-height: 3;
         align: center middle;
-        margin-top: 1;
+        margin-top: 0;
+        overflow-x: auto;
+        scrollbar-size-vertical: 0;
+        scrollbar-size-horizontal: 1;
     }
 
     .player_btn {
         margin: 0 1;
-        min-width: 13;
+        width: auto;
+        min-width: 9;
+        padding: 0 1;
         height: 3;
         border: solid $secondary 40%;
         background: $surface;
         color: $foreground;
+    }
+
+    #player_controls > .player_btn {
+        margin: 0;
+        min-width: 7;
     }
 
     .player_btn:hover {
@@ -2717,8 +3102,8 @@ class DuskyVoiceApp(App[None]):
     """
 
     BINDINGS = [
-        Binding("ctrl+c", "quit_app", "Quit", show=False, priority=True),
-        Binding("ctrl+q", "quit_app", "Quit", show=False, priority=True),
+        Binding("ctrl+c", "force_quit", "Quit", show=False, priority=True),
+        Binding("ctrl+q", "force_quit", "Quit", show=False, priority=True),
         Binding("ctrl+tab", "switch_tab", "Switch Tab", show=False),
         Binding("1", "tab_studio", "Studio", show=False),
         Binding("2", "tab_library", "Library", show=False),
@@ -2760,10 +3145,12 @@ class DuskyVoiceApp(App[None]):
         self.player = DuskyAudioPlayer(caps)
 
         self.memos: list[VoiceMemo] = []
+        self._memos_by_key: dict[str, VoiceMemo] = {}
         self.selected_memo: VoiceMemo | None = None
         self._active_badge_row_key: str | None = None
         self.pw_sources: list[PipeWireNode] = []
         self.pw_sinks: list[PipeWireNode] = []
+        self._devices_loaded: bool = False
 
         self.countdown_remaining: int = 0
         self._countdown_timer: Any = None
@@ -2773,22 +3160,38 @@ class DuskyVoiceApp(App[None]):
 
         self._last_hud_badge: tuple[Any, ...] = ()
         self._last_hud_stats: tuple[int, int] = (-1, -1)
+        self._last_player_title_key: tuple[Any, ...] = ()
         self._devices_refreshing: bool = False
+
+        # Event loop & Textual UI context for non-blocking thread marshalling
+        self._event_loop: asyncio.AbstractEventLoop | None = None
+        self._ui_context: contextvars.Context | None = None
+
+        # Cached hot-loop widget references (populated in on_mount)
+        self._vu_meter: LiveVuMeter | None = None
+        self._oscilloscope: RollingOscilloscope | None = None
+        self._player_waveform: PlayerWaveformWidget | None = None
+        self._lbl_player_title: Label | None = None
+        self._hud_badge: Label | None = None
+        self._hud_stats: Label | None = None
+        self._footer: AppFooter | None = None
+        self._banner_box: NoticeBox | None = None
+        self._library_table: DataTable | None = None
 
         # Shutdown & worker coordination (zero ThreadPoolExecutor / non-daemon threads)
         self._app_shutting_down: bool = False
         self._cleaned_up: bool = False
-        self._pty_closed: bool = False
         self._shutdown_event = threading.Event()
 
-        # Single coalesced daemon thread for library scanning
-        self._library_trigger = threading.Event()
+        # Condition-synchronized generation-tracked daemon thread for library scanning
+        self._library_cond = threading.Condition()
         self._library_cancel = threading.Event()
+        self._library_generation: int = 0
+        self._library_pending_gen: int = 0
         self._library_thread: threading.Thread | None = None
 
-        # Single latest-wins daemon thread for waveform peak extraction
-        self._waveform_lock = threading.Lock()
-        self._waveform_trigger = threading.Event()
+        # Condition-synchronized latest-wins daemon thread for waveform peak extraction
+        self._waveform_cond = threading.Condition()
         self._waveform_cancel = threading.Event()
         self._waveform_generation: int = 0
         self._waveform_request: tuple[Path, float, int] | None = None
@@ -2804,22 +3207,59 @@ class DuskyVoiceApp(App[None]):
         self.player.on_eos = self._on_player_eos
         self.player.on_error = self._on_player_error
         self.player.on_position_changed = self._on_player_position_changed
+        self.player.on_duration_changed = self._on_player_duration_changed
 
     # -------------------------------------------------------------------------
-    # THREAD MARSHALLING & PERSISTENT DAEMON WORKERS
+    # NON-BLOCKING THREAD MARSHALLING & PERSISTENT DAEMON WORKERS
     # -------------------------------------------------------------------------
+
+    def _run_dispatched(self, func: Callable[..., Any], args: tuple[Any, ...]) -> None:
+        if self._app_shutting_down or not self.is_mounted:
+            return
+        func(*args)
 
     def _safe_dispatch(self, func: Callable[..., Any], *args: Any) -> None:
-        """Run callback directly on main thread, or marshal safely if off-thread."""
+        """
+        Execute on the Textual main thread without blocking background workers.
+        Uses loop.call_soon_threadsafe with the captured Textual ContextVar context
+        so shutdown joins can never deadlock against in-flight worker callbacks.
+        """
         if self._app_shutting_down:
             return
         if threading.current_thread() is threading.main_thread():
-            func(*args)
-        else:
-            try:
-                self.call_from_thread(func, *args)
-            except RuntimeError:
-                pass
+            if self.is_mounted:
+                func(*args)
+            return
+        loop = self._event_loop
+        ctx = self._ui_context
+        if loop is None or loop.is_closed():
+            return
+        try:
+            if ctx is not None:
+                loop.call_soon_threadsafe(self._run_dispatched, func, args, context=ctx)
+            else:
+                loop.call_soon_threadsafe(self._run_dispatched, func, args)
+        except RuntimeError:
+            pass
+
+    def _notify(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        severity: str = "information",
+        timeout: float | None = None,
+    ) -> None:
+        """Emit a Textual toast notification with Rich markup safely escaped."""
+        if self._app_shutting_down or not self.is_mounted:
+            return
+        kwargs: dict[str, Any] = {
+            "title": escape(title) if title else "",
+            "severity": severity,
+        }
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        self.notify(escape(message), **kwargs)
 
     def _start_daemon_workers(self) -> None:
         self._library_thread = threading.Thread(
@@ -2836,28 +3276,40 @@ class DuskyVoiceApp(App[None]):
         )
         self._waveform_thread.start()
 
+    def _bump_library_generation(self) -> int:
+        """Invalidate any in-flight background library scan after a synchronous mutation."""
+        with self._library_cond:
+            self._library_generation += 1
+            self._library_cancel.set()
+            return self._library_generation
+
     def _library_worker_loop(self) -> None:
         while not self._shutdown_event.is_set():
-            self._library_trigger.wait()
-            if self._shutdown_event.is_set():
-                break
-            self._library_trigger.clear()
-            self._library_cancel.clear()
+            with self._library_cond:
+                while not self._shutdown_event.is_set() and self._library_pending_gen == 0:
+                    self._library_cond.wait()
+                if self._shutdown_event.is_set():
+                    break
+                gen = self._library_pending_gen
+                self._library_pending_gen = 0
+                self._library_cancel.clear()
 
             exclude = self.engine.active_output_path
             memos = VoiceLibrary.scan_memos(exclude=exclude, cancelled=self._library_cancel)
             if self._shutdown_event.is_set() or self._library_cancel.is_set():
                 continue
-            self._safe_dispatch(self._apply_scanned_library, memos)
+            with self._library_cond:
+                if gen != self._library_generation:
+                    continue
+            self._safe_dispatch(self._apply_scanned_library, memos, gen)
 
     def _waveform_worker_loop(self) -> None:
         while not self._shutdown_event.is_set():
-            self._waveform_trigger.wait()
-            if self._shutdown_event.is_set():
-                break
-            self._waveform_trigger.clear()
-
-            with self._waveform_lock:
+            with self._waveform_cond:
+                while not self._shutdown_event.is_set() and self._waveform_request is None:
+                    self._waveform_cond.wait()
+                if self._shutdown_event.is_set():
+                    break
                 req = self._waveform_request
                 self._waveform_request = None
                 self._waveform_cancel.clear()
@@ -2872,6 +3324,9 @@ class DuskyVoiceApp(App[None]):
             )
             if self._shutdown_event.is_set() or self._waveform_cancel.is_set():
                 continue
+            with self._waveform_cond:
+                if generation != self._waveform_generation:
+                    continue
             self._safe_dispatch(self._apply_waveform_peaks, path, peaks, generation)
 
     # -------------------------------------------------------------------------
@@ -2921,7 +3376,7 @@ class DuskyVoiceApp(App[None]):
                 with Horizontal(id="hud-telemetry"):
                     yield Label("● STANDBY", id="hud-status-badge")
                     yield Label("•", id="hud-status-sep")
-                    yield Label("0 memos • 0.0 KB", id="hud-stats")
+                    yield Label("0 memos • 0 B", id="hud-stats")
 
             with Container(id="content-area"):
                 # Pane 1: Studio Recorder
@@ -2949,7 +3404,7 @@ class DuskyVoiceApp(App[None]):
                             with Vertical(classes="config_col"):
                                 yield Label("󰍬  MICROPHONE NODE", classes="config_label")
                                 yield Select(
-                                    [("System Default", "")],
+                                    [(Text("System Default"), "")],
                                     allow_blank=False,
                                     value="",
                                     id="select_mic_device",
@@ -2957,7 +3412,7 @@ class DuskyVoiceApp(App[None]):
                             with Vertical(classes="config_col"):
                                 yield Label("󰋋  DESKTOP MONITOR", classes="config_label")
                                 yield Select(
-                                    [("System Default", "")],
+                                    [(Text("System Default"), "")],
                                     allow_blank=False,
                                     value="",
                                     id="select_sink_device",
@@ -3032,7 +3487,7 @@ class DuskyVoiceApp(App[None]):
                 with Vertical(id="pane_library", classes="tab_pane"):
                     with Horizontal(id="library_header_row"):
                         yield Input(
-                            placeholder="󰍉  Search voice memos by title... (Press / to focus)",
+                            placeholder="󰍉  Search voice memos by title... (Press / to focus, Esc to exit)",
                             id="search_input",
                         )
                         yield Label(" 0 memos ", id="lbl_memo_count")
@@ -3048,7 +3503,7 @@ class DuskyVoiceApp(App[None]):
                             yield Button("  -5s", id="btn_player_bwd", classes="player_btn")
                             yield Button("  +5s", id="btn_player_fwd", classes="player_btn")
                             yield Button("  Stop", id="btn_player_stop", classes="player_btn")
-                            yield Button("󰆏  Copy Path", id="btn_player_copy", classes="player_btn")
+                            yield Button("󰆏  Copy", id="btn_player_copy", classes="player_btn")
                             yield Button("󰏫  Rename", id="btn_player_rename", classes="player_btn")
                             yield Button("󰆴  Delete", id="btn_player_delete", classes="player_btn -danger")
 
@@ -3066,6 +3521,20 @@ class DuskyVoiceApp(App[None]):
     # -------------------------------------------------------------------------
 
     def on_mount(self) -> None:
+        self._event_loop = asyncio.get_running_loop()
+        self._ui_context = contextvars.copy_context()
+
+        # Cache hot-loop widget references once
+        self._vu_meter = self.query_one("#vu_meter", LiveVuMeter)
+        self._oscilloscope = self.query_one("#oscilloscope", RollingOscilloscope)
+        self._player_waveform = self.query_one("#player_waveform", PlayerWaveformWidget)
+        self._lbl_player_title = self.query_one("#lbl_player_title", Label)
+        self._hud_badge = self.query_one("#hud-status-badge", Label)
+        self._hud_stats = self.query_one("#hud-stats", Label)
+        self._footer = self.query_one("#footer", AppFooter)
+        self._banner_box = self.query_one("#banner_box", NoticeBox)
+        self._library_table = self.query_one("#library_table", DataTable)
+
         self.apply_current_theme()
         if THEME_FILE.is_file():
             try:
@@ -3074,13 +3543,12 @@ class DuskyVoiceApp(App[None]):
                 pass
 
         # Initialize DataTable columns once
-        table = self.query_one("#library_table", DataTable)
-        table.add_column("Status", key="status")
-        table.add_column("Title", key="title")
-        table.add_column("Format", key="format")
-        table.add_column("Duration", key="duration")
-        table.add_column("Size", key="size")
-        table.add_column("Date Recorded", key="date")
+        self._library_table.add_column("Status", key="status")
+        self._library_table.add_column("Title", key="title")
+        self._library_table.add_column("Format", key="format")
+        self._library_table.add_column("Duration", key="duration")
+        self._library_table.add_column("Size", key="size")
+        self._library_table.add_column("Date Recorded", key="date")
 
         self._install_signal_handlers()
         self._start_daemon_workers()
@@ -3090,13 +3558,20 @@ class DuskyVoiceApp(App[None]):
         self._update_target_preview()
         self._show_pane("pane_studio")
 
-        if not self.caps.capture_backend or not self.caps.available_formats:
+        if not self.caps.can_record:
             self.query_one("#btn_record", Button).disabled = True
-            self.query_one("#banner_box", NoticeBox).update_notice(
-                "󰅖  MISSING GSTREAMER CAPTURE OR ENCODER PLUGINS",
-                level="danger",
-            )
-            self.set_status("Install gst-plugin-pipewire and gst-plugins-good/base", "error")
+            if not self.caps.has_pipewiresrc:
+                banner_msg = "󰅖  MISSING PIPEWIRE CAPTURE PLUGIN (gst-plugin-pipewire)"
+                status_msg = "Install gst-plugin-pipewire to enable native recording"
+            elif not self.caps.has_core_capture:
+                missing = ", ".join(self.caps.missing_capture_plugins)
+                banner_msg = f"󰅖  MISSING GSTREAMER PLUGINS: {missing}"
+                status_msg = "Install gst-plugins-base and gst-plugins-good"
+            else:
+                banner_msg = "󰅖  NO GSTREAMER AUDIO ENCODERS INSTALLED"
+                status_msg = "Install gst-plugins-base and gst-plugins-good"
+            self._banner_box.update_notice(banner_msg, level="danger")
+            self.set_status(status_msg, "error")
         else:
             self.set_status("Ready", "info")
 
@@ -3105,14 +3580,13 @@ class DuskyVoiceApp(App[None]):
         self._update_hud()
 
     def _install_signal_handlers(self) -> None:
-        """Bridge POSIX SIGINT/SIGTERM/SIGHUP (e.g. Hyprland closing foot) into clean teardown."""
-        if self.is_headless:
+        """Bridge POSIX SIGINT/SIGTERM/SIGHUP (e.g. Hyprland closing terminal) into clean teardown."""
+        if self.is_headless or self._event_loop is None:
             return
-        loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             pty_closed = sig == signal.SIGHUP
             try:
-                loop.add_signal_handler(sig, self._initiate_shutdown, pty_closed)
+                self._event_loop.add_signal_handler(sig, self._initiate_shutdown, pty_closed)
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
 
@@ -3156,12 +3630,15 @@ class DuskyVoiceApp(App[None]):
                 self.apply_current_theme()
                 self._last_hud_badge = ()
                 self._last_hud_stats = (-1, -1)
+                self._last_player_title_key = ()
                 self._update_hud()
                 self._update_target_preview()
-                self._render_library()
+                self._render_library(auto_select=False)
                 self._render_devices_view()
+                if self._footer is not None:
+                    self._footer.refresh_theme()
                 if self.selected_memo is not None:
-                    self._update_player_title(self.player.get_position())
+                    self._update_player_title(self.player.get_position(), force=True)
                 self.refresh(layout=True)
         except OSError:
             pass
@@ -3171,11 +3648,9 @@ class DuskyVoiceApp(App[None]):
             self.query_one(f"#{pane_id}").display = (pane_id == target_id)
 
     def set_status(self, msg: str, level: str = "info") -> None:
-        if self._app_shutting_down or not self.is_mounted:
+        if self._app_shutting_down or self._footer is None or not self.is_mounted:
             return
-        footer = self.query_one("#footer", AppFooter)
-        footer.status_level = level
-        footer.status_msg = msg
+        self._footer.set_status(msg, level)
 
     def _blink_shortcut(self, widget_id: str) -> None:
         if self._app_shutting_down or not self.is_mounted:
@@ -3195,22 +3670,46 @@ class DuskyVoiceApp(App[None]):
         except Exception:
             return "tab_studio"
 
+    def _highlighted_table_memo(self) -> VoiceMemo | None:
+        """Return the memo currently highlighted in the visible DataTable, if any."""
+        table = self._library_table
+        if table is None or table.row_count <= 0:
+            return None
+        try:
+            row_key, _ = table.coordinate_to_cell_key(table.cursor_coordinate)
+        except Exception:
+            return None
+        if row_key.value is None:
+            return None
+        return self._memos_by_key.get(str(row_key.value))
+
+    def _target_library_memo(self) -> VoiceMemo | None:
+        """Resolve the target memo for Rename/Delete/Copy (visible cursor row first, then selected)."""
+        return self._highlighted_table_memo() or self.selected_memo
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+        if action == "force_quit":
+            return True
+
         if isinstance(self.screen, ModalScreen):
-            return action == "quit_app"
+            return False
 
         focused = self.focused
         in_input = isinstance(focused, Input)
+        in_option_list = isinstance(focused, OptionList)
+
+        if action == "quit_app":
+            return not (in_input or in_option_list)
 
         if action in ("seek_back", "seek_fwd"):
             if self._active_tab_id() != "tab_library":
                 return False
-            if isinstance(focused, (Input, Select, Tabs)):
+            if isinstance(focused, (Input, Select, OptionList, Tabs)):
                 return False
             return self.selected_memo is not None
 
         if action == "toggle_pause_play":
-            if isinstance(focused, (Input, Button, Select)):
+            if isinstance(focused, (Input, Button, Select, OptionList)):
                 return False
             tab = self._active_tab_id()
             if tab == "tab_studio":
@@ -3219,21 +3718,65 @@ class DuskyVoiceApp(App[None]):
                 return self.selected_memo is not None
             return False
 
-        if action in ("stop_player", "copy_path", "rename_selected", "delete_selected"):
-            if in_input or self._active_tab_id() != "tab_library":
+        if action == "stop_player":
+            if in_input or in_option_list or self._active_tab_id() != "tab_library":
                 return False
             return self.selected_memo is not None
 
-        if action in ("toggle_record", "cancel_record", "focus_search", "tab_studio", "tab_library", "tab_devices"):
-            if in_input:
+        if action in ("copy_path", "rename_selected", "delete_selected"):
+            if in_input or in_option_list or self._active_tab_id() != "tab_library":
+                return False
+            return self._target_library_memo() is not None
+
+        if action == "cancel_record":
+            if in_input or in_option_list:
+                return False
+            return self.engine.state in (
+                RecordState.COUNTDOWN,
+                RecordState.RECORDING,
+                RecordState.PAUSED,
+            )
+
+        if action in ("toggle_record", "focus_search", "tab_studio", "tab_library", "tab_devices"):
+            if in_input or in_option_list:
                 return False
 
         return True
+
+    def on_key(self, event: Key) -> None:
+        """Allow Escape to exit text inputs cleanly back to TUI navigation."""
+        if event.key != "escape" or isinstance(self.screen, ModalScreen):
+            return
+        focused = self.focused
+        if not isinstance(focused, Input):
+            return
+        if focused.id == "search_input" and self._library_table is not None:
+            self._library_table.focus()
+            if self.player.state == PlayerState.STOPPED:
+                highlighted = self._highlighted_table_memo()
+                if highlighted is not None:
+                    self._select_memo(highlighted)
+            event.stop()
+        elif focused.id == "input_title":
+            self.query_one("#btn_record", Button).focus()
+            event.stop()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "search_input" and self._library_table is not None:
+            self._library_table.focus()
+            if self.player.state == PlayerState.STOPPED:
+                highlighted = self._highlighted_table_memo()
+                if highlighted is not None:
+                    self._select_memo(highlighted)
+        elif event.input.id == "input_title":
+            self.query_one("#btn_record", Button).focus()
 
     def on_tabs_tab_activated(self, event: Tabs.TabActivated) -> None:
         tab_id = event.tab.id
         if tab_id == "tab_studio":
             self._show_pane("pane_studio")
+            if self.engine.state == RecordState.IDLE:
+                self._refresh_devices_async()
         elif tab_id == "tab_library":
             self._show_pane("pane_library")
             self._refresh_library()
@@ -3311,9 +3854,13 @@ class DuskyVoiceApp(App[None]):
         self.query_one("#lbl_target_preview", Static).update(txt)
 
     def on_select_changed(self, event: Select.Changed) -> None:
-        if event.select.id in ("select_source", "select_format"):
+        sel_id = event.select.id
+        if sel_id in ("select_source", "select_format"):
             self._sync_config_controls()
             self._update_target_preview()
+        elif sel_id == "select_channels" and self.engine.state == RecordState.IDLE and self._vu_meter is not None:
+            ch = max(1, min(2, int(event.value or 2)))
+            self._vu_meter.update_levels([-80.0] * ch)
 
     def action_toggle_record(self) -> None:
         self._blink_shortcut("sc-r")
@@ -3343,11 +3890,11 @@ class DuskyVoiceApp(App[None]):
         elif self.engine.state in (RecordState.RECORDING, RecordState.PAUSED):
             if self.engine.cancel():
                 self.set_status("Recording discarded", "warning")
-                self.notify("Recording discarded.", title="Cancelled", severity="warning")
+                self._notify("Recording discarded.", title="Cancelled", severity="warning")
 
     def _start_recording_flow(self) -> None:
-        if not self.caps.capture_backend or not self.caps.available_formats:
-            self.notify("No GStreamer capture or encoder plugins available.", severity="error")
+        if not self.caps.can_record:
+            self._notify("Missing native GStreamer PipeWire capture or encoder plugins.", severity="error")
             return
 
         if self.player.state == PlayerState.PLAYING:
@@ -3358,12 +3905,34 @@ class DuskyVoiceApp(App[None]):
 
         fmt_val = str(self.query_one("#select_format", Select).value or "")
         if fmt_val not in AudioFormat._value2member_map_:
-            self.notify("Select a valid audio codec before recording.", severity="error")
+            self._notify("Select a valid audio codec before recording.", severity="error")
             return
         fmt = AudioFormat(fmt_val)
 
         mic_node = str(self.query_one("#select_mic_device", Select).value or "")
         sink_node = str(self.query_one("#select_sink_device", Select).value or "")
+
+        # Guard against unplugged explicitly chosen PipeWire nodes
+        if self._devices_loaded:
+            if source in (RecordSource.MIC, RecordSource.BOTH) and mic_node:
+                if mic_node not in {n.target for n in self.pw_sources}:
+                    self._notify(
+                        "Selected microphone node is no longer connected. Refreshing PipeWire devices.",
+                        title="Device Unavailable",
+                        severity="warning",
+                    )
+                    self._refresh_devices_async()
+                    return
+            if source in (RecordSource.SYSTEM, RecordSource.BOTH) and sink_node:
+                if sink_node not in {n.target for n in self.pw_sinks}:
+                    self._notify(
+                        "Selected desktop monitor node is no longer connected. Refreshing PipeWire devices.",
+                        title="Device Unavailable",
+                        severity="warning",
+                    )
+                    self._refresh_devices_async()
+                    return
+
         channels = int(self.query_one("#select_channels", Select).value or 2)
         sample_rate = int(self.query_one("#select_rate", Select).value or SAMPLE_RATE)
         delay_sec = int(self.query_one("#select_delay", Select).value or 0)
@@ -3387,9 +3956,8 @@ class DuskyVoiceApp(App[None]):
 
         if delay_sec > 0:
             self.countdown_remaining = delay_sec
-            self.engine.state = RecordState.COUNTDOWN
-            self._update_ui_state(RecordState.COUNTDOWN)
-            self._countdown_timer = self.set_interval(1.0, self._countdown_tick)
+            if self.engine.enter_countdown():
+                self._countdown_timer = self.set_interval(1.0, self._countdown_tick)
         else:
             self.engine.start()
 
@@ -3419,14 +3987,14 @@ class DuskyVoiceApp(App[None]):
         self._safe_dispatch(self._update_meters, peaks)
 
     def _update_meters(self, peaks: list[float]) -> None:
-        if self._app_shutting_down:
+        if self._app_shutting_down or self._vu_meter is None or self._oscilloscope is None:
             return
         sanitized = [p if math.isfinite(p) else -80.0 for p in peaks]
-        self.query_one("#vu_meter", LiveVuMeter).update_levels(sanitized)
+        self._vu_meter.update_levels(sanitized)
         if self.engine.state == RecordState.RECORDING:
             max_peak = max(sanitized) if sanitized else -80.0
             fraction = max(0.0, min(1.0, (max_peak + 60.0) / 60.0)) if max_peak > -80.0 else 0.0
-            self.query_one("#oscilloscope", RollingOscilloscope).push_peak(fraction)
+            self._oscilloscope.push_peak(fraction)
 
     def _on_engine_state_change(self, state: RecordState) -> None:
         self._safe_dispatch(self._update_ui_state, state)
@@ -3473,36 +4041,37 @@ class DuskyVoiceApp(App[None]):
                 btn_cancel.disabled = True
                 self.set_status("Flushing audio headers...", "warning")
             else:  # IDLE
-                btn_rec.disabled = not (self.caps.capture_backend and self.caps.available_formats)
+                btn_rec.disabled = not self.caps.can_record
                 btn_rec.label = "󰐽  Record"
                 btn_rec.remove_class("-recording")
                 btn_pause.disabled = True
                 btn_pause.label = "󰏤  Pause"
                 btn_cancel.disabled = True
-                self.query_one("#oscilloscope", RollingOscilloscope).clear()
-                vu = self.query_one("#vu_meter", LiveVuMeter)
-                vu.update_levels([-80.0, -80.0])
-                vu.update_time(0.0, 0.0)
+                if self._oscilloscope is not None:
+                    self._oscilloscope.clear()
+                if self._vu_meter is not None:
+                    ch = max(1, min(2, int(self.query_one("#select_channels", Select).value or 2)))
+                    self._vu_meter.update_levels([-80.0] * ch)
+                    self._vu_meter.update_time(0.0, 0.0)
                 self.set_status("Ready", "info")
 
         self._sync_poll_timer()
         self._update_hud()
 
     def _update_banner(self) -> None:
-        if self._app_shutting_down or not self.is_mounted:
+        if self._app_shutting_down or self._banner_box is None or not self.is_mounted:
             return
-        banner = self.query_one("#banner_box", NoticeBox)
         state = self.engine.state
         if state == RecordState.RECORDING:
-            banner.update_notice("󰑋  RECORDING LIVE • CAPTURE ACTIVE", level="danger")
+            self._banner_box.update_notice("󰑋  RECORDING LIVE • CAPTURE ACTIVE", level="danger")
         elif state == RecordState.PAUSED:
-            banner.update_notice("󰏤  RECORDING PAUSED • SPACE TO RESUME", level="warning")
+            self._banner_box.update_notice("󰏤  RECORDING PAUSED • SPACE TO RESUME", level="warning")
         elif state == RecordState.COUNTDOWN:
-            banner.update_notice(f"󰔛  STARTING IN {self.countdown_remaining}s...", level="warning")
+            self._banner_box.update_notice(f"󰔛  STARTING IN {self.countdown_remaining}s...", level="warning")
         elif state == RecordState.FINALIZING:
-            banner.update_notice("󰆓  FINALIZING & FLUSHING AUDIO HEADERS...", level="success")
+            self._banner_box.update_notice("󰆓  FINALIZING & FLUSHING AUDIO HEADERS...", level="success")
         else:
-            banner.update_notice("󰐽  STANDBY • READY TO CAPTURE", level="info")
+            self._banner_box.update_notice("󰐽  STANDBY • READY TO CAPTURE", level="info")
 
     def _clock_tick(self) -> None:
         """Adaptive telemetry tick for active recording or playback."""
@@ -3514,7 +4083,8 @@ class DuskyVoiceApp(App[None]):
         rec_state = self.engine.state
         if rec_state in (RecordState.RECORDING, RecordState.PAUSED, RecordState.FINALIZING):
             elapsed = self.engine.elapsed_seconds
-            self.query_one("#vu_meter", LiveVuMeter).update_time(elapsed, self.engine.max_duration)
+            if self._vu_meter is not None:
+                self._vu_meter.update_time(elapsed, self.engine.max_duration)
             if (
                 rec_state == RecordState.RECORDING
                 and self.engine.max_duration > 0.0
@@ -3524,9 +4094,8 @@ class DuskyVoiceApp(App[None]):
 
         if self.player.state == PlayerState.PLAYING and self.player.duration_sec > 0.0:
             pos = self.player.get_position()
-            frac = pos / self.player.duration_sec
-            wf = self.query_one("#player_waveform", PlayerWaveformWidget)
-            wf.set_data(wf.peaks, frac)
+            if self._player_waveform is not None:
+                self._player_waveform.update_progress(pos / self.player.duration_sec)
             self._update_player_title(pos)
 
         self._update_hud()
@@ -3534,7 +4103,7 @@ class DuskyVoiceApp(App[None]):
 
     def _update_hud(self) -> None:
         """Dirty-tracked HUD badge & stats update to avoid idle repaints."""
-        if self._app_shutting_down or not self.is_mounted:
+        if self._app_shutting_down or self._hud_badge is None or self._hud_stats is None or not self.is_mounted:
             return
         tc = self.theme_colors
         rec_state = self.engine.state
@@ -3542,11 +4111,11 @@ class DuskyVoiceApp(App[None]):
         if rec_state == RecordState.RECORDING:
             sec = int(self.engine.elapsed_seconds)
             badge_key: tuple[Any, ...] = ("rec", sec)
-            badge_text = Text(f"● RECORDING  {sec // 60:02d}:{sec % 60:02d}", style=f"bold {tc['error']}")
+            badge_text = Text(f"● RECORDING  {format_clock(sec)}", style=f"bold {tc['error']}")
         elif rec_state == RecordState.PAUSED:
             sec = int(self.engine.elapsed_seconds)
             badge_key = ("rec_pause", sec)
-            badge_text = Text(f"󰏤 PAUSED  {sec // 60:02d}:{sec % 60:02d}", style=f"bold {tc['warning']}")
+            badge_text = Text(f"󰏤 PAUSED  {format_clock(sec)}", style=f"bold {tc['warning']}")
         elif rec_state == RecordState.COUNTDOWN:
             badge_key = ("countdown", self.countdown_remaining)
             badge_text = Text(f"󰔛 COUNTDOWN: {self.countdown_remaining}s", style=f"bold {tc['warning']}")
@@ -3558,7 +4127,7 @@ class DuskyVoiceApp(App[None]):
             dur_s = int(self.player.duration_sec)
             badge_key = ("play", pos_s, dur_s)
             badge_text = Text(
-                f" PLAYING  {pos_s // 60:02d}:{pos_s % 60:02d} / {dur_s // 60:02d}:{dur_s % 60:02d}",
+                f" PLAYING  {format_clock(pos_s)} / {format_clock(dur_s)}",
                 style=f"bold {tc['success']}",
             )
         elif self.player.state == PlayerState.PAUSED and self.selected_memo:
@@ -3566,7 +4135,7 @@ class DuskyVoiceApp(App[None]):
             dur_s = int(self.player.duration_sec)
             badge_key = ("play_pause", pos_s, dur_s)
             badge_text = Text(
-                f" PAUSED  {pos_s // 60:02d}:{pos_s % 60:02d} / {dur_s // 60:02d}:{dur_s % 60:02d}",
+                f" PAUSED  {format_clock(pos_s)} / {format_clock(dur_s)}",
                 style=f"bold {tc['warning']}",
             )
         else:
@@ -3575,16 +4144,14 @@ class DuskyVoiceApp(App[None]):
 
         if badge_key != self._last_hud_badge:
             self._last_hud_badge = badge_key
-            self.query_one("#hud-status-badge", Label).update(badge_text)
+            self._hud_badge.update(badge_text)
 
         total_bytes = sum(m.size_bytes for m in self.memos)
         stats_key = (len(self.memos), total_bytes)
         if stats_key != self._last_hud_stats:
             self._last_hud_stats = stats_key
-            total_kb = total_bytes / 1024.0
-            size_str = f"{total_kb / 1024.0:.1f} MB" if total_kb >= 1024.0 else f"{total_kb:.1f} KB"
-            self.query_one("#hud-stats", Label).update(
-                Text(f"{len(self.memos)} memos • {size_str}", style=f"bold {tc['fg']}")
+            self._hud_stats.update(
+                Text(f"{len(self.memos)} memos • {format_size(total_bytes)}", style=f"bold {tc['fg']}")
             )
 
     def _on_engine_finished(self, path: Path, stopped_by_timer: bool = False) -> None:
@@ -3594,30 +4161,30 @@ class DuskyVoiceApp(App[None]):
         if self._app_shutting_down:
             return
         try:
-            size_kb = path.stat().st_size / 1024.0
+            size_str = format_size(path.stat().st_size)
         except OSError:
-            self.notify("Saved recording is no longer accessible.", severity="warning")
+            self._notify("Saved recording is no longer accessible.", severity="warning")
             self._refresh_library()
             return
 
         self.set_status(f"Saved {path.name}", "success")
         if stopped_by_timer:
-            self.notify(
-                f"Auto-stop limit reached: {path.name} ({size_kb:.1f} KB)",
+            self._notify(
+                f"Auto-stop limit reached: {path.name} ({size_str})",
                 title="Timer Limit Complete",
                 severity="information",
             )
             self.run_worker(
                 send_desktop_notification_async(
                     "Voice Memo Saved",
-                    f"Timer limit reached: {path.name}\nSize: {size_kb:.1f} KB",
+                    f"Timer limit reached: {path.name}\nSize: {size_str}",
                     icon_name="audio-input-microphone",
                 ),
                 group="notify",
             )
         else:
-            self.notify(
-                f"Saved: {path.name} ({size_kb:.1f} KB)",
+            self._notify(
+                f"Saved: {path.name} ({size_str})",
                 title="Recording Saved",
                 severity="information",
                 timeout=2.5,
@@ -3630,28 +4197,39 @@ class DuskyVoiceApp(App[None]):
     def _handle_engine_error(self, message: str) -> None:
         if self._app_shutting_down:
             return
-        self.notify(message, title="Recording Error", severity="error")
+        self._notify(message, title="Recording Error", severity="error")
         self.set_status(message, "error")
-        self.query_one("#banner_box", NoticeBox).update_notice(f"󰅖  {message}", level="danger")
+        if self._banner_box is not None:
+            self._banner_box.update_notice(f"󰅖  {message}", level="danger")
         self._refresh_library()
 
     # -------------------------------------------------------------------------
     # LIBRARY & PLAYBACK LOGIC
     # -------------------------------------------------------------------------
 
+    def _set_memos(self, memos: list[VoiceMemo]) -> None:
+        self.memos = memos
+        self._memos_by_key = {str(m.path): m for m in memos}
+
     def _refresh_library(self) -> None:
-        """Signal the single coalesced daemon library worker."""
+        """Signal the single coalesced generation-tracked daemon library worker."""
         if self._app_shutting_down:
             return
-        self._library_cancel.set()
-        self._library_trigger.set()
+        with self._library_cond:
+            self._library_generation += 1
+            self._library_pending_gen = self._library_generation
+            self._library_cancel.set()
+            self._library_cond.notify()
 
-    def _apply_scanned_library(self, memos: list[VoiceMemo]) -> None:
+    def _apply_scanned_library(self, memos: list[VoiceMemo], generation: int) -> None:
         if self._app_shutting_down or not self.is_mounted:
             return
-        self.memos = memos
+        with self._library_cond:
+            if generation != self._library_generation:
+                return
+        self._set_memos(memos)
         if self.selected_memo is not None:
-            match = next((m for m in memos if m.path == self.selected_memo.path), None)
+            match = self._memos_by_key.get(str(self.selected_memo.path))
             if match is None:
                 self._clear_selection()
             else:
@@ -3661,14 +4239,17 @@ class DuskyVoiceApp(App[None]):
     def _clear_selection(self) -> None:
         """Reset selected memo, playback state, waveform, and player title."""
         self.player.stop()
-        with self._waveform_lock:
+        with self._waveform_cond:
             self._waveform_cancel.set()
             self._waveform_request = None
             self._waveform_generation += 1
         self.selected_memo = None
+        self._last_player_title_key = ()
         if not self._app_shutting_down and self.is_mounted:
-            self.query_one("#player_waveform", PlayerWaveformWidget).set_data([])
-            self.query_one("#lbl_player_title", Label).update("No recording selected")
+            if self._player_waveform is not None:
+                self._player_waveform.set_data([], 0.0, loading=False, has_selection=False)
+            if self._lbl_player_title is not None:
+                self._lbl_player_title.update("No recording selected")
             self._update_table_playback_badge()
             self._sync_poll_timer()
             self._update_hud()
@@ -3684,9 +4265,9 @@ class DuskyVoiceApp(App[None]):
 
     def _update_table_playback_badge(self) -> None:
         """Update only affected Status cells in DataTable without rebuilding rows."""
-        if self._app_shutting_down or not self.is_mounted:
+        table = self._library_table
+        if self._app_shutting_down or table is None or not self.is_mounted:
             return
-        table = self.query_one("#library_table", DataTable)
         new_active_key = (
             str(self.selected_memo.path)
             if self.selected_memo and self.player.state != PlayerState.STOPPED
@@ -3700,7 +4281,7 @@ class DuskyVoiceApp(App[None]):
                     "status",
                     Text(" 󰍬 MEMO ", style=f"dim {tc['muted']}"),
                 )
-            except KeyError:
+            except (CellDoesNotExist, KeyError):
                 pass
         if new_active_key and self.selected_memo is not None:
             try:
@@ -3709,14 +4290,14 @@ class DuskyVoiceApp(App[None]):
                     "status",
                     self._status_badge_cell(self.selected_memo.path),
                 )
-            except KeyError:
+            except (CellDoesNotExist, KeyError):
                 pass
         self._active_badge_row_key = new_active_key
 
-    def _render_library(self) -> None:
-        if self._app_shutting_down or not self.is_mounted:
+    def _render_library(self, *, auto_select: bool = True) -> None:
+        table = self._library_table
+        if self._app_shutting_down or table is None or not self.is_mounted:
             return
-        table = self.query_one("#library_table", DataTable)
         search_query = self.query_one("#search_input", Input).value.lower().strip()
         filtered = [m for m in self.memos if not search_query or search_query in m.name.lower()]
 
@@ -3744,14 +4325,15 @@ class DuskyVoiceApp(App[None]):
                 row_idx = next((i for i, m in enumerate(filtered) if m.path == self.selected_memo.path), None)
                 if row_idx is not None:
                     table.move_cursor(row=row_idx, scroll=False)
-                else:
+                elif self.player.state == PlayerState.STOPPED and auto_select:
+                    # Only clear selection when idle; never interrupt active playback during search
                     self._clear_selection()
 
         self.query_one("#lbl_memo_count", Label).update(f" {len(filtered)} memos ")
 
-        if filtered and self.selected_memo is None:
+        if auto_select and filtered and self.selected_memo is None:
             self._select_memo(filtered[0])
-        elif not filtered and self.selected_memo is not None:
+        elif not self.memos and self.selected_memo is not None:
             self._clear_selection()
 
         self._active_badge_row_key = (
@@ -3763,28 +4345,27 @@ class DuskyVoiceApp(App[None]):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "search_input":
-            self._render_library()
+            self._render_library(auto_select=False)
         elif event.input.id == "input_title":
             self._update_target_preview()
 
     def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
-        row_key = event.row_key.value
-        for m in self.memos:
-            if str(m.path) == row_key:
-                self._select_memo(m)
-                self._toggle_playback()
-                break
+        if event.row_key.value is None:
+            return
+        memo = self._memos_by_key.get(str(event.row_key.value))
+        if memo is not None:
+            self._select_memo(memo)
+            self._toggle_playback()
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
-        if not event.row_key:
+        if not event.row_key or event.row_key.value is None:
             return
-        row_key = event.row_key.value
-        for m in self.memos:
-            if str(m.path) == row_key:
-                if self.selected_memo and self.selected_memo.path == m.path:
-                    break
-                self._select_memo(m)
-                break
+        memo = self._memos_by_key.get(str(event.row_key.value))
+        if memo is None:
+            return
+        if self.selected_memo is not None and self.selected_memo.path == memo.path:
+            return
+        self._select_memo(memo)
 
     def _select_memo(self, memo: VoiceMemo) -> None:
         if (
@@ -3796,65 +4377,77 @@ class DuskyVoiceApp(App[None]):
             return
 
         self.selected_memo = memo
+        self._last_player_title_key = ()
         self.player.load(memo.path, memo.duration_sec)
-        self.query_one("#player_waveform", PlayerWaveformWidget).set_data([], 0.0, loading=True)
-        self._update_player_title(0.0)
+        if self._player_waveform is not None:
+            self._player_waveform.set_data([], 0.0, loading=True, has_selection=True)
+        self._update_player_title(0.0, force=True)
         self._update_table_playback_badge()
         self._sync_poll_timer()
 
-        with self._waveform_lock:
+        with self._waveform_cond:
             self._waveform_generation += 1
             gen = self._waveform_generation
             self._waveform_request = (memo.path, memo.duration_sec, gen)
             self._waveform_cancel.set()
-        self._waveform_trigger.set()
+            self._waveform_cond.notify()
 
     def _apply_waveform_peaks(self, path: Path, peaks: list[float], generation: int) -> None:
-        if (
-            self._app_shutting_down
-            or generation != self._waveform_generation
-            or self.selected_memo is None
-            or self.selected_memo.path != path
-        ):
+        if self._app_shutting_down or self._player_waveform is None:
             return
-        wf = self.query_one("#player_waveform", PlayerWaveformWidget)
+        with self._waveform_cond:
+            if generation != self._waveform_generation:
+                return
+        if self.selected_memo is None or self.selected_memo.path != path:
+            return
         frac = self.player.get_position() / self.player.duration_sec if self.player.duration_sec > 0.0 else 0.0
-        wf.set_data(peaks, frac, loading=False)
+        self._player_waveform.set_data(peaks, frac, loading=False, has_selection=True)
 
-    def _update_player_title(self, current_pos: float) -> None:
-        if self._app_shutting_down or not self.selected_memo or not self.is_mounted:
+    def _update_player_title(self, current_pos: float, *, force: bool = False) -> None:
+        if self._app_shutting_down or not self.selected_memo or self._lbl_player_title is None or not self.is_mounted:
             return
         dur = self.player.duration_sec if self.player.duration_sec > 0.0 else self.selected_memo.duration_sec
-        pos_str = f"{int(current_pos) // 60:02d}:{int(current_pos) % 60:02d}"
-        dur_str = self.selected_memo.formatted_duration
-        remaining = max(0.0, dur - current_pos)
-        rem_str = f"-{int(remaining) // 60:02d}:{int(remaining) % 60:02d}"
         pct = int((current_pos / dur) * 100) if dur > 0.0 else 0
+        title_key = (self.selected_memo.path, int(current_pos), round(dur, 1), pct)
+        if not force and title_key == self._last_player_title_key:
+            return
+        self._last_player_title_key = title_key
+
+        pos_str = format_clock(current_pos)
+        dur_str = format_duration(dur)
+        remaining = max(0.0, dur - current_pos)
+        rem_str = f"-{format_clock(remaining)}"
         tc = self.theme_colors
-        self.query_one("#lbl_player_title", Label).update(
-            Text.from_markup(
-                f"󰎆 [bold {tc['fg']}]{escape(self.selected_memo.name)}[/]   "
-                f"[bold {tc['bg']} on {tc['accent']}] {self.selected_memo.format_name} [/]   "
-                f"[{tc['success']}]{pos_str}[/] / [{tc['muted']}]{dur_str}[/] [dim]({rem_str})[/]   "
-                f"[bold {tc['accent']}][ {pct:2d}% ][/]   "
-                f"[dim]• {self.selected_memo.formatted_size}[/]"
-            )
-        )
+
+        txt = Text()
+        txt.append("󰎆 ")
+        txt.append(self.selected_memo.name, style=f"bold {tc['fg']}")
+        txt.append("   ")
+        txt.append(f" {self.selected_memo.format_name} ", style=f"bold {tc['bg']} on {tc['accent']}")
+        txt.append("   ")
+        txt.append(pos_str, style=tc["success"])
+        txt.append(" / ", style=tc["muted"])
+        txt.append(dur_str, style=tc["muted"])
+        txt.append(f" ({rem_str})", style="dim")
+        txt.append("   ")
+        txt.append(f"[ {pct:2d}% ]", style=f"bold {tc['accent']}")
+        txt.append(f"   • {self.selected_memo.formatted_size}", style="dim")
+        self._lbl_player_title.update(txt)
 
     def _toggle_playback(self) -> None:
         if not self.selected_memo:
             return
         if self.engine.state != RecordState.IDLE:
-            self.notify("Cannot play audio while recording is active.", severity="warning")
+            self._notify("Cannot play audio while recording is active.", severity="warning")
             return
         if self.player.state == PlayerState.PLAYING:
             if not self.player.pause():
-                self.notify("Could not pause playback.", severity="error")
+                self._notify("Could not pause playback.", severity="error")
                 return
             self.set_status(f"Paused {self.selected_memo.name}", "warning")
         else:
             if not self.player.play():
-                self.notify("Could not start playback.", severity="error")
+                self._notify("Could not start playback.", severity="error")
                 return
             self.set_status(f"Playing {self.selected_memo.name}", "success")
         self._sync_poll_timer()
@@ -3879,9 +4472,31 @@ class DuskyVoiceApp(App[None]):
         if self._app_shutting_down or not self.selected_memo or not self.is_mounted:
             return
         frac = pos / self.player.duration_sec if self.player.duration_sec > 0.0 else 0.0
-        wf = self.query_one("#player_waveform", PlayerWaveformWidget)
-        wf.set_data(wf.peaks, frac)
-        self._update_player_title(pos)
+        if self._player_waveform is not None:
+            self._player_waveform.update_progress(frac)
+        self._update_player_title(pos, force=True)
+        self._update_hud()
+
+    def _on_player_duration_changed(self, duration_sec: float) -> None:
+        self._safe_dispatch(self._handle_player_duration_changed, duration_sec)
+
+    def _handle_player_duration_changed(self, duration_sec: float) -> None:
+        if self._app_shutting_down or self.selected_memo is None or not self.is_mounted:
+            return
+        memo = self.selected_memo
+        if abs(memo.duration_sec - duration_sec) >= 0.05:
+            memo.duration_sec = duration_sec
+            VoiceLibrary.update_cached_duration(memo, duration_sec)
+            if self._library_table is not None:
+                try:
+                    self._library_table.update_cell(
+                        str(memo.path),
+                        "duration",
+                        Text(memo.formatted_duration, style=self.theme_colors["warning"]),
+                    )
+                except (CellDoesNotExist, KeyError):
+                    pass
+        self._update_player_title(self.player.get_position(), force=True)
         self._update_hud()
 
     def action_seek_fwd(self) -> None:
@@ -3899,86 +4514,95 @@ class DuskyVoiceApp(App[None]):
     def action_stop_player(self) -> None:
         self.player.stop()
         if not self._app_shutting_down and self.is_mounted:
-            wf = self.query_one("#player_waveform", PlayerWaveformWidget)
-            wf.set_data(wf.peaks, 0.0)
-            self._update_player_title(0.0)
+            if self._player_waveform is not None:
+                self._player_waveform.update_progress(0.0)
+            self._update_player_title(0.0, force=True)
             self.set_status("Playback stopped", "info")
             self._update_table_playback_badge()
             self._sync_poll_timer()
             self._update_hud()
 
+    def _copy_text_to_clipboard(self, text: str, *, label: str, status_msg: str) -> None:
+        async def _copy() -> None:
+            ok = await copy_to_wayland_clipboard_async(text)
+            if self._app_shutting_down:
+                return
+            if ok:
+                self._notify(f"Copied {label} to Wayland clipboard:\n{text}", title="Clipboard")
+                self.set_status(status_msg, "success")
+            else:
+                self._notify("Failed to invoke wl-copy.", title="Clipboard Error", severity="error")
+
+        self.run_worker(_copy(), group="clipboard")
+
     def action_copy_path(self) -> None:
-        if not self.selected_memo:
+        memo = self._target_library_memo()
+        if memo is None:
             return
         self._blink_shortcut("sc-y")
-        path_str = str(self.selected_memo.path.resolve())
-
-        async def _copy() -> None:
-            ok = await copy_to_wayland_clipboard_async(path_str)
-            if self._app_shutting_down:
-                return
-            if ok:
-                self.notify(f"Copied path to Wayland clipboard:\n{path_str}", title="Clipboard")
-                self.set_status("Copied memo path to clipboard", "success")
-            else:
-                self.notify("Failed to invoke wl-copy.", title="Clipboard Error", severity="error")
-
-        self.run_worker(_copy(), group="clipboard")
+        self._copy_text_to_clipboard(
+            str(memo.path.resolve()),
+            label="path",
+            status_msg="Copied memo path to clipboard",
+        )
 
     def action_copy_recordings_dir(self) -> None:
-        path_str = str(RECORDINGS_DIR.resolve())
-
-        async def _copy() -> None:
-            ok = await copy_to_wayland_clipboard_async(path_str)
-            if self._app_shutting_down:
-                return
-            if ok:
-                self.notify(f"Copied recordings directory:\n{path_str}", title="Clipboard")
-                self.set_status("Copied recordings directory to clipboard", "success")
-            else:
-                self.notify("Failed to invoke wl-copy.", title="Clipboard Error", severity="error")
-
-        self.run_worker(_copy(), group="clipboard")
+        self._copy_text_to_clipboard(
+            str(RECORDINGS_DIR.resolve()),
+            label="recordings directory",
+            status_msg="Copied recordings directory to clipboard",
+        )
 
     def action_rename_selected(self) -> None:
-        if not self.selected_memo:
+        memo = self._target_library_memo()
+        if memo is None:
             return
         self._blink_shortcut("sc-e")
-        memo = self.selected_memo
 
         def _on_rename_done(new_stem: str | None) -> None:
             if not new_stem or self._app_shutting_down:
                 return
-            self.player.stop()
+            # Validate before stopping playback so invalid/duplicate names do not disrupt audio
+            if VoiceLibrary.validate_rename_target(memo, new_stem) is None:
+                self._notify("Rename failed (invalid, unchanged, or duplicate name).", severity="error")
+                return
+            is_active = self.selected_memo is not None and self.selected_memo.path == memo.path
+            if is_active:
+                self.player.stop()
             updated = VoiceLibrary.rename_memo(memo, new_stem)
             if updated is None:
-                self.notify("Rename failed (invalid or duplicate name).", severity="error")
+                self._notify("Rename failed on filesystem.", severity="error")
                 return
-            self.memos = [updated if m.path == memo.path else m for m in self.memos]
-            self.selected_memo = None
-            self._select_memo(updated)
-            self._render_library()
-            self.notify(f"Renamed to: {updated.name}", title="Success")
+            self._bump_library_generation()
+            self._set_memos([updated if m.path == memo.path else m for m in self.memos])
+            if is_active:
+                self.selected_memo = None
+                self._select_memo(updated)
+            self._render_library(auto_select=False)
+            self._notify(f"Renamed to: {updated.name}", title="Success")
             self.set_status(f"Renamed to {updated.name}", "success")
 
         self.push_screen(RenameMemoModal(memo.stem), _on_rename_done)
 
     def action_delete_selected(self) -> None:
-        if not self.selected_memo:
+        memo = self._target_library_memo()
+        if memo is None:
             return
         self._blink_shortcut("sc-d")
-        memo = self.selected_memo
 
         def _on_delete_done(confirmed: bool) -> None:
             if not confirmed or self._app_shutting_down:
                 return
-            self._clear_selection()
+            was_selected = self.selected_memo is not None and self.selected_memo.path == memo.path
+            if was_selected:
+                self._clear_selection()
             if not VoiceLibrary.delete_memo(memo):
-                self.notify("Could not delete memo.", severity="error")
+                self._notify("Could not delete memo.", severity="error")
                 return
-            self.memos = [m for m in self.memos if m.path != memo.path]
-            self._render_library()
-            self.notify(f"Deleted: {memo.name}", title="Deleted", severity="warning")
+            self._bump_library_generation()
+            self._set_memos([m for m in self.memos if m.path != memo.path])
+            self._render_library(auto_select=was_selected)
+            self._notify(f"Deleted: {memo.name}", title="Deleted", severity="warning")
             self.set_status(f"Deleted {memo.name}", "warning")
 
         self.push_screen(DeleteMemoModal(memo), _on_delete_done)
@@ -4001,10 +4625,9 @@ class DuskyVoiceApp(App[None]):
     def _handle_player_eos(self) -> None:
         if self._app_shutting_down or not self.is_mounted:
             return
-        # player.poll() already stopped the pipeline; only reset UI state once
-        wf = self.query_one("#player_waveform", PlayerWaveformWidget)
-        wf.set_data(wf.peaks, 0.0)
-        self._update_player_title(0.0)
+        if self._player_waveform is not None:
+            self._player_waveform.update_progress(0.0)
+        self._update_player_title(0.0, force=True)
         self.set_status("Playback finished", "info")
         self._update_table_playback_badge()
         self._sync_poll_timer()
@@ -4016,7 +4639,7 @@ class DuskyVoiceApp(App[None]):
     def _handle_player_error(self, message: str) -> None:
         if self._app_shutting_down:
             return
-        self.notify(message, title="Playback Error", severity="error")
+        self._notify(message, title="Playback Error", severity="error")
         self.set_status(message, "error")
         self._update_table_playback_badge()
         self._sync_poll_timer()
@@ -4037,6 +4660,7 @@ class DuskyVoiceApp(App[None]):
                 if not self._app_shutting_down:
                     self.pw_sources = sources
                     self.pw_sinks = sinks
+                    self._devices_loaded = True
                     self._sync_device_selectors()
                     self._render_devices_view()
             finally:
@@ -4047,21 +4671,35 @@ class DuskyVoiceApp(App[None]):
     def _sync_device_selectors(self) -> None:
         if self._app_shutting_down or not self.is_mounted:
             return
+        lost_devices: list[str] = []
         with self.prevent(Select.Changed):
-            def _apply(select_id: str, nodes: list[PipeWireNode]) -> None:
+            def _apply(select_id: str, role: str, nodes: list[PipeWireNode]) -> None:
                 sel = self.query_one(select_id, Select)
                 prev = str(sel.value or "")
-                options: list[tuple[str, str]] = [("System Default", "")]
+                options: list[tuple[RenderableType, str]] = [(Text("System Default"), "")]
                 valid_values = {""}
                 for node in nodes:
                     tag = "● " if node.is_default else ""
-                    options.append((f"{tag}{node.description}", node.name))
-                    valid_values.add(node.name)
+                    suffix = f" (#{node.id})" if node.disambiguated else ""
+                    options.append((Text(f"{tag}{node.description}{suffix}"), node.target))
+                    valid_values.add(node.target)
                 sel.set_options(options)
-                sel.value = prev if prev in valid_values else ""
+                if prev and prev not in valid_values:
+                    sel.value = ""
+                    lost_devices.append(role)
+                else:
+                    sel.value = prev
 
-            _apply("#select_mic_device", self.pw_sources)
-            _apply("#select_sink_device", self.pw_sinks)
+            _apply("#select_mic_device", "microphone", self.pw_sources)
+            _apply("#select_sink_device", "desktop monitor", self.pw_sinks)
+
+        if lost_devices and self.engine.state == RecordState.IDLE:
+            roles = " & ".join(lost_devices)
+            self._notify(
+                f"Previously selected {roles} disconnected; reverted to System Default.",
+                title="PipeWire Device Changed",
+                severity="warning",
+            )
 
     def _render_devices_view(self) -> None:
         if self._app_shutting_down or not self.is_mounted:
@@ -4081,10 +4719,16 @@ class DuskyVoiceApp(App[None]):
         table_in.add_column("Node Name", style=f"dim {tc['muted']}", ratio=2)
 
         if not self.pw_sources:
-            table_in.add_row("-", "", "No input sources detected", "", "")
+            table_in.add_row("-", "", Text("No input sources detected"), "", "")
         for src in self.pw_sources:
             def_str = "● DEFAULT" if src.is_default else ""
-            table_in.add_row(str(src.id), def_str, src.description, src.media_class, src.name)
+            table_in.add_row(
+                str(src.id),
+                def_str,
+                Text(src.description),
+                Text(src.media_class),
+                Text(src.name),
+            )
 
         table_out = Table(
             title="󰋋  PIPEWIRE OUTPUT PLAYBACK NODES (SINKS & MONITORS)",
@@ -4099,20 +4743,36 @@ class DuskyVoiceApp(App[None]):
         table_out.add_column("Node Name", style=f"dim {tc['muted']}", ratio=2)
 
         if not self.pw_sinks:
-            table_out.add_row("-", "", "No output sinks detected", "", "")
+            table_out.add_row("-", "", Text("No output sinks detected"), "", "")
         for snk in self.pw_sinks:
             def_str = "● DEFAULT" if snk.is_default else ""
-            table_out.add_row(str(snk.id), def_str, snk.description, snk.media_class, snk.name)
+            table_out.add_row(
+                str(snk.id),
+                def_str,
+                Text(snk.description),
+                Text(snk.media_class),
+                Text(snk.name),
+            )
 
         codecs_str = ", ".join(f.value.upper() for f in self.caps.available_formats) or "None"
-        sink_str = "pipewiresink (native)" if self.caps.has_pipewiresink else "autoaudiosink"
+        capture_str = (
+            f"{self.caps.backend_label} (pipewiresrc)"
+            if self.caps.has_pipewiresrc and self.caps.has_core_capture
+            else f"{self.caps.backend_label} (missing: {', '.join(self.caps.missing_capture_plugins)})"
+        )
+        play_str = (
+            f"playbin3 -> {'pipewiresink (native)' if self.caps.has_pipewiresink else 'default audio sink'}"
+            if self.caps.has_playbin3
+            else "playbin3 missing"
+        )
+        mp3_mode = "VBR + xingmux" if self.caps.has_xingmux else "192 kbps CBR"
         topo_panel = Panel(
             Text(
-                f"Capture Backend : {self.caps.backend_label} ({self.caps.capture_backend or 'missing'})\n"
-                f"Playback Engine : {self.caps.playbin_element or 'missing'} -> {sink_str}\n"
-                f"Live Mixing     : audiomixer (60 ms latency, force-live, leaky branch queues)\n"
+                f"Capture Backend : {capture_str}\n"
+                f"Playback Engine : {play_str}\n"
+                f"Live Mixing     : audiomixer (60 ms, force-live, ignore-inactive-pads, F32LE)\n"
                 f"Pause Strategy  : core valve + GstAudioEncoder tolerance (zero-gap resume)\n"
-                f"Available Codecs: {codecs_str}\n"
+                f"Available Codecs: {codecs_str} (MP3: {mp3_mode})\n"
                 f"Storage Path    : {RECORDINGS_DIR}\n"
                 f"Cache Directory : {CACHE_DIR}"
             ),
@@ -4173,10 +4833,11 @@ class DuskyVoiceApp(App[None]):
 
             # Restore default POSIX signal handlers so a repeated signal exits immediately
             for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                try:
-                    asyncio.get_running_loop().remove_signal_handler(sig)
-                except (NotImplementedError, RuntimeError, ValueError):
-                    pass
+                if self._event_loop is not None:
+                    try:
+                        self._event_loop.remove_signal_handler(sig)
+                    except (NotImplementedError, RuntimeError, ValueError):
+                        pass
                 try:
                     signal.signal(sig, signal.SIG_DFL)
                 except (OSError, ValueError):
@@ -4201,6 +4862,7 @@ class DuskyVoiceApp(App[None]):
         self.player.on_eos = None
         self.player.on_error = None
         self.player.on_position_changed = None
+        self.player.on_duration_changed = None
 
         # 2. Stop all Textual timers
         for timer_attr in ("_countdown_timer", "_poll_timer", "_theme_timer"):
@@ -4212,12 +4874,15 @@ class DuskyVoiceApp(App[None]):
                     pass
                 setattr(self, timer_attr, None)
 
-        # 3. Signal all daemon workers to abort immediately
+        # 3. Signal and wake all daemon workers to abort immediately
         self._shutdown_event.set()
-        self._library_cancel.set()
-        self._library_trigger.set()
-        self._waveform_cancel.set()
-        self._waveform_trigger.set()
+        with self._library_cond:
+            self._library_cancel.set()
+            self._library_cond.notify_all()
+        with self._waveform_cond:
+            self._waveform_cancel.set()
+            self._waveform_request = None
+            self._waveform_cond.notify_all()
 
         # 4. Release GStreamer playback and recording pipelines with bounded waits
         self.player.shutdown()
@@ -4226,12 +4891,15 @@ class DuskyVoiceApp(App[None]):
         # 5. Bounded join on daemon workers so GStreamer C cleanup finishes before Py_FinalizeEx
         for worker in (self._waveform_thread, self._library_thread):
             if worker is not None and worker.is_alive():
-                worker.join(timeout=0.25)
+                worker.join(timeout=0.35)
 
     def on_unmount(self) -> None:
         self.force_cleanup()
 
     def action_quit_app(self) -> None:
+        self._initiate_shutdown(pty_closed=False)
+
+    def action_force_quit(self) -> None:
         self._initiate_shutdown(pty_closed=False)
 
 
