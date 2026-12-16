@@ -1,0 +1,301 @@
+#!/usr/bin/env bash
+# Main multi-call CLI dispatcher for terminal_llm_setup.
+# Supports direct subcommands (`llm chat|server|bench|list|status|stop|setup|opencode`)
+# and argv[0] profile shortcuts (`<profile>-chat`, `<profile>-server`).
+
+set -euo pipefail
+
+_LLM_SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd -P)"
+# shellcheck source=./lib/common.sh
+source "${_LLM_SCRIPT_DIR}/lib/common.sh"
+
+_llm_usage() {
+  cat <<'EOF'
+Usage:
+  llm chat <profile> [--save|--no-save] [--no-lora] [llama-cli args...]
+  llm server <profile> [--no-lora] [llama-server args...]
+  llm bench <profile> [--sweep|--live] [--reps N] [--pp LIST] [--tg LIST] [-- <server args>]
+  llm list
+  llm status
+  llm stop
+  llm setup [--backend auto|cuda|cpu] [--force] [--offline] [--upgrade-deps] [--links-only]
+  llm opencode [--version VER] [--skip-install] [--config-only] [--reset-state]
+
+Shortcut symlinks in ~/.local/bin (created by setup.sh):
+  <profile>-chat   -> llm chat <profile>
+  <profile>-server -> llm server <profile>
+
+Environment:
+  LLM_KEEP_EXISTING=1   Do not terminate running llama.cpp processes before launch.
+  LLM_BACKEND=<mode>    Build backend selection (auto|cuda|cpu) for setup/build.
+  LLM_MODELS_DIR=<dir>  Base directory for profile GGUF models.
+  LLM_<FIELD>=<val>     Override any profile knob at runtime (e.g., LLM_CTX, LLM_OT, LLM_PORT).
+EOF
+}
+
+_args_request_info() {
+  local skip_next=0 arg
+  for arg in "$@"; do
+    if (( skip_next == 1 )); then
+      skip_next=0
+      continue
+    fi
+    [[ "$arg" == "--" ]] && return 1
+    case "$arg" in
+      -p|--prompt|-sys|--system-prompt|-f|--file)
+        skip_next=1
+        ;;
+      -h|--help|--version|--list-devices)
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+cmd_chat() {
+  (( $# >= 1 )) || llm_die "Usage: llm chat <profile> [--save|--no-save] [--no-lora] [llama-cli args...]"
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    _llm_usage
+    return 0
+  fi
+  local profile="$1"
+  shift
+
+  local save_mode="${LLM_SAVE:-auto}"
+  local -a user_args=()
+  local after_dd=0 arg
+  for arg in "$@"; do
+    if (( after_dd == 1 )); then
+      user_args+=("$arg")
+      continue
+    fi
+    case "$arg" in
+      --)        after_dd=1; user_args+=("$arg") ;;
+      --save)    save_mode="1" ;;
+      --no-save) save_mode="0" ;;
+      *)         user_args+=("$arg") ;;
+    esac
+  done
+
+  [[ -x "$LLM_CLI_BIN" ]] \
+    || llm_die "llama-cli binary not found or not executable: ${LLM_CLI_BIN}. Run 'llm setup' first."
+
+  if _args_request_info "${user_args[@]}"; then
+    local -a info_args=()
+    for arg in "${user_args[@]}"; do
+      [[ "$arg" == "--no-lora" ]] && continue
+      info_args+=("$arg")
+    done
+    init_runtime_env
+    exec "$LLM_CLI_BIN" "${info_args[@]}"
+  fi
+
+  load_profile "$profile"
+  verify_gguf_file "$PROFILE_MODEL" "Base model"
+  init_runtime_env
+  build_llama_args chat "${user_args[@]}"
+  stop_existing_instances
+
+  run_chat_with_logging "$PROFILE_ID" "$save_mode" "$LLM_CLI_BIN" "${LLM_ARGS[@]}" "${LLM_PASS_ARGS[@]}"
+}
+
+cmd_server() {
+  (( $# >= 1 )) || llm_die "Usage: llm server <profile> [--no-lora] [llama-server args...]"
+  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+    _llm_usage
+    return 0
+  fi
+  local profile="$1"
+  shift
+
+  [[ -x "$LLM_SERVER_BIN" ]] \
+    || llm_die "llama-server binary not found or not executable: ${LLM_SERVER_BIN}. Run 'llm setup' first."
+
+  if _args_request_info "$@"; then
+    local -a info_args=()
+    local arg
+    for arg in "$@"; do
+      [[ "$arg" == "--no-lora" ]] && continue
+      info_args+=("$arg")
+    done
+    init_runtime_env
+    exec "$LLM_SERVER_BIN" "${info_args[@]}"
+  fi
+
+  load_profile "$profile"
+  verify_gguf_file "$PROFILE_MODEL" "Base model"
+  init_runtime_env
+  build_llama_args server "$@"
+  stop_existing_instances
+
+  exec "$LLM_SERVER_BIN" "${LLM_ARGS[@]}" "${LLM_PASS_ARGS[@]}"
+}
+
+cmd_bench() {
+  # shellcheck source=./lib/bench.sh
+  source "${LLM_LIB_DIR}/bench.sh"
+  llm_bench_main "$@"
+}
+
+cmd_list() {
+  local -a profiles=()
+  mapfile -t profiles < <(list_profiles)
+
+  if (( ${#profiles[@]} == 0 )); then
+    llm_log "No profiles found in ${LLM_PROFILES_DIR}"
+    return 0
+  fi
+
+  printf '%-14s %-12s %-8s %-11s %-18s %-14s %s\n' \
+    "PROFILE" "ALIAS" "CTX" "KV" "ENDPOINT" "MODEL" "NAME"
+  printf '%s\n' "--------------------------------------------------------------------------------------------------"
+
+  local p
+  for p in "${profiles[@]}"; do
+    if ! (
+      load_profile "$p"
+      local status=""
+      check_gguf_paths_present "$PROFILE_MODEL" status || true
+      local kv="${PROFILE_CTK:-f16}/${PROFILE_CTV:-f16}"
+      local host_disp="$PROFILE_HOST"
+      if [[ "$host_disp" == *:* && "$host_disp" != \[*\] ]]; then
+        host_disp="[${host_disp}]"
+      fi
+      local endpoint="${host_disp}:${PROFILE_PORT}"
+      printf '%-14s %-12s %-8s %-11s %-18s %-14s %s\n' \
+        "$PROFILE_ID" "$PROFILE_ALIAS" "${PROFILE_CTX:-default}" "$kv" "$endpoint" "$status" "$PROFILE_NAME"
+    ); then
+      printf '%-14s %-12s %-8s %-11s %-18s %-14s %s\n' \
+        "$p" "-" "-" "-" "-" "ERROR" "(invalid profile config)"
+    fi
+  done
+}
+
+cmd_status() {
+  printf '=== Unified llama.cpp Toolset ===\n'
+  local backend="unknown" commit="unknown" build_meta=""
+  if [[ -r "$LLM_BUILD_INFO_FILE" ]]; then
+    local info_line build_date cuda_archs
+    info_line="$(
+      LLM_BUILD_BACKEND="" LLM_BUILD_COMMIT="" LLM_BUILD_DATE="" LLM_BUILD_CUDA_ARCHS=""
+      # shellcheck disable=SC1090
+      source "$LLM_BUILD_INFO_FILE"
+      printf '%s|%s|%s|%s' "$LLM_BUILD_BACKEND" "$LLM_BUILD_COMMIT" "$LLM_BUILD_DATE" "$LLM_BUILD_CUDA_ARCHS"
+    )"
+    IFS='|' read -r backend commit build_date cuda_archs <<< "$info_line"
+    if [[ -z "$backend" && -n "$cuda_archs" ]]; then
+      backend="cuda"
+    fi
+    if [[ "$backend" == "cpu" ]]; then
+      build_meta=" (built ${build_date:-unknown}, cpu-only)"
+    elif [[ "$backend" == "cuda" ]]; then
+      build_meta=" (built ${build_date:-unknown}, cuda sm_${cuda_archs:-?})"
+    else
+      build_meta=" (built ${build_date:-unknown})"
+    fi
+  fi
+  printf '  Runtime dir: %s\n' "$LLM_RUNTIME_BIN_DIR"
+  printf '  Backend    : %s\n' "${backend:-unknown}"
+  printf '  Git commit : %s%s\n' "${commit:-unknown}" "$build_meta"
+  printf '  llama-cli  : %s\n' "$([[ -x "$LLM_CLI_BIN" ]] && echo "ready ($LLM_CLI_BIN)" || echo "not built")"
+  printf '  llama-srv  : %s\n' "$([[ -x "$LLM_SERVER_BIN" ]] && echo "ready ($LLM_SERVER_BIN)" || echo "not built")"
+  printf '  llama-bnch : %s\n' "$([[ -x "$LLM_BENCH_BIN" ]] && echo "ready ($LLM_BENCH_BIN)" || echo "not built")"
+
+  printf '\n=== Discovered CPU Topology ===\n'
+  local mode t_cnt="" mask=""
+  for mode in pcore-phys pcore-smt all-phys all-logical; do
+    resolve_topology_spec "$mode" t_cnt mask
+    printf '  %-12s : %2s threads (mask %s)\n' "$mode" "$t_cnt" "${mask:-none}"
+  done
+
+  printf '\n=== GPU / VRAM ===\n'
+  if has_active_nvidia_gpu; then
+    local gpu_csv="" line=""
+    if gpu_csv="$(query_nvidia_gpu_csv "name,compute_cap,memory.used,memory.total,driver_version")"; then
+      while IFS= read -r line; do
+        printf '  %s\n' "$line"
+      done <<< "$gpu_csv"
+    else
+      echo "  NVIDIA GPU bound, but nvidia-smi is unavailable or returned an error"
+    fi
+  else
+    echo "  none active (dGPU disabled, masked via CUDA_VISIBLE_DEVICES, or CPU-only host)"
+  fi
+
+  printf '\n=== Active llama.cpp Processes ===\n'
+  local -a pids=()
+  find_running_llama_pids pids
+  local shown=0 pid exe cmdline
+  for pid in "${pids[@]}"; do
+    exe="$(readlink -- "/proc/${pid}/exe" 2>/dev/null)" || continue
+    cmdline="$(tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline" || true)"
+    printf '  PID %-7s : %s\n              %s\n' "$pid" "$exe" "${cmdline:0:120}"
+    shown=1
+  done
+  if (( shown == 0 )); then
+    echo "  none"
+  fi
+}
+
+cmd_stop() {
+  local -a pids=()
+  find_running_llama_pids pids
+  if (( ${#pids[@]} == 0 )); then
+    llm_log "No running llama.cpp processes found."
+    return 0
+  fi
+
+  llm_log "Stopping llama.cpp PID(s): ${pids[*]}"
+  if LLM_KEEP_EXISTING=0 stop_existing_instances "${pids[@]}"; then
+    llm_log "Stopped."
+  else
+    llm_die "Failed to stop one or more llama.cpp processes."
+  fi
+}
+
+cmd_setup() {
+  exec "${LLM_ROOT_DIR}/setup.sh" "$@"
+}
+
+cmd_opencode() {
+  # shellcheck source=./lib/opencode.sh
+  source "${LLM_LIB_DIR}/opencode.sh"
+  llm_opencode_main "$@"
+}
+
+main() {
+  local invoked_as="${0##*/}"
+
+  # Multi-call argv[0] shortcut dispatch (<profile>-chat, <profile>-server)
+  if [[ "$invoked_as" =~ ^([A-Za-z0-9][A-Za-z0-9_-]*)-chat$ ]]; then
+    cmd_chat "${BASH_REMATCH[1]}" "$@"
+    return
+  elif [[ "$invoked_as" =~ ^([A-Za-z0-9][A-Za-z0-9_-]*)-server$ ]]; then
+    cmd_server "${BASH_REMATCH[1]}" "$@"
+    return
+  fi
+
+  if (( $# == 0 )); then
+    _llm_usage
+    exit 0
+  fi
+
+  local subcmd="$1"
+  shift
+
+  case "$subcmd" in
+    chat)       cmd_chat "$@" ;;
+    server)     cmd_server "$@" ;;
+    bench)      cmd_bench "$@" ;;
+    list)       cmd_list "$@" ;;
+    status)     cmd_status "$@" ;;
+    stop)       cmd_stop "$@" ;;
+    setup)      cmd_setup "$@" ;;
+    opencode)   cmd_opencode "$@" ;;
+    -h|--help|help) _llm_usage ;;
+    *)          llm_die "Unknown subcommand: '${subcmd}' (run 'llm --help' for usage)" ;;
+  esac
+}
+
+main "$@"
