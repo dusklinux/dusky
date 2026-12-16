@@ -12,10 +12,12 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
 import sys
+import time
 import tomllib
 import uuid
 from collections.abc import Sequence
@@ -40,6 +42,7 @@ _VENDOR_NAMES = {
 
 _SW_VULKAN_ICDS = ("lvp", "lavapipe", "swiftshader", "virtio")
 _VULKAN_ICD_DIRS = (Path("/etc/vulkan/icd.d"), Path("/usr/share/vulkan/icd.d"))
+_LLAMA_BIN_NAMES = frozenset({"llama-server", "llama-cli", "llama-bench"})
 
 _VALID_BACKENDS = frozenset({"auto", "gpu", "cpu"})
 _VALID_FLASH_ATTN = frozenset({"auto", "on", "off"})
@@ -132,10 +135,7 @@ def sessions_dir() -> Path:
     return state_dir() / "sessions"
 
 
-def llama_server_bin() -> Path:
-    env_bin = os.environ.get("DUSKY_LLAMA_SERVER_BIN")
-    if env_bin:
-        return Path(env_bin).expanduser()
+def local_llama_server_bin() -> Path:
     return data_dir() / "bin" / "llama-server"
 
 
@@ -149,6 +149,165 @@ def silero_model_path() -> Path:
 
 def vad_shim_path() -> Path:
     return data_dir() / "lib" / "libdusky_vad.so"
+
+
+# === Peer terminal_llm_setup & Shared llama-server Discovery (Read-Only) ===
+
+
+def terminal_llm_data_dir() -> Path:
+    if env_dir := os.environ.get("LLM_DATA_DIR"):
+        return Path(env_dir).expanduser()
+    return xdg_data_home() / "terminal_llm_setup"
+
+
+def terminal_llm_runtime_bin_dir() -> Path:
+    if env_dir := os.environ.get("LLM_RUNTIME_BIN_DIR"):
+        return Path(env_dir).expanduser()
+    return terminal_llm_data_dir() / "bin"
+
+
+def terminal_llm_server_bin() -> Path:
+    if env_bin := os.environ.get("LLM_SERVER_BIN"):
+        return Path(env_bin).expanduser()
+    return terminal_llm_runtime_bin_dir() / "llama-server"
+
+
+def terminal_llm_build_info_path() -> Path:
+    return terminal_llm_data_dir() / "build-info.env"
+
+
+@dataclass(slots=True, frozen=True)
+class LlamaBinaryInfo:
+    path: Path
+    source: str
+    has_cuda: bool | None
+    has_vulkan: bool | None
+    is_portable: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": str(self.path),
+            "source": self.source,
+            "has_cuda": self.has_cuda,
+            "has_vulkan": self.has_vulkan,
+        }
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _is_within_dir(path: Path, directory: Path) -> bool:
+    try:
+        return path.resolve().is_relative_to(directory.resolve())
+    except OSError:
+        return False
+
+
+def _parse_llama_build_stamp(stamp_path: Path) -> tuple[bool | None, bool | None, bool | None]:
+    try:
+        text = stamp_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, None, None
+    has_cuda: bool | None = None
+    has_vulkan: bool | None = None
+    is_portable: bool | None = None
+    for part in text.split("|"):
+        k, sep, v = part.partition("=")
+        if not sep:
+            continue
+        if k == "cuda" and v in {"0", "1"}:
+            has_cuda = v == "1"
+        elif k == "vulkan" and v in {"0", "1"}:
+            has_vulkan = v == "1"
+        elif k == "portable" and v in {"0", "1"}:
+            is_portable = v == "1"
+    return has_cuda, has_vulkan, is_portable
+
+
+def _parse_shell_kv_file(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return values
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, rhs = line.partition("=")
+        key = key.strip()
+        if not key:
+            continue
+        rhs = rhs.strip()
+        if not rhs:
+            values[key] = ""
+            continue
+        try:
+            tokens = shlex.split(rhs, comments=False, posix=True)
+            values[key] = tokens[0] if tokens else ""
+        except ValueError:
+            values[key] = rhs.strip("'\"")
+    return values
+
+
+def _parse_terminal_llm_build_info(info_path: Path) -> tuple[bool | None, bool | None]:
+    kv = _parse_shell_kv_file(info_path)
+    if not kv:
+        return None, None
+    backend = kv.get("LLM_BUILD_BACKEND", "").strip().lower()
+    cuda_archs = kv.get("LLM_BUILD_CUDA_ARCHS", "").strip()
+    if not backend and cuda_archs:
+        backend = "cuda"
+    if backend == "cuda":
+        # terminal_llm_setup always builds with -DGGML_VULKAN=OFF.
+        return True, False
+    if backend == "cpu":
+        return False, False
+    return None, None
+
+
+def resolve_llama_server_binary() -> LlamaBinaryInfo:
+    """Resolve the active llama-server binary and its compiled backend capabilities.
+
+    Non-destructive precedence:
+      1. DUSKY_LLAMA_SERVER_BIN explicit override
+      2. Specialized local build under dusky_model/bin (vulkan=1 or portable=1)
+      3. Shared terminal_llm_setup/bin/llama-server (paired with build-info.env)
+      4. Standard local build under dusky_model/bin (standalone ISO / fallback)
+    """
+    env_bin = os.environ.get("DUSKY_LLAMA_SERVER_BIN")
+    if env_bin:
+        explicit = Path(env_bin).expanduser()
+        if _is_within_dir(explicit, terminal_llm_runtime_bin_dir()):
+            has_cuda, has_vulkan = _parse_terminal_llm_build_info(terminal_llm_build_info_path())
+            return LlamaBinaryInfo(explicit, "env_override", has_cuda, has_vulkan, False)
+        if _is_within_dir(explicit, data_dir() / "bin"):
+            has_cuda, has_vulkan, is_portable = _parse_llama_build_stamp(llama_build_stamp_path())
+            return LlamaBinaryInfo(explicit, "env_override", has_cuda, has_vulkan, is_portable)
+        return LlamaBinaryInfo(explicit, "env_override", None, None, None)
+
+    local_bin = local_llama_server_bin()
+    local_cuda, local_vulkan, local_portable = _parse_llama_build_stamp(llama_build_stamp_path())
+    local_ready = _is_executable_file(local_bin)
+    if local_ready and (local_vulkan is True or local_portable is True):
+        return LlamaBinaryInfo(local_bin, "local_specialized", local_cuda, local_vulkan, local_portable)
+
+    shared_bin = terminal_llm_server_bin()
+    if _is_executable_file(shared_bin):
+        shared_cuda, shared_vulkan = _parse_terminal_llm_build_info(terminal_llm_build_info_path())
+        if local_ready and local_cuda is True and shared_cuda is False:
+            return LlamaBinaryInfo(local_bin, "local_specialized", local_cuda, local_vulkan, local_portable)
+        return LlamaBinaryInfo(shared_bin, "shared_terminal_llm_setup", shared_cuda, shared_vulkan, False)
+
+    return LlamaBinaryInfo(local_bin, "local", local_cuda, local_vulkan, local_portable)
+
+
+def llama_server_bin() -> Path:
+    return resolve_llama_server_binary().path
 
 
 # === Peer Dusky Service Paths (Read-Only Discovery) ===
@@ -1377,25 +1536,9 @@ def detect_gpus(*, query_vram: bool = False) -> list[dict[str, Any]]:
 
 
 def read_llama_build_capabilities() -> tuple[bool | None, bool | None]:
-    """Passively inspect setup.sh's .llama_build_stamp for compiled (cuda, vulkan) support."""
-    if os.environ.get("DUSKY_LLAMA_SERVER_BIN"):
-        return None, None
-    stamp = llama_build_stamp_path()
-    try:
-        text = stamp.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None, None
-    has_cuda: bool | None = None
-    has_vulkan: bool | None = None
-    for part in text.split("|"):
-        k, sep, v = part.partition("=")
-        if not sep:
-            continue
-        if k == "cuda" and v in {"0", "1"}:
-            has_cuda = v == "1"
-        elif k == "vulkan" and v in {"0", "1"}:
-            has_vulkan = v == "1"
-    return has_cuda, has_vulkan
+    """Passively inspect compiled (cuda, vulkan) support for the active llama-server binary."""
+    info = resolve_llama_server_binary()
+    return info.has_cuda, info.has_vulkan
 
 
 def gpu_runtime_status(gpus: list[dict[str, Any]] | None = None) -> str:
@@ -1498,6 +1641,315 @@ def resolve_llama_backend(
         "gpu": target,
         "reason": f"resolved {accel.upper()} on {target['vendor']} {target['device_type']} [{target['pci_id']}]",
     }
+
+
+# === Passive External llama.cpp Process Discovery (Zero dGPU Wake) ===
+
+
+def _read_proc_stat_state_and_ppid(pid: int) -> tuple[str, int | None] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_bytes()
+    except OSError:
+        return None
+    idx = raw.rfind(b")")
+    if idx == -1:
+        return None
+    parts = raw[idx + 1 :].split(None, 2)
+    if len(parts) < 2:
+        return None
+    state = parts[0].decode("ascii", errors="replace")
+    try:
+        ppid = int(parts[1])
+    except ValueError:
+        ppid = None
+    return state, ppid
+
+
+def proc_is_alive_non_zombie(pid: int) -> bool:
+    info = _read_proc_stat_state_and_ppid(pid)
+    if info is None:
+        return False
+    state, _ = info
+    return bool(state) and state not in {"Z", "X", "x"}
+
+
+def _read_proc_cmdline(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    if not raw:
+        return []
+    return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+
+
+def _read_proc_environ_keys(pid: int, keys: frozenset[str]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    try:
+        raw = Path(f"/proc/{pid}/environ").read_bytes()
+    except OSError:
+        return out
+    for entry in raw.split(b"\x00"):
+        if b"=" not in entry:
+            continue
+        k_bytes, _, v_bytes = entry.partition(b"=")
+        k = k_bytes.decode("utf-8", errors="replace")
+        if k in keys:
+            out[k] = v_bytes.decode("utf-8", errors="replace")
+    return out
+
+
+def _cmdline_indicates_cpu_only(argv: Sequence[str], proc_env: dict[str, str]) -> bool:
+    effective_ngl: str | None = None
+    effective_dev: str | None = None
+    expect: str | None = None
+
+    for arg in argv[1:]:
+        if expect is not None:
+            if expect == "ngl":
+                effective_ngl = arg
+            elif expect == "dev":
+                effective_dev = arg
+            expect = None
+            continue
+        if arg == "--":
+            break
+        if arg in {"-ngl", "--n-gpu-layers"}:
+            expect = "ngl"
+        elif arg.startswith("-ngl="):
+            effective_ngl = arg[5:]
+        elif arg.startswith("--n-gpu-layers="):
+            effective_ngl = arg[15:]
+        elif arg in {"-dev", "--device"}:
+            expect = "dev"
+        elif arg.startswith("-dev="):
+            effective_dev = arg[5:]
+        elif arg.startswith("--device="):
+            effective_dev = arg[9:]
+        elif arg in {"-p", "--prompt", "-sys", "--system-prompt", "-f", "--file", "-m", "--model", "--lora"}:
+            expect = "skip"
+
+    if effective_ngl == "0":
+        return True
+    if effective_dev is not None and effective_dev.strip().lower() == "none":
+        return True
+
+    if "CUDA_VISIBLE_DEVICES" in proc_env:
+        cvd = proc_env["CUDA_VISIBLE_DEVICES"].strip()
+        if cvd in {"", "-1", "NoDevFiles"}:
+            vk_disabled = proc_env.get("VK_LOADER_DRIVERS_DISABLE") == "*" or (
+                "GGML_VK_VISIBLE_DEVICES" in proc_env and not proc_env["GGML_VK_VISIBLE_DEVICES"].strip()
+            )
+            if vk_disabled or "GGML_VK_VISIBLE_DEVICES" not in proc_env:
+                return True
+    return False
+
+
+def _extract_endpoint_from_cmdline(argv: Sequence[str]) -> str | None:
+    host: str | None = None
+    port: str | None = None
+    expect: str | None = None
+    for arg in argv[1:]:
+        if expect is not None:
+            if expect == "host":
+                host = arg
+            elif expect == "port":
+                port = arg
+            expect = None
+            continue
+        if arg == "--":
+            break
+        if arg == "--host":
+            expect = "host"
+        elif arg.startswith("--host="):
+            host = arg[7:]
+        elif arg == "--port":
+            expect = "port"
+        elif arg.startswith("--port="):
+            port = arg[7:]
+    if not port:
+        return None
+    h = host or "127.0.0.1"
+    if ":" in h and not h.startswith("["):
+        h = f"[{h}]"
+    return f"{h}:{port}"
+
+
+def _query_nvidia_compute_apps_vram(gpus: Sequence[dict[str, Any]]) -> dict[int, int] | None:
+    """Query per-PID NVIDIA compute VRAM ONLY when at least one NVIDIA GPU is already active."""
+    any_nv_active = any(g["vendor"] == "nvidia" and g["runtime_status"] == "active" for g in gpus)
+    if not any_nv_active:
+        return {}
+    if not shutil.which("nvidia-smi"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    vram_by_pid: dict[int, int] = {}
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        mem = int(parts[1]) if parts[1].isdigit() else 0
+        vram_by_pid[pid] = vram_by_pid.get(pid, 0) + mem
+    return vram_by_pid
+
+
+def discover_external_llama_processes(
+    *,
+    exclude_pids: Sequence[int] = (),
+    gpus: list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Passively discover user-owned external llama.cpp processes without waking suspended dGPUs."""
+    my_uid = os.getuid()
+    my_pid = os.getpid()
+    excluded = set(exclude_pids)
+    excluded.add(my_pid)
+
+    raw_candidates: list[tuple[int, str, str, int | None, float]] = []
+    try:
+        with os.scandir("/proc") as it:
+            now_wall = time.time()
+            for entry in it:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid in excluded:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_uid != my_uid:
+                    continue
+                try:
+                    comm = Path(entry.path, "comm").read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if comm not in _LLAMA_BIN_NAMES:
+                    continue
+                stat_info = _read_proc_stat_state_and_ppid(pid)
+                if stat_info is None:
+                    continue
+                state, ppid = stat_info
+                if not state or state in {"Z", "X", "x"}:
+                    continue
+                if ppid is not None and (ppid == my_pid or ppid in excluded):
+                    continue
+                try:
+                    exe_raw = os.readlink(f"/proc/{pid}/exe")
+                except OSError:
+                    continue
+                exe_clean = exe_raw.removesuffix(" (deleted)")
+                exe_name = Path(exe_clean).name
+                if exe_name not in _LLAMA_BIN_NAMES:
+                    continue
+                age_s = max(0.0, now_wall - st.st_mtime)
+                raw_candidates.append((pid, exe_name, exe_clean, ppid, age_s))
+    except OSError:
+        return []
+
+    if not raw_candidates:
+        return []
+
+    detected_gpus = detect_gpus(query_vram=False) if gpus is None else gpus
+    any_nv_present = any(g["vendor"] == "nvidia" and g["driver"] == "nvidia" for g in detected_gpus)
+    any_nv_active = any(g["vendor"] == "nvidia" and g["runtime_status"] == "active" for g in detected_gpus)
+    any_vk_capable = any(g["vulkan_capable"] for g in detected_gpus)
+    vram_map = _query_nvidia_compute_apps_vram(detected_gpus)
+
+    try:
+        tllm_bin_prefix = str(terminal_llm_runtime_bin_dir().resolve()) + os.sep
+    except OSError:
+        tllm_bin_prefix = str(terminal_llm_runtime_bin_dir()) + os.sep
+    env_keys = frozenset(
+        {"LLM_OWNER", "LLM_SESSION_KIND", "LLM_PROFILE", "CUDA_VISIBLE_DEVICES", "GGML_VK_VISIBLE_DEVICES", "VK_LOADER_DRIVERS_DISABLE"}
+    )
+
+    results: list[dict[str, Any]] = []
+    for pid, exe_name, exe_clean, ppid, age_s in sorted(raw_candidates, key=lambda item: item[0]):
+        argv = _read_proc_cmdline(pid)
+        proc_env = _read_proc_environ_keys(pid, env_keys)
+
+        session_kind = proc_env.get("LLM_SESSION_KIND", "").strip().lower()
+        if session_kind not in {"server", "chat", "bench"}:
+            if exe_name == "llama-cli":
+                session_kind = "chat"
+            elif exe_name == "llama-bench":
+                session_kind = "bench"
+            elif exe_name == "llama-server":
+                parent_cmd = " ".join(_read_proc_cmdline(ppid)) if ppid is not None else ""
+                if "bench.sh" in parent_cmd or "llama-bench" in parent_cmd or " bench " in parent_cmd:
+                    session_kind = "bench"
+                else:
+                    session_kind = "server"
+            else:
+                session_kind = "unknown"
+
+        profile = proc_env.get("LLM_PROFILE", "").strip()
+        if proc_env.get("LLM_OWNER") == "terminal_llm_setup":
+            if profile and session_kind != "unknown":
+                owner = f"terminal_llm_setup:{profile}-{session_kind}"
+            elif profile:
+                owner = f"terminal_llm_setup:{profile}"
+            else:
+                owner = f"terminal_llm_setup:{session_kind}" if session_kind != "unknown" else "terminal_llm_setup"
+        elif exe_clean.startswith(tllm_bin_prefix):
+            owner = "terminal_llm_setup"
+        else:
+            owner = "external"
+
+        vram_mib: int | None = None
+        if vram_map is not None and pid in vram_map:
+            vram_mib = vram_map[pid]
+            gpu_bound = True
+        elif _cmdline_indicates_cpu_only(argv, proc_env):
+            vram_mib = 0
+            gpu_bound = False
+        elif any_nv_active:
+            if vram_map is None:
+                gpu_bound = True
+            elif age_s < 10.0:
+                # Recently spawned process may still be initializing CUDA before nvidia-smi lists it.
+                gpu_bound = True
+            else:
+                vram_mib = 0
+                gpu_bound = False
+        else:
+            vk_blocked = (
+                proc_env.get("VK_LOADER_DRIVERS_DISABLE") == "*"
+                or proc_env.get("GGML_VK_VISIBLE_DEVICES") == ""
+            )
+            if any_vk_capable and not vk_blocked and not any_nv_present:
+                gpu_bound = True
+            elif any_nv_present and age_s < 5.0:
+                gpu_bound = True
+            else:
+                vram_mib = 0
+                gpu_bound = False
+
+        results.append(
+            {
+                "pid": pid,
+                "name": exe_name,
+                "owner": owner,
+                "session_kind": session_kind,
+                "profile": profile,
+                "gpu_bound": gpu_bound,
+                "vram_mib": vram_mib,
+                "endpoint": _extract_endpoint_from_cmdline(argv) if exe_name == "llama-server" else None,
+                "exe": exe_clean,
+            }
+        )
+    return results
 
 
 def detect_pipewire_sources() -> dict[str, Any]:

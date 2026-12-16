@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Shared runtime library for terminal_llm_setup.
-# Provides XDG resolution, zero-fork active NVIDIA GPU discovery, shared Arch package sync,
-# profile loading & validation, multi-shard GGUF + mount checks, GPU/Vulkan/OpenMP/LLAMA_ARG
-# isolation, cgroup-aware 4-mode hybrid CPU topology discovery, override-aware llama.cpp
-# argument composition, VRAM process lifecycle, and FD-flushed chat logging.
+# Provides XDG resolution, zero-fork active/awake NVIDIA GPU discovery, zero-wake
+# dusky_model daemon coordination, shared Arch package sync, profile loading &
+# validation, multi-shard GGUF + mount checks, GPU/Vulkan/OpenMP/LLAMA_ARG
+# isolation, cgroup-aware 4-mode hybrid CPU topology discovery, override-aware
+# llama.cpp argument composition, VRAM process lifecycle, and FD-flushed chat logging.
 
 [[ -n "${_LLM_COMMON_SOURCED:-}" ]] && return 0
 readonly _LLM_COMMON_SOURCED=1
@@ -17,14 +18,18 @@ LLM_PROFILES_DIR="${LLM_PROFILES_DIR:-${LLM_ROOT_DIR}/profiles}"
 
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 XDG_DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+# shellcheck disable=SC2034
 XDG_STATE_HOME="${XDG_STATE_HOME:-${HOME}/.local/state}"
+# shellcheck disable=SC2034
 XDG_CACHE_HOME="${XDG_CACHE_HOME:-${HOME}/.cache}"
 
+# shellcheck disable=SC2034
 LLM_BIN_DIR="${LLM_BIN_DIR:-${XDG_BIN_HOME:-${HOME}/.local/bin}}"
 LLM_DATA_DIR="${LLM_DATA_DIR:-${XDG_DATA_HOME}/terminal_llm_setup}"
 LLM_RUNTIME_BIN_DIR="${LLM_RUNTIME_BIN_DIR:-${LLM_DATA_DIR}/bin}"
 # shellcheck disable=SC2034
 LLM_BUILD_INFO_FILE="${LLM_DATA_DIR}/build-info.env"
+# shellcheck disable=SC2034
 LLM_SRC_DIR="${LLM_SRC_DIR:-${LLM_DATA_DIR}/llama.cpp}"
 # shellcheck disable=SC2034
 LLM_REPO_URL="${LLM_REPO_URL:-https://github.com/ggml-org/llama.cpp.git}"
@@ -37,6 +42,14 @@ LLM_BENCH_BIN="${LLM_BENCH_BIN:-${LLM_RUNTIME_BIN_DIR}/llama-bench}"
 LLM_CHATS_DIR="${LLM_CHATS_DIR:-${LLM_DATA_DIR}/chats}"
 # shellcheck disable=SC2034
 LLM_BENCH_DIR="${LLM_BENCH_DIR:-${LLM_DATA_DIR}/benchmarks}"
+
+# Peer dusky_model runtime/config paths (read-only discovery; zero-wake safe)
+DUSKY_RUNTIME_DIR="${XDG_RUNTIME_DIR:+${XDG_RUNTIME_DIR}/dusky_model}"
+DUSKY_LOCK_FILE="${DUSKY_RUNTIME_DIR:+${DUSKY_RUNTIME_DIR}/daemon.lock}"
+DUSKY_CONTROL_SOCK="${DUSKY_RUNTIME_DIR:+${DUSKY_RUNTIME_DIR}/control.sock}"
+DUSKY_CONFIG_FILE="${DUSKY_MODEL_CONFIG:-${XDG_CONFIG_HOME}/dusky_model/config.toml}"
+DUSKY_SYSTEMD_SOCK="${XDG_CONFIG_HOME}/systemd/user/dusky_model.socket"
+DUSKY_LOCAL_BIN_DIR="${XDG_DATA_HOME}/dusky_model/bin"
 
 # ------------------------------------------------------------------------------
 # Logging Helpers
@@ -55,7 +68,7 @@ llm_die() {
 }
 
 # ------------------------------------------------------------------------------
-# Zero-Fork Active NVIDIA GPU Detection & Safe nvidia-smi Wrapper
+# Zero-Fork Active/Awake NVIDIA GPU Detection & Safe nvidia-smi Wrapper
 # ------------------------------------------------------------------------------
 has_active_nvidia_gpu() {
   if [[ -n "${CUDA_VISIBLE_DEVICES+x}" ]]; then
@@ -76,6 +89,55 @@ has_active_nvidia_gpu() {
     [[ -e "${dev}/vendor" ]] && return 0
   done
   return 1
+}
+
+# Returns 0 only if at least one bound, unmasked NVIDIA GPU is awake (not RTD3 suspended).
+# Keeps read-only commands (e.g. `llm status`) strictly zero-wake on D3cold laptops,
+# while leaving `has_active_nvidia_gpu()` true for actual launches and builds.
+has_awake_nvidia_gpu() {
+  has_active_nvidia_gpu || return 1
+
+  local had_nullglob=0
+  shopt -q nullglob && had_nullglob=1
+  shopt -s nullglob
+  local -a devs=(/sys/bus/pci/drivers/nvidia/*:*)
+  (( had_nullglob == 0 )) && shopt -u nullglob
+
+  local dev rt_status
+  for dev in "${devs[@]}"; do
+    [[ -e "${dev}/vendor" ]] || continue
+    if [[ -r "${dev}/power/runtime_status" ]]; then
+      rt_status=""
+      read -r rt_status 2>/dev/null < "${dev}/power/runtime_status" || rt_status=""
+      if [[ "$rt_status" != "suspended" ]]; then
+        return 0
+      fi
+    else
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Zero-fork passive PCI runtime_status listing for bound NVIDIA devices.
+nvidia_gpu_runtime_states() {
+  local had_nullglob=0
+  shopt -q nullglob && had_nullglob=1
+  shopt -s nullglob
+  local -a devs=(/sys/bus/pci/drivers/nvidia/*:*)
+  (( had_nullglob == 0 )) && shopt -u nullglob
+
+  local dev pci_full pci_short rt_status
+  for dev in "${devs[@]}"; do
+    [[ -e "${dev}/vendor" ]] || continue
+    pci_full="${dev##*/}"
+    pci_short="${pci_full#0000:}"
+    rt_status="unknown"
+    if [[ -r "${dev}/power/runtime_status" ]]; then
+      read -r rt_status 2>/dev/null < "${dev}/power/runtime_status" || rt_status="unknown"
+    fi
+    printf '%s %s\n' "$pci_short" "$rt_status"
+  done
 }
 
 query_nvidia_gpu_csv() {
@@ -121,7 +183,7 @@ ensure_arch_packages() {
 
   if (( check_rc != 0 )); then
     if [[ -z "$check_out" ]]; then
-      local check_err
+      local check_err=""
       check_err="$(pacman -T "${required_pkgs[@]}" 2>&1 >/dev/null || true)"
       llm_die "pacman -T failed (exit ${check_rc})${check_err:+: ${check_err}}"
     fi
@@ -329,7 +391,7 @@ load_profile() {
 _diagnose_unreadable_path() {
   local path="$1"
   local label="$2"
-  local canonical_path
+  local canonical_path=""
   canonical_path="$(readlink -m -- "$path" 2>/dev/null || printf '%s' "$path")"
 
   if command -v findmnt >/dev/null 2>&1; then
@@ -388,7 +450,7 @@ _verify_single_gguf() {
     return 1
   fi
 
-  local magic
+  local magic=""
   magic="$(LC_ALL=C od -An -tx1 -N4 -- "$path" 2>/dev/null || true)"
   magic="${magic//[[:space:]]/}"
   if [[ "$magic" != "47475546" ]]; then
@@ -838,6 +900,220 @@ build_llama_args() {
   esac
 }
 
+# Returns 0 if the effective llama.cpp launch arguments will allocate NVIDIA GPU VRAM.
+args_use_gpu() {
+  has_active_nvidia_gpu || return 1
+
+  local effective_ngl="" effective_dev=""
+  local expect="" arg
+  for arg in "$@"; do
+    if [[ -n "$expect" ]]; then
+      case "$expect" in
+        ngl)  effective_ngl="$arg" ;;
+        dev)  effective_dev="$arg" ;;
+        skip) ;;
+      esac
+      expect=""
+      continue
+    fi
+
+    [[ "$arg" == "--" ]] && break
+
+    case "$arg" in
+      -ngl|--n-gpu-layers)
+        expect="ngl"
+        ;;
+      -ngl=*)
+        effective_ngl="${arg#-ngl=}"
+        ;;
+      --n-gpu-layers=*)
+        effective_ngl="${arg#--n-gpu-layers=}"
+        ;;
+      -dev|--device)
+        expect="dev"
+        ;;
+      -dev=*)
+        effective_dev="${arg#-dev=}"
+        ;;
+      --device=*)
+        effective_dev="${arg#--device=}"
+        ;;
+      -p|--prompt|-sys|--system-prompt|-f|--file|-m|--model|--lora|--alias|--host|--port)
+        expect="skip"
+        ;;
+    esac
+  done
+
+  if [[ "$effective_ngl" == "0" || "${effective_dev,,}" == "none" ]]; then
+    return 1
+  fi
+  return 0
+}
+
+# ------------------------------------------------------------------------------
+# Zero-Wake dusky_model Companion Discovery & Coordinated VRAM Handoff
+# ------------------------------------------------------------------------------
+DUSKY_LIVE=0
+DUSKY_DAEMON_PID=""
+DUSKY_STATE=""
+# shellcheck disable=SC2034
+DUSKY_LISTEN_MODE=""
+DUSKY_LLAMA_RUNNING="0"
+DUSKY_LLAMA_PID=""
+DUSKY_LLAMA_BACKEND=""
+# shellcheck disable=SC2034
+DUSKY_LLAMA_ACCEL=""
+# shellcheck disable=SC2034
+DUSKY_LLAMA_URL=""
+# shellcheck disable=SC2034
+DUSKY_LLAMA_IDLE_REM=""
+# shellcheck disable=SC2034
+DUSKY_LLAMA_MODEL=""
+# shellcheck disable=SC2034
+DUSKY_STT_SOCK_PRESENT="0"
+# shellcheck disable=SC2034
+DUSKY_PHONON_SOCK_PRESENT="0"
+
+# shellcheck disable=SC2034
+_reset_dusky_status_vars() {
+  DUSKY_LIVE=0
+  DUSKY_DAEMON_PID=""
+  DUSKY_STATE=""
+  DUSKY_LISTEN_MODE=""
+  DUSKY_LLAMA_RUNNING="0"
+  DUSKY_LLAMA_PID=""
+  DUSKY_LLAMA_BACKEND=""
+  DUSKY_LLAMA_ACCEL=""
+  DUSKY_LLAMA_URL=""
+  DUSKY_LLAMA_IDLE_REM=""
+  DUSKY_LLAMA_MODEL=""
+  DUSKY_STT_SOCK_PRESENT="0"
+  DUSKY_PHONON_SOCK_PRESENT="0"
+  if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    [[ -S "${XDG_RUNTIME_DIR}/dusky_stt/control.sock" ]] && DUSKY_STT_SOCK_PRESENT="1"
+    [[ -S "${XDG_RUNTIME_DIR}/dusky_phonon/control.sock" ]] && DUSKY_PHONON_SOCK_PRESENT="1"
+  fi
+}
+
+dusky_model_is_installed() {
+  [[ -r "$DUSKY_CONFIG_FILE" || -r "$DUSKY_SYSTEMD_SOCK" \
+     || ( -n "$DUSKY_CONTROL_SOCK" && -S "$DUSKY_CONTROL_SOCK" ) ]] \
+    || command -v dusky_model >/dev/null 2>&1
+}
+
+# Zero-fork fast-path when daemon.lock/control.sock do not exist; uses kernel
+# F_OFD_GETLK before ever touching control.sock so idle daemons are never woken.
+probe_dusky_model_status() {
+  _reset_dusky_status_vars
+
+  if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -r "$DUSKY_LOCK_FILE" || ! -S "$DUSKY_CONTROL_SOCK" ]]; then
+    return 1
+  fi
+  command -v python3 >/dev/null 2>&1 || return 1
+
+  local probe_out=""
+  if ! probe_out="$(
+    python3 - "$DUSKY_LOCK_FILE" "$DUSKY_CONTROL_SOCK" <<'PYEOF'
+import fcntl
+import json
+import os
+import socket
+import struct
+import sys
+
+lock_path, sock_path = sys.argv[1], sys.argv[2]
+FLOCK_FMT = "hhqqi0q"
+
+try:
+    fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+except OSError:
+    sys.exit(1)
+
+try:
+    query = struct.pack(FLOCK_FMT, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+    res = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, query)
+    l_type, _, _, _, _ = struct.unpack(FLOCK_FMT, res)
+    if l_type == fcntl.F_UNLCK:
+        sys.exit(1)
+    try:
+        raw_pid = os.pread(fd, 32, 0).decode("ascii", errors="replace").strip()
+        daemon_pid = raw_pid if raw_pid.isdigit() else ""
+    except OSError:
+        daemon_pid = ""
+except OSError:
+    sys.exit(1)
+finally:
+    os.close(fd)
+
+def clean(val):
+    if val is None:
+        return ""
+    return str(val).replace("|", " ").replace("\n", " ").replace("\r", " ").strip()
+
+state = "unresponsive"
+listen_mode = ""
+llama_running = "0"
+llama_pid = ""
+llama_backend = ""
+llama_accel = ""
+llama_url = ""
+llama_idle = ""
+llama_model = ""
+
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as s:
+        s.settimeout(1.5)
+        s.connect(sock_path)
+        s.sendall(b'{"cmd":"status"}\n')
+        buf = bytearray()
+        while len(buf) < 65536:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+    line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+    data = json.loads(line) if line else {}
+    if isinstance(data, dict):
+        if isinstance(data.get("pid"), int):
+            daemon_pid = str(data["pid"])
+        state = clean(data.get("state") or "unknown")
+        listen_mode = clean(data.get("listen_mode") or "")
+        llama = data.get("llama") if isinstance(data.get("llama"), dict) else {}
+        llama_running = "1" if llama.get("running") else "0"
+        if isinstance(llama.get("pid"), int):
+            llama_pid = str(llama["pid"])
+        llama_backend = clean(llama.get("resolved_backend") or llama.get("configured_backend") or "")
+        llama_accel = clean(llama.get("accelerator") or "")
+        llama_url = clean(llama.get("url") or "")
+        if llama.get("idle_remaining_s") is not None:
+            llama_idle = clean(llama.get("idle_remaining_s"))
+        llama_model = clean(llama.get("model_path") or "")
+except (OSError, ValueError):
+    pass
+
+print("|".join([
+    daemon_pid, state, listen_mode, llama_running, llama_pid,
+    llama_backend, llama_accel, llama_url, llama_idle, llama_model, "END"
+]))
+PYEOF
+  )"; then
+    return 1
+  fi
+
+  local _end_marker=""
+  # shellcheck disable=SC2034
+  IFS='|' read -r \
+    DUSKY_DAEMON_PID DUSKY_STATE DUSKY_LISTEN_MODE DUSKY_LLAMA_RUNNING DUSKY_LLAMA_PID \
+    DUSKY_LLAMA_BACKEND DUSKY_LLAMA_ACCEL DUSKY_LLAMA_URL DUSKY_LLAMA_IDLE_REM \
+    DUSKY_LLAMA_MODEL _end_marker <<< "$probe_out"
+
+  [[ "$_end_marker" == "END" ]] || return 1
+  DUSKY_LIVE=1
+  return 0
+}
+
 # ------------------------------------------------------------------------------
 # Fast /proc/<pid>/comm + (deleted)-Aware /proc/<pid>/exe VRAM Instance Lifecycle
 # ------------------------------------------------------------------------------
@@ -848,6 +1124,89 @@ _pid_is_alive_non_zombie() {
   local after_comm="${stat_line##*) }"
   local state="${after_comm%% *}"
   [[ -n "$state" && "$state" != "Z" && "$state" != "X" && "$state" != "x" ]]
+}
+
+_pid_ppid() {
+  local _pp_pid="$1"
+  local -n _pp_out="$2"
+  _pp_out=""
+  local _pp_stat=""
+  read -r _pp_stat 2>/dev/null < "/proc/${_pp_pid}/stat" || return 1
+  local _pp_after="${_pp_stat##*) }"
+  read -r _ _pp_out _ <<< "$_pp_after"
+  [[ "$_pp_out" =~ ^[0-9]+$ ]]
+}
+
+_read_proc_llm_env() {
+  local _pe_pid="$1"
+  local -n _pe_owner="$2"
+  local -n _pe_kind="$3"
+  local -n _pe_profile="$4"
+  _pe_owner=""
+  _pe_kind=""
+  _pe_profile=""
+
+  [[ -r "/proc/${_pe_pid}/environ" ]] || return 1
+
+  local _pe_kv=""
+  while IFS= read -r -d '' _pe_kv || [[ -n "$_pe_kv" ]]; do
+    case "$_pe_kv" in
+      LLM_OWNER=*)        _pe_owner="${_pe_kv#LLM_OWNER=}" ;;
+      LLM_SESSION_KIND=*) _pe_kind="${_pe_kv#LLM_SESSION_KIND=}" ;;
+      LLM_PROFILE=*)      _pe_profile="${_pe_kv#LLM_PROFILE=}" ;;
+    esac
+  done < "/proc/${_pe_pid}/environ" 2>/dev/null || true
+}
+
+is_dusky_managed_pid() {
+  local pid="$1"
+  (( DUSKY_LIVE == 1 )) || return 1
+
+  if [[ -n "$DUSKY_LLAMA_PID" && "$pid" == "$DUSKY_LLAMA_PID" ]]; then
+    return 0
+  fi
+  if [[ -n "$DUSKY_DAEMON_PID" ]]; then
+    local ppid=""
+    if _pid_ppid "$pid" ppid && [[ "$ppid" == "$DUSKY_DAEMON_PID" ]]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+describe_llama_pid_owner() {
+  local _do_pid="$1"
+  local _do_exe="$2"
+  local -n _do_out="$3"
+
+  if is_dusky_managed_pid "$_do_pid"; then
+    _do_out="dusky_model"
+    return 0
+  fi
+
+  local _do_owner="" _do_kind="" _do_profile=""
+  _read_proc_llm_env "$_do_pid" _do_owner _do_kind _do_profile || true
+  if [[ "$_do_owner" == "terminal_llm_setup" ]]; then
+    if [[ -n "$_do_profile" && -n "$_do_kind" ]]; then
+      _do_out="terminal_llm_setup:${_do_profile}-${_do_kind}"
+    elif [[ -n "$_do_profile" ]]; then
+      _do_out="terminal_llm_setup:${_do_profile}"
+    elif [[ -n "$_do_kind" ]]; then
+      _do_out="terminal_llm_setup:${_do_kind}"
+    else
+      _do_out="terminal_llm_setup"
+    fi
+    return 0
+  fi
+
+  local _do_clean_exe="${_do_exe% (deleted)}"
+  if [[ "$_do_clean_exe" == "${LLM_RUNTIME_BIN_DIR}/"* ]]; then
+    _do_out="terminal_llm_setup"
+  elif [[ "$_do_clean_exe" == "${DUSKY_LOCAL_BIN_DIR}/"* ]]; then
+    _do_out="dusky_model"
+  else
+    _do_out="external"
+  fi
 }
 
 find_running_llama_pids() {
@@ -892,17 +1251,8 @@ find_running_llama_pids() {
   (( _fp_had_nullglob == 0 )) && shopt -u nullglob
 }
 
-stop_existing_instances() {
-  if [[ "${LLM_KEEP_EXISTING:-0}" == "1" ]]; then
-    return 0
-  fi
-
-  local -a pids=()
-  if (( $# > 0 )); then
-    pids=("$@")
-  else
-    find_running_llama_pids pids
-  fi
+_terminate_pids() {
+  local -a pids=("$@")
   (( ${#pids[@]} > 0 )) || return 0
 
   kill -TERM "${pids[@]}" 2>/dev/null || true
@@ -917,7 +1267,6 @@ stop_existing_instances() {
       fi
     done
     if (( ${#alive[@]} == 0 )); then
-      has_active_nvidia_gpu && sleep 0.15
       return 0
     fi
     sleep 0.1
@@ -940,10 +1289,220 @@ stop_existing_instances() {
     llm_warn "Process(es) still alive after SIGKILL: ${still_alive[*]}"
     return 1
   fi
-
-  # Allow NVIDIA kernel driver to finish releasing 4 GiB VRAM pages.
-  has_active_nvidia_gpu && sleep 0.15
   return 0
+}
+
+unload_dusky_model_for_handoff() {
+  local -a dusky_llama_pids=("$@")
+  if [[ -n "$DUSKY_LLAMA_PID" && "$DUSKY_LLAMA_PID" =~ ^[0-9]+$ ]]; then
+    local found=0 p
+    for p in "${dusky_llama_pids[@]}"; do
+      if [[ "$p" == "$DUSKY_LLAMA_PID" ]]; then
+        found=1
+        break
+      fi
+    done
+    (( found == 0 )) && dusky_llama_pids+=("$DUSKY_LLAMA_PID")
+  fi
+
+  if [[ "$DUSKY_STATE" == "active" || "$DUSKY_STATE" == "paused" ]]; then
+    llm_log "Coordinating clean handoff with active dusky_model voice session (daemon PID ${DUSKY_DAEMON_PID:-?}, state=${DUSKY_STATE})..."
+  else
+    llm_log "Coordinating VRAM handoff with dusky_model (daemon PID ${DUSKY_DAEMON_PID:-?}, state=${DUSKY_STATE:-unknown})..."
+  fi
+
+  local rpc_ok=0
+  if [[ -r "$DUSKY_LOCK_FILE" && -S "$DUSKY_CONTROL_SOCK" ]] && command -v python3 >/dev/null 2>&1; then
+    if python3 - "$DUSKY_LOCK_FILE" "$DUSKY_CONTROL_SOCK" <<'PYEOF'
+import fcntl
+import json
+import os
+import socket
+import struct
+import sys
+
+lock_path, sock_path = sys.argv[1], sys.argv[2]
+FLOCK_FMT = "hhqqi0q"
+
+# Re-verify F_OFD_GETLK before touching control.sock so an already-exited daemon is never woken.
+try:
+    fd = os.open(lock_path, os.O_RDONLY | os.O_CLOEXEC)
+except OSError:
+    sys.exit(0)
+try:
+    query = struct.pack(FLOCK_FMT, fcntl.F_RDLCK, os.SEEK_SET, 0, 0, 0)
+    res = fcntl.fcntl(fd, fcntl.F_OFD_GETLK, query)
+    l_type, _, _, _, _ = struct.unpack(FLOCK_FMT, res)
+    if l_type == fcntl.F_UNLCK:
+        sys.exit(0)
+finally:
+    os.close(fd)
+
+try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC) as s:
+        s.settimeout(35.0)
+        s.connect(sock_path)
+        s.sendall(b'{"cmd":"unload","all":true}\n')
+        buf = bytearray()
+        while len(buf) < 65536:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"\n" in chunk:
+                break
+    line = buf.split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+    if line:
+        data = json.loads(line)
+        if isinstance(data, dict) and data.get("ok") is False:
+            sys.exit(1)
+except (OSError, ValueError):
+    sys.exit(1)
+PYEOF
+    then
+      rpc_ok=1
+    else
+      llm_warn "dusky_model unload RPC failed or timed out; verifying process release..."
+    fi
+  fi
+
+  # Wait up to 5s for dusky_model's llama-server and daemon process to exit cleanly.
+  local i p
+  local -a wait_pids=("${dusky_llama_pids[@]}")
+  if [[ -n "$DUSKY_DAEMON_PID" && "$DUSKY_DAEMON_PID" =~ ^[0-9]+$ ]]; then
+    wait_pids+=("$DUSKY_DAEMON_PID")
+  fi
+
+  if (( ${#wait_pids[@]} > 0 )); then
+    local any_alive=0
+    for ((i = 0; i < 50; i++)); do
+      any_alive=0
+      for p in "${wait_pids[@]}"; do
+        if _pid_is_alive_non_zombie "$p"; then
+          any_alive=1
+          break
+        fi
+      done
+      (( any_alive == 0 )) && break
+      sleep 0.1
+    done
+  fi
+
+  # Hung-daemon fallback: only terminate dusky_model's llama-server PID(s) directly if still alive.
+  local -a stubborn_llama=()
+  for p in "${dusky_llama_pids[@]}"; do
+    if _pid_is_alive_non_zombie "$p"; then
+      stubborn_llama+=("$p")
+    fi
+  done
+
+  if (( ${#stubborn_llama[@]} > 0 )); then
+    llm_warn "dusky_model did not release llama-server PID(s) cleanly (${stubborn_llama[*]}); falling back to direct termination."
+    _terminate_pids "${stubborn_llama[@]}" || return 1
+  elif (( rpc_ok == 0 )) && [[ -n "$DUSKY_DAEMON_PID" && "$DUSKY_DAEMON_PID" =~ ^[0-9]+$ ]] && _pid_is_alive_non_zombie "$DUSKY_DAEMON_PID"; then
+    llm_warn "dusky_model daemon PID ${DUSKY_DAEMON_PID} remained alive after unload RPC failure."
+    return 1
+  fi
+
+  return 0
+}
+
+stop_existing_instances() {
+  if [[ "${LLM_KEEP_EXISTING:-0}" == "1" ]]; then
+    return 0
+  fi
+
+  local gpu_needed=1
+  local touch_dusky=1
+  local force_dusky=0
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --gpu-needed)
+        (( $# >= 2 )) || llm_die "stop_existing_instances: --gpu-needed requires 0 or 1."
+        gpu_needed="$2"
+        shift 2
+        ;;
+      --no-dusky)
+        touch_dusky=0
+        shift
+        ;;
+      --all)
+        touch_dusky=1
+        force_dusky=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+
+  # Explicit PID list mode (used by targeted `llm stop`).
+  if (( $# > 0 )); then
+    _terminate_pids "$@" || return 1
+    has_awake_nvidia_gpu && sleep 0.15
+    return 0
+  fi
+
+  probe_dusky_model_status || true
+
+  local -a all_pids=()
+  find_running_llama_pids all_pids
+
+  local -a own_pids=()
+  local -a dusky_pids=()
+  local pid
+  for pid in "${all_pids[@]}"; do
+    if is_dusky_managed_pid "$pid"; then
+      dusky_pids+=("$pid")
+    else
+      own_pids+=("$pid")
+    fi
+  done
+
+  local need_dusky_unload=0
+  if (( DUSKY_LIVE == 1 && touch_dusky == 1 )); then
+    if (( force_dusky == 1 )); then
+      need_dusky_unload=1
+    elif (( gpu_needed == 1 )); then
+      if [[ "$DUSKY_STATE" == "active" || "$DUSKY_STATE" == "paused" || "$DUSKY_STATE" == "unresponsive" ]]; then
+        need_dusky_unload=1
+      elif [[ "$DUSKY_LLAMA_RUNNING" == "1" && "$DUSKY_LLAMA_BACKEND" != "cpu" ]]; then
+        need_dusky_unload=1
+      elif [[ "$DUSKY_STATE" == "idle" && "$DUSKY_LLAMA_BACKEND" != "cpu" ]] && has_awake_nvidia_gpu; then
+        need_dusky_unload=1
+      fi
+    fi
+  fi
+
+  local stopped_any=0
+  local rc=0
+
+  if (( need_dusky_unload == 1 )); then
+    stopped_any=1
+    if ! unload_dusky_model_for_handoff "${dusky_pids[@]}"; then
+      rc=1
+    fi
+  fi
+
+  if (( ${#own_pids[@]} > 0 )); then
+    stopped_any=1
+    if ! _terminate_pids "${own_pids[@]}"; then
+      rc=1
+    fi
+  fi
+
+  if (( stopped_any == 1 )) && has_awake_nvidia_gpu; then
+    # Allow NVIDIA kernel driver to finish releasing 4 GiB VRAM pages.
+    sleep 0.15
+  fi
+
+  return "$rc"
 }
 
 # ------------------------------------------------------------------------------
@@ -1044,7 +1603,7 @@ run_chat_with_logging() {
     trap _finish_chat_log EXIT
     trap ':' INT TERM
 
-    local cmd_str
+    local cmd_str=""
     printf -v cmd_str '%q ' "$bin" "$@"
 
     local rc=0

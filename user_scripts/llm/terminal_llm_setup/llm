@@ -17,7 +17,7 @@ Usage:
   llm bench <profile> [--sweep|--live] [--reps N] [--pp LIST] [--tg LIST] [-- <server args>]
   llm list
   llm status
-  llm stop
+  llm stop [--all]
   llm setup [--backend auto|cuda|cpu] [--force] [--offline] [--upgrade-deps] [--links-only]
   llm opencode [--version VER] [--skip-install] [--config-only] [--reset-state]
 
@@ -26,7 +26,7 @@ Shortcut symlinks in ~/.local/bin (created by setup.sh):
   <profile>-server -> llm server <profile>
 
 Environment:
-  LLM_KEEP_EXISTING=1   Do not terminate running llama.cpp processes before launch.
+  LLM_KEEP_EXISTING=1   Do not terminate running llama.cpp or dusky_model processes before launch.
   LLM_BACKEND=<mode>    Build backend selection (auto|cuda|cpu) for setup/build.
   LLM_MODELS_DIR=<dir>  Base directory for profile GGUF models.
   LLM_<FIELD>=<val>     Override any profile knob at runtime (e.g., LLM_CTX, LLM_OT, LLM_PORT).
@@ -95,7 +95,14 @@ cmd_chat() {
   verify_gguf_file "$PROFILE_MODEL" "Base model"
   init_runtime_env
   build_llama_args chat "${user_args[@]}"
-  stop_existing_instances
+
+  local gpu_needed=0
+  args_use_gpu "${LLM_ARGS[@]}" "${LLM_PASS_ARGS[@]}" && gpu_needed=1
+  stop_existing_instances --gpu-needed "$gpu_needed"
+
+  export LLM_OWNER="terminal_llm_setup"
+  export LLM_SESSION_KIND="chat"
+  export LLM_PROFILE="$PROFILE_ID"
 
   run_chat_with_logging "$PROFILE_ID" "$save_mode" "$LLM_CLI_BIN" "${LLM_ARGS[@]}" "${LLM_PASS_ARGS[@]}"
 }
@@ -127,7 +134,14 @@ cmd_server() {
   verify_gguf_file "$PROFILE_MODEL" "Base model"
   init_runtime_env
   build_llama_args server "$@"
-  stop_existing_instances
+
+  local gpu_needed=0
+  args_use_gpu "${LLM_ARGS[@]}" "${LLM_PASS_ARGS[@]}" && gpu_needed=1
+  stop_existing_instances --gpu-needed "$gpu_needed"
+
+  export LLM_OWNER="terminal_llm_setup"
+  export LLM_SESSION_KIND="server"
+  export LLM_PROFILE="$PROFILE_ID"
 
   exec "$LLM_SERVER_BIN" "${LLM_ARGS[@]}" "${LLM_PASS_ARGS[@]}"
 }
@@ -176,7 +190,7 @@ cmd_status() {
   printf '=== Unified llama.cpp Toolset ===\n'
   local backend="unknown" commit="unknown" build_meta=""
   if [[ -r "$LLM_BUILD_INFO_FILE" ]]; then
-    local info_line build_date cuda_archs
+    local info_line="" build_date="" cuda_archs=""
     info_line="$(
       LLM_BUILD_BACKEND="" LLM_BUILD_COMMIT="" LLM_BUILD_DATE="" LLM_BUILD_CUDA_ARCHS=""
       # shellcheck disable=SC1090
@@ -210,27 +224,89 @@ cmd_status() {
   done
 
   printf '\n=== GPU / VRAM ===\n'
+  local gpu_awake=0
   if has_active_nvidia_gpu; then
-    local gpu_csv="" line=""
-    if gpu_csv="$(query_nvidia_gpu_csv "name,compute_cap,memory.used,memory.total,driver_version")"; then
-      while IFS= read -r line; do
-        printf '  %s\n' "$line"
-      done <<< "$gpu_csv"
+    if has_awake_nvidia_gpu; then
+      gpu_awake=1
+      local gpu_csv="" line=""
+      if gpu_csv="$(query_nvidia_gpu_csv "name,compute_cap,memory.used,memory.total,driver_version")"; then
+        while IFS= read -r line; do
+          printf '  %s\n' "$line"
+        done <<< "$gpu_csv"
+      else
+        echo "  NVIDIA GPU active, but nvidia-smi is unavailable or returned an error"
+      fi
     else
-      echo "  NVIDIA GPU bound, but nvidia-smi is unavailable or returned an error"
+      local pci_id="" rt_state=""
+      while read -r pci_id rt_state; do
+        [[ -n "$pci_id" ]] || continue
+        printf '  NVIDIA [%s] : %s (D3cold — nvidia-smi skipped)\n' "$pci_id" "$rt_state"
+      done < <(nvidia_gpu_runtime_states)
     fi
   else
     echo "  none active (dGPU disabled, masked via CUDA_VISIBLE_DEVICES, or CPU-only host)"
   fi
 
+  # Zero-wake companion visibility (omitted cleanly when dusky_model is not installed).
+  probe_dusky_model_status || true
+  if (( DUSKY_LIVE == 1 )) || dusky_model_is_installed; then
+    printf '\n=== dusky_model Companion ===\n'
+    if (( DUSKY_LIVE == 1 )); then
+      printf '  Daemon     : running (PID %s, state=%s%s)\n' \
+        "${DUSKY_DAEMON_PID:-?}" "${DUSKY_STATE:-unknown}" \
+        "${DUSKY_LISTEN_MODE:+, mode=${DUSKY_LISTEN_MODE}}"
+      if [[ "$DUSKY_LLAMA_RUNNING" == "1" ]]; then
+        local d_model_base=""
+        [[ -n "$DUSKY_LLAMA_MODEL" ]] && d_model_base="${DUSKY_LLAMA_MODEL##*/}"
+        printf '  llama-srv  : running (PID %s, %s/%s%s%s%s)\n' \
+          "${DUSKY_LLAMA_PID:-?}" \
+          "${DUSKY_LLAMA_BACKEND:-unknown}" \
+          "${DUSKY_LLAMA_ACCEL:-unknown}" \
+          "${DUSKY_LLAMA_URL:+, ${DUSKY_LLAMA_URL}}" \
+          "${DUSKY_LLAMA_IDLE_REM:+, idle_rem=${DUSKY_LLAMA_IDLE_REM}s}" \
+          "${d_model_base:+, model=${d_model_base}}"
+      else
+        printf '  llama-srv  : stopped (configured=%s/%s)\n' \
+          "${DUSKY_LLAMA_BACKEND:-unknown}" "${DUSKY_LLAMA_ACCEL:-unknown}"
+      fi
+      printf '  Peer socks : dusky_stt=%s, dusky_phonon=%s\n' \
+        "$([[ "$DUSKY_STT_SOCK_PRESENT" == "1" ]] && echo "present" || echo "absent")" \
+        "$([[ "$DUSKY_PHONON_SOCK_PRESENT" == "1" ]] && echo "present" || echo "absent")"
+    else
+      if [[ -n "$DUSKY_CONTROL_SOCK" && -S "$DUSKY_CONTROL_SOCK" ]]; then
+        echo "  Daemon     : idle / stopped (socket armed; zero-wake probe)"
+      else
+        echo "  Daemon     : idle / stopped (zero-wake probe)"
+      fi
+    fi
+  fi
+
+  local -A pid_vram=()
+  if (( gpu_awake == 1 )) && command -v nvidia-smi >/dev/null 2>&1; then
+    local app_pid="" app_mem=""
+    while IFS=',' read -r app_pid app_mem; do
+      app_pid="${app_pid//[[:space:]]/}"
+      app_mem="${app_mem//[[:space:]]/}"
+      if [[ "$app_pid" =~ ^[0-9]+$ && "$app_mem" =~ ^[0-9]+$ ]]; then
+        pid_vram["$app_pid"]="$app_mem"
+      fi
+    done < <(nvidia-smi --query-compute-apps=pid,used_gpu_memory --format=csv,noheader,nounits 2>/dev/null || true)
+  fi
+
   printf '\n=== Active llama.cpp Processes ===\n'
   local -a pids=()
   find_running_llama_pids pids
-  local shown=0 pid exe cmdline
+  local shown=0 pid exe cmdline owner="" vram_tag=""
   for pid in "${pids[@]}"; do
     exe="$(readlink -- "/proc/${pid}/exe" 2>/dev/null)" || continue
     cmdline="$(tr '\0' ' ' 2>/dev/null < "/proc/${pid}/cmdline" || true)"
-    printf '  PID %-7s : %s\n              %s\n' "$pid" "$exe" "${cmdline:0:120}"
+    describe_llama_pid_owner "$pid" "$exe" owner
+    vram_tag=""
+    if [[ -n "${pid_vram[$pid]+x}" ]]; then
+      vram_tag=" (${pid_vram[$pid]} MiB VRAM)"
+    fi
+    printf '  PID %-7s [%s]%s : %s\n              %s\n' \
+      "$pid" "$owner" "$vram_tag" "$exe" "${cmdline:0:120}"
     shown=1
   done
   if (( shown == 0 )); then
@@ -239,16 +315,59 @@ cmd_status() {
 }
 
 cmd_stop() {
+  local stop_all=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --all) stop_all=1; shift ;;
+      -h|--help) _llm_usage; return 0 ;;
+      *) llm_die "Unknown stop option: $1 (usage: llm stop [--all])" ;;
+    esac
+  done
+
+  probe_dusky_model_status || true
+
   local -a pids=()
   find_running_llama_pids pids
-  if (( ${#pids[@]} == 0 )); then
-    llm_log "No running llama.cpp processes found."
+
+  if (( stop_all == 1 )); then
+    if (( ${#pids[@]} == 0 && DUSKY_LIVE == 0 )); then
+      llm_log "No running llama.cpp or dusky_model processes found."
+      return 0
+    fi
+    if (( ${#pids[@]} > 0 )); then
+      llm_log "Stopping all llama.cpp PID(s): ${pids[*]}"
+    fi
+    if LLM_KEEP_EXISTING=0 stop_existing_instances --all; then
+      llm_log "Stopped."
+    else
+      llm_die "Failed to stop one or more processes."
+    fi
     return 0
   fi
 
-  llm_log "Stopping llama.cpp PID(s): ${pids[*]}"
-  if LLM_KEEP_EXISTING=0 stop_existing_instances "${pids[@]}"; then
+  local -a own_pids=()
+  local pid
+  for pid in "${pids[@]}"; do
+    if ! is_dusky_managed_pid "$pid"; then
+      own_pids+=("$pid")
+    fi
+  done
+
+  if (( ${#own_pids[@]} == 0 )); then
+    if (( DUSKY_LIVE == 1 )); then
+      llm_log "No terminal_llm_setup processes found (dusky_model PID ${DUSKY_DAEMON_PID:-?} is running; use 'dusky_model unload --all' or 'llm stop --all' to stop it)."
+    else
+      llm_log "No running llama.cpp processes found."
+    fi
+    return 0
+  fi
+
+  llm_log "Stopping terminal_llm_setup llama.cpp PID(s): ${own_pids[*]}"
+  if LLM_KEEP_EXISTING=0 stop_existing_instances --no-dusky "${own_pids[@]}"; then
     llm_log "Stopped."
+    if (( DUSKY_LIVE == 1 )); then
+      llm_log "Note: dusky_model (PID ${DUSKY_DAEMON_PID:-?}) was left running; use 'dusky_model unload --all' or 'llm stop --all' to unload it."
+    fi
   else
     llm_die "Failed to stop one or more llama.cpp processes."
   fi

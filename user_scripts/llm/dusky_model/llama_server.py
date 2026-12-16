@@ -2,9 +2,11 @@
 """Lifecycle supervisor for hardware-tuned llama-server subprocesses.
 
 Builds host-specific launch arguments (VRAM-aware --fit, zero-wake CPU/GPU/Vulkan ICD isolation,
-P-core/physical-core affinity masks, flash attention, KV cache quantization, offline/no-webui,
-clean reasoning control), polls /health without holding state locks, enforces PR_SET_PDEATHSIG
-via a daemon-lifetime spawner thread, and supports idle VRAM eviction for dGPU D3 sleep etiquette.
+ambient LLAMA_ARG_*/OMP/LD_LIBRARY_PATH sanitization, P-core/physical-core affinity masks,
+flash attention, KV cache quantization, offline/no-webui, clean reasoning control), resolves
+external GPU VRAM conflicts cleanly, polls /health without holding state locks, enforces
+PR_SET_PDEATHSIG via a daemon-lifetime spawner thread, and supports idle VRAM eviction for
+dGPU D3 sleep etiquette.
 """
 
 from __future__ import annotations
@@ -14,10 +16,12 @@ import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from queue import Queue
@@ -27,16 +31,19 @@ from config import (
     DuskyConfig,
     detect_cpu_topology,
     detect_gpus,
+    discover_external_llama_processes,
     gpu_runtime_status,
     llama_log_path,
-    llama_server_bin,
+    proc_is_alive_non_zombie,
     resolve_llama_backend,
+    resolve_llama_server_binary,
     verify_gguf_file,
 )
 
 logger = logging.getLogger("dusky_model.llama")
 
 _MAX_LOG_BYTES = 2 * 1024 * 1024
+_ORIGIN_BINARY_SOURCES = frozenset({"shared_terminal_llm_setup", "local", "local_specialized"})
 
 
 class LlamaServerError(RuntimeError):
@@ -53,6 +60,8 @@ class LlamaLaunchPlan:
     accelerator: str
     gpu_pci_id: str | None
     model_path: str
+    binary_path: str
+    binary_source: str
     reason: str
     fingerprint: tuple[Any, ...]
 
@@ -83,9 +92,48 @@ def _tail_log_excerpt(path: Path, max_lines: int = 12) -> str:
     return "\n".join(lines[-max_lines:])
 
 
+def _format_external_conflict(proc: dict[str, Any]) -> str:
+    vram = f"{proc['vram_mib']} MiB VRAM" if isinstance(proc.get("vram_mib"), int) and proc["vram_mib"] > 0 else "GPU VRAM"
+    ep = f" on {proc['endpoint']}" if proc.get("endpoint") else ""
+    return f"PID {proc['pid']} [{proc['owner']}] ({proc['name']}{ep}, {vram})"
+
+
+def _terminate_external_pid(pid: int, *, grace_s: float = 4.5) -> bool:
+    if not proc_is_alive_non_zombie(pid):
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + grace_s
+    while time.monotonic() < deadline:
+        if not proc_is_alive_non_zombie(pid):
+            return True
+        time.sleep(0.1)
+
+    logger.warning("External llama-server pid=%d ignored SIGTERM; sending SIGKILL", pid)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+
+    kill_deadline = time.monotonic() + 1.5
+    while time.monotonic() < kill_deadline:
+        if not proc_is_alive_non_zombie(pid):
+            return True
+        time.sleep(0.1)
+    return not proc_is_alive_non_zombie(pid)
+
+
 def validate_launch_prereqs(cfg: DuskyConfig) -> tuple[Path, Path, Path | None]:
     """Validate llama-server binary and configured GGUF files without probing hardware or ports."""
-    server_bin = llama_server_bin()
+    bin_info = resolve_llama_server_binary()
+    server_bin = bin_info.path
     if not server_bin.is_file() or not os.access(server_bin, os.X_OK):
         raise LlamaServerError(
             f"llama-server binary not found or not executable: {server_bin}. Run setup.sh first."
@@ -107,6 +155,7 @@ def build_launch_plan(
     gpus: list[dict[str, Any]] | None = None,
 ) -> LlamaLaunchPlan:
     """Resolve host hardware, validate GGUF files, and construct the llama-server command."""
+    bin_info = resolve_llama_server_binary()
     server_bin, model_resolved, lora_resolved = validate_launch_prereqs(cfg)
 
     detected_gpus = detect_gpus(query_vram=False) if gpus is None else gpus
@@ -130,6 +179,14 @@ def build_launch_plan(
         args.extend(["--lora", str(lora_resolved)])
 
     env = dict(os.environ)
+    # Scrub ambient llama.cpp / OpenMP / LD_LIBRARY_PATH variables so managed $ORIGIN
+    # launches are deterministic and never mutated by shell defaults.
+    for key in [k for k in env if k.startswith("LLAMA_ARG_")]:
+        env.pop(key, None)
+    for key in ("OMP_NUM_THREADS", "OMP_PROC_BIND", "OMP_PLACES"):
+        env.pop(key, None)
+    if bin_info.source in _ORIGIN_BINARY_SOURCES:
+        env.pop("LD_LIBRARY_PATH", None)
 
     # Hardware backend, strict Vulkan ICD pinning, and zero-wake dGPU isolation
     if resolved_backend == "cpu":
@@ -143,12 +200,14 @@ def build_launch_plan(
         args.extend(["--device", "none", "-ngl", "0", "--fit", "off"])
     else:
         if accelerator == "cuda":
-            # Disable Vulkan loader entirely so CUDA sessions never enumerate/probe other ICDs.
+            # Disable Vulkan loader entirely so CUDA sessions never enumerate/probe other ICDs,
+            # and disable CUDA unified memory to prevent silent PCIe spillover on 4 GiB GPUs.
             env["GGML_VK_VISIBLE_DEVICES"] = ""
             env["VK_LOADER_DRIVERS_DISABLE"] = "*"
             env.pop("VK_DRIVER_FILES", None)
             env.pop("VK_ICD_FILENAMES", None)
             env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            env["GGML_CUDA_ENABLE_UNIFIED_MEMORY"] = "0"
             cuda_gpus = sorted(
                 (g for g in detected_gpus if g["cuda_capable"]),
                 key=lambda g: g["pci_full"],
@@ -266,6 +325,8 @@ def build_launch_plan(
         accelerator=accelerator,
         gpu_pci_id=gpu_pci_id,
         model_path=str(model_resolved),
+        binary_path=str(server_bin),
+        binary_source=bin_info.source,
         reason=reason,
         fingerprint=cfg.llama_restart_fingerprint(),
     )
@@ -296,6 +357,13 @@ class LlamaServerManager:
     def is_running(self) -> bool:
         with self._lock:
             return self._proc is not None and self._proc.poll() is None
+
+    @property
+    def owned_pid(self) -> int | None:
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return self._proc.pid
+            return None
 
     @property
     def is_ready(self) -> bool:
@@ -383,6 +451,80 @@ class LlamaServerManager:
                 pass
         return True
 
+    def resolve_external_gpu_conflicts(
+        self,
+        *,
+        cfg: DuskyConfig | None = None,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Detect and handle external GPU-bound llama.cpp processes before acquiring 4 GiB VRAM.
+
+        Default policy ('evict_servers'):
+          - Coexist with CPU-only external processes (0 VRAM).
+          - Skip entirely when dusky_model itself resolves to CPU.
+          - Refuse to terminate interactive/benchmark workloads (llama-cli, llama-bench, bench --live).
+          - Cleanly hand off background external llama-server processes (SIGTERM -> SIGKILL + 0.15s settle).
+        Override via DUSKY_EXTERNAL_LLAMA_POLICY=evict_servers|fail|ignore.
+        """
+        policy = os.environ.get("DUSKY_EXTERNAL_LLAMA_POLICY", "evict_servers").strip().lower()
+        if policy == "ignore":
+            return []
+
+        with self._lock:
+            cfg_snap = self._cfg if cfg is None else cfg
+            own_pid = self._proc.pid if (self._proc is not None and self._proc.poll() is None) else None
+
+        detected = detect_gpus(query_vram=False)
+        target = resolve_llama_backend(cfg_snap, gpus=detected)
+        if target["backend"] == "cpu":
+            return []
+
+        exclude = (own_pid,) if own_pid is not None else ()
+        external = discover_external_llama_processes(exclude_pids=exclude, gpus=detected)
+        gpu_conflicts = [p for p in external if p.get("gpu_bound")]
+        if not gpu_conflicts:
+            return []
+
+        protected = [
+            p
+            for p in gpu_conflicts
+            if p.get("session_kind") in {"chat", "bench"} or p.get("name") in {"llama-cli", "llama-bench"}
+        ]
+        evictable = [p for p in gpu_conflicts if p not in protected]
+
+        if policy == "fail":
+            summary = "; ".join(_format_external_conflict(p) for p in gpu_conflicts)
+            raise LlamaServerError(
+                f"External GPU llama.cpp process(es) active ({summary}). "
+                "Stop them first (e.g. 'llm stop') or switch dusky_model to CPU."
+            )
+
+        if protected:
+            summary = "; ".join(_format_external_conflict(p) for p in protected)
+            raise LlamaServerError(
+                f"Refusing to interrupt active interactive/benchmark GPU session: {summary}. "
+                "Finish or stop it first, or run 'dusky_model backend cpu'."
+            )
+
+        evicted: list[dict[str, Any]] = []
+        for proc in evictable:
+            pid = int(proc["pid"])
+            logger.info("Coordinating GPU VRAM handoff: stopping external %s", _format_external_conflict(proc))
+            if not _terminate_external_pid(pid):
+                raise LlamaServerError(
+                    f"Failed to stop conflicting external llama-server: {_format_external_conflict(proc)}"
+                )
+            evicted.append(proc)
+
+        if evicted:
+            # Allow NVIDIA kernel driver to finish releasing 4 GiB VRAM pages before GraniteSTT / llama-server load.
+            if any(g["vendor"] == "nvidia" and g["runtime_status"] == "active" for g in detected):
+                time.sleep(0.15)
+            if on_event is not None:
+                on_event({"event": "external_llama_evicted", "ts": time.time(), "evicted": evicted})
+
+        return evicted
+
     def update_config(self, cfg: DuskyConfig) -> bool:
         """Apply updated config; evict running llama-server outside _lock if launch parameters changed."""
         with self._lock:
@@ -467,15 +609,21 @@ class LlamaServerManager:
             with self._lock:
                 cfg_snap = self._cfg
 
+            # Re-verify no external GPU llama.cpp workload conflicts right before launch
+            # (covers respawns after idle eviction).
+            self.resolve_external_gpu_conflicts(cfg=cfg_snap)
+
             plan = build_launch_plan(cfg_snap)
             log_file = llama_log_path()
             log_file.parent.mkdir(parents=True, exist_ok=True)
             _rotate_log(log_file)
 
             logger.info(
-                "Launching llama-server (%s/%s, model=%s, bind=%s:%d): %s",
+                "Launching llama-server (%s/%s, bin=%s[%s], model=%s, bind=%s:%d): %s",
                 plan.resolved_backend,
                 plan.accelerator,
+                plan.binary_path,
+                plan.binary_source,
                 Path(plan.model_path).name,
                 plan.host,
                 plan.port,
@@ -614,6 +762,7 @@ class LlamaServerManager:
         gpus: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         detected = detect_gpus(query_vram=False) if gpus is None else gpus
+        bin_info = resolve_llama_server_binary()
         with self._lock:
             running = self._proc is not None and self._proc.poll() is None
             ready = self._ready and running
@@ -634,6 +783,8 @@ class LlamaServerManager:
             "pid": pid,
             "url": f"http://{plan.host}:{plan.port}" if plan is not None else None,
             "model_path": plan.model_path if plan is not None else cfg_snap.model.path,
+            "binary_path": plan.binary_path if plan is not None else str(bin_info.path),
+            "binary_source": plan.binary_source if plan is not None else bin_info.source,
             "configured_backend": cfg_snap.llama.backend,
             "resolved_backend": plan.resolved_backend if plan is not None else target["backend"],
             "accelerator": plan.accelerator if plan is not None else target.get("accelerator", "cpu"),

@@ -13,9 +13,15 @@
 #   1. CLI flags
 #   2. Environment: DUSKY_MODEL_PATH, DUSKY_MODEL_BACKEND
 #      (DUSKY_MODEL_CONFIG points the daemon at a different config file;
-#       DUSKY_LLAMA_SERVER_BIN overrides the llama-server binary)
+#       DUSKY_LLAMA_SERVER_BIN overrides the llama-server binary;
+#       DUSKY_EXTERNAL_LLAMA_POLICY=evict_servers|fail|ignore controls VRAM handoff)
 #   3. config.toml
 #   4. Built-in defaults
+#
+# Shared llama-server discovery (zero duplicate builds when terminal_llm_setup exists):
+#   DUSKY_LLAMA_SERVER_BIN > local Vulkan/portable build >
+#   $XDG_DATA_HOME/terminal_llm_setup/bin/llama-server (+ build-info.env) >
+#   $XDG_DATA_HOME/dusky_model/bin/llama-server (+ .llama_build_stamp)
 #
 # Paths: config ~/.config/dusky_model/config.toml (XDG_CONFIG_HOME override)
 #        data   ~/.local/share/dusky_model      (binaries, models, silero_vad.onnx)
@@ -31,7 +37,7 @@
 #   Every *_mode / *_type / *_effort / *_engine value must be one of the listed choices
 #
 # Validate any edited file before activating it:
-#   python3 /home/dusk/user_scripts/llm/dusky_model/config.py --config <file> --dump
+#   python3 ~/user_scripts/llm/dusky_model/config.py --config <file> --dump
 # =============================================================================
 
 [model]
@@ -296,7 +302,8 @@ show_thinking = true
 #    enable_thinking or reasoning_effort?).
 #
 # 2. Confirm the installed llama-server actually supports that architecture:
-#      strings ~/.local/share/dusky_model/bin/libllama.so | grep -i <architecture>
+#      strings ~/.local/share/terminal_llm_setup/bin/libllama.so | grep -i <architecture>
+#      # (or ~/.local/share/dusky_model/bin/libllama.so on standalone installs)
 #    A missing symbol means the model cannot load; rebuild llama.cpp instead of
 #    tweaking config. Check the model card for a minimum llama.cpp revision.
 #

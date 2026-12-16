@@ -6,6 +6,7 @@ Owns:
   - Exclusive Linux OFD daemon.lock (acquired before logging; enables lock-free F_OFD_GETLK CLI probes)
   - Queue-coupled 5-thread voice pipeline: PipeWireCapture -> VAD/PTT -> GraniteSTT -> LlamaLLM -> PhononTTS
   - Single-owner VAD/PTT thread safety via unified AudioChannel
+  - Coordinated GPU VRAM handoff with external llama.cpp processes and peer STT/TTS services
   - Session lifecycle (idle / active / paused), Push-to-Talk, barge-in cancellation, and VRAM/D3 idle eviction
 """
 
@@ -52,6 +53,8 @@ from backends import (
     TTSChunk,
     drain_latest_vad_audio,
     sweep_stale_turns_dir,
+    unload_granite,
+    unload_phonon,
 )
 from config import (
     DuskyConfig,
@@ -59,12 +62,14 @@ from config import (
     config_path,
     control_socket_path,
     detect_gpus,
+    discover_external_llama_processes,
     ensure_jsonl_newline_boundary,
     gpu_runtime_status,
     load_config,
     load_session_turns,
     new_session_path,
     release_daemon_lock,
+    resolve_llama_server_binary,
     resolve_session_target,
     runtime_log_path,
     update_config_values,
@@ -1065,10 +1070,17 @@ class DuskyModelDaemon:
                     return resp
                 return self._status_payload(event="already_active")
 
-        # Validate llama-server binary and GGUF model upfront before disturbing any live session.
+        # Validate llama-server binary, GGUF model, and external GPU VRAM conflicts upfront
+        # before starting PipeWire capture or GraniteSTT so interactive chats/benchmarks are
+        # never clobbered and background llama-servers hand off VRAM cleanly.
+        evicted_external: list[dict[str, Any]] = []
         try:
             new_cfg = load_config(self._cfg_file)
             validate_launch_prereqs(new_cfg)
+            evicted_external = self._llama_mgr.resolve_external_gpu_conflicts(
+                cfg=new_cfg,
+                on_event=self._publish_event,
+            )
         except (LlamaServerError, OSError, ValueError) as exc:
             return {"ok": False, "error": str(exc), "state": self.session_state}
 
@@ -1103,6 +1115,8 @@ class DuskyModelDaemon:
         self._last_busy_at = time.monotonic()
         event_name = "resumed" if resume_path is not None else "started"
         resp = self._status_payload(event=event_name)
+        if evicted_external:
+            resp["evicted_external_llama"] = evicted_external
         if warnings:
             resp["warning"] = "; ".join(warnings)
         self._publish_event({"event": "state", "ts": time.time(), **resp})
@@ -1159,7 +1173,7 @@ class DuskyModelDaemon:
     def _handle_command(self, req: dict[str, Any]) -> dict[str, Any]:
         cmd = str(req.get("cmd") or req.get("command") or "").strip().lower()
 
-        # Read-only status polling (e.g., Waybar) must NOT defeat daemon_idle_timeout_s.
+        # Read-only status polling (e.g., Waybar, llm status) must NOT defeat daemon_idle_timeout_s.
         if cmd == "status":
             return self._status_payload()
 
@@ -1267,20 +1281,42 @@ class DuskyModelDaemon:
             return resp
 
         if cmd == "unload":
+            unload_all = bool(req.get("all", False))
             self._stop_session()
             evicted = self._llama_mgr.stop(reason="manual_unload")
+            granite_res: dict[str, Any] | None = None
+            phonon_res: dict[str, Any] | None = None
+            if unload_all:
+                try:
+                    granite_res = unload_granite(self._cfg.stt.trigger_bin)
+                except Exception as exc:
+                    logger.warning("Failed unloading dusky_granite during unload(all=true): %s", exc)
+                    granite_res = {"ok": False, "error": str(exc)}
+                try:
+                    phonon_res = unload_phonon()
+                except Exception as exc:
+                    logger.warning("Failed unloading dusky_phonon during unload(all=true): %s", exc)
+                    phonon_res = {"ok": False, "error": str(exc)}
             self._shutdown_requested = True
-            return {
+            resp = {
                 **self._status_payload(event="unloaded"),
                 "llama_evicted": evicted,
                 "daemon_exiting": True,
             }
+            if unload_all:
+                resp["dusky_granite"] = granite_res
+                resp["dusky_phonon"] = phonon_res
+            return resp
 
         return {"ok": False, "error": f"Unknown command: {cmd!r}"}
 
     def _status_payload(self, *, event: str | None = None) -> dict[str, Any]:
         session_active = self._pipeline is not None
         gpus = detect_gpus(query_vram=False)
+        bin_info = resolve_llama_server_binary()
+        own_pid = self._llama_mgr.owned_pid
+        exclude = (own_pid,) if own_pid is not None else ()
+        external_llama = discover_external_llama_processes(exclude_pids=exclude, gpus=gpus)
         payload: dict[str, Any] = {
             "ok": True,
             "running": True,
@@ -1306,7 +1342,9 @@ class DuskyModelDaemon:
             ),
             "resumed": self._pipeline.is_resumed if self._pipeline is not None else False,
             "loaded_turns": self._pipeline.loaded_turns if self._pipeline is not None else 0,
+            "llama_binary": bin_info.to_dict(),
             "llama": self._llama_mgr.status(session_active=session_active, gpus=gpus),
+            "external_llama": external_llama,
             "gpu_runtime_status": gpu_runtime_status(gpus),
         }
         if event is not None:

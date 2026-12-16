@@ -26,6 +26,13 @@ MODELS_DIR="${DATA_DIR}/models"
 SYSTEMD_USER_DIR="${XDG_CONFIG_HOME}/systemd/user"
 LAUNCHER_LINK="${XDG_BIN_HOME}/dusky_model"
 
+# Peer terminal_llm_setup paths (read-only reuse when compatible)
+TLLM_DATA_DIR="${LLM_DATA_DIR:-${XDG_DATA_HOME}/terminal_llm_setup}"
+TLLM_RUNTIME_BIN_DIR="${LLM_RUNTIME_BIN_DIR:-${TLLM_DATA_DIR}/bin}"
+TLLM_SERVER_BIN="${LLM_SERVER_BIN:-${TLLM_RUNTIME_BIN_DIR}/llama-server}"
+TLLM_BENCH_BIN="${LLM_BENCH_BIN:-${TLLM_RUNTIME_BIN_DIR}/llama-bench}"
+TLLM_BUILD_INFO_FILE="${TLLM_DATA_DIR}/build-info.env"
+
 REPO_URL="${DUSKY_LLAMA_REPO_URL:-https://github.com/ggml-org/llama.cpp.git}"
 SILERO_URL="${DUSKY_SILERO_URL:-https://raw.githubusercontent.com/snakers4/silero-vad/v6.2/src/silero_vad/data/silero_vad.onnx}"
 SILERO_SHA256="${DUSKY_SILERO_SHA256:-1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3}"
@@ -44,11 +51,17 @@ BUILD_BACKEND="${DUSKY_BUILD_BACKEND:-auto}"
 MODEL_ARG="${DUSKY_MODEL_PATH:-}"
 PTT_KEYBIND="${DUSKY_PTT_KEYBIND:-ALT + S}"
 
+REUSED_SHARED_LLAMA=0
+RESOLVED_LLAMA_BIN="${BIN_DIR}/llama-server"
+RESOLVED_LLAMA_SOURCE="local"
+
 usage() {
   cat <<'EOF'
 Usage: setup.sh [OPTIONS]
 
 Idempotent hardware-tuned setup and updater for dusky_model (llama.cpp + Silero VAD + systemd).
+Automatically reuses a compatible unified terminal_llm_setup llama-server binary when present
+(avoiding duplicate llama.cpp builds) while falling back to a standalone local build otherwise.
 
 Options:
   --force                     Force recompilation of llama.cpp and libdusky_vad.so
@@ -276,6 +289,10 @@ detect_any_gpu_pci() {
   return 1
 }
 
+has_cuda_runtime_lib() {
+  [[ -f /usr/lib/libcuda.so.1 || -f /usr/lib64/libcuda.so.1 ]]
+}
+
 detect_cuda_archs() {
   if [[ -n "${DUSKY_CUDA_ARCHS:-}" ]]; then
     printf '%s\n' "$DUSKY_CUDA_ARCHS"
@@ -334,15 +351,83 @@ has_vulkan_toolchain() {
         || compgen -G "/usr/share/vulkan/icd.d/*.json" >/dev/null 2>&1)
 }
 
+try_reuse_shared_terminal_llm() {
+  REUSED_SHARED_LLAMA=0
+  if [[ $PORTABLE -eq 1 || "$BUILD_BACKEND" == "vulkan" || "$BUILD_BACKEND" == "both" ]]; then
+    return 1
+  fi
+
+  if [[ $FORCE_REBUILD -eq 1 ]]; then
+    if [[ -x "$TLLM_SERVER_BIN" ]]; then
+      warn "Shared terminal_llm_setup binary exists at ${TLLM_SERVER_BIN} and takes runtime precedence over a standard local build."
+      warn "  To rebuild the shared binary instead, run: llm setup --force"
+    fi
+    return 1
+  fi
+
+  [[ -x "$TLLM_SERVER_BIN" ]] || return 1
+  if [[ $WITH_BENCH -eq 1 && ! -x "$TLLM_BENCH_BIN" ]]; then
+    return 1
+  fi
+
+  local shared_backend="unknown" shared_commit="unknown" shared_archs=""
+  if [[ -r "$TLLM_BUILD_INFO_FILE" ]]; then
+    local info_line=""
+    info_line="$(
+      LLM_BUILD_BACKEND="" LLM_BUILD_COMMIT="" LLM_BUILD_CUDA_ARCHS=""
+      # shellcheck disable=SC1090
+      source "$TLLM_BUILD_INFO_FILE"
+      printf '%s|%s|%s' "$LLM_BUILD_BACKEND" "$LLM_BUILD_COMMIT" "$LLM_BUILD_CUDA_ARCHS"
+    )" || true
+    IFS='|' read -r shared_backend shared_commit shared_archs <<< "$info_line"
+    if [[ -z "$shared_backend" && -n "$shared_archs" ]]; then
+      shared_backend="cuda"
+    fi
+  fi
+
+  source_cuda_env
+  local desired_backend="$BUILD_BACKEND"
+  if [[ "$desired_backend" == "auto" ]]; then
+    if detect_nvidia_pci && ( [[ -n "$(detect_nvcc || true)" ]] || has_cuda_runtime_lib ); then
+      desired_backend="cuda"
+    elif has_vulkan_toolchain && detect_any_gpu_pci; then
+      # terminal_llm_setup disables Vulkan; fall back to local Vulkan build on non-CUDA GPUs.
+      return 1
+    else
+      desired_backend="cpu"
+    fi
+  fi
+
+  if [[ "$shared_backend" != "$desired_backend" ]]; then
+    log "Shared terminal_llm_setup binary backend (${shared_backend}) does not match desired (${desired_backend}); building locally."
+    return 1
+  fi
+
+  if ! env -u LD_LIBRARY_PATH "$TLLM_SERVER_BIN" --version >/dev/null 2>&1; then
+    warn "Shared terminal_llm_setup binary at ${TLLM_SERVER_BIN} failed runtime link check; building locally."
+    warn "  Note: Also run 'llm setup --force' so the broken shared binary does not shadow this local build at runtime."
+    return 1
+  fi
+  if [[ $WITH_BENCH -eq 1 ]] && ! env -u LD_LIBRARY_PATH "$TLLM_BENCH_BIN" --help >/dev/null 2>&1; then
+    warn "Shared terminal_llm_setup llama-bench at ${TLLM_BENCH_BIN} failed check; building locally."
+    return 1
+  fi
+
+  REUSED_SHARED_LLAMA=1
+  RESOLVED_LLAMA_BIN="$TLLM_SERVER_BIN"
+  RESOLVED_LLAMA_SOURCE="shared_terminal_llm_setup"
+  log "Reusing unified terminal_llm_setup llama-server (${TLLM_SERVER_BIN}, backend=${shared_backend}, commit=${shared_commit:-unknown}); skipping duplicate llama.cpp build."
+
+  if [[ -x "${BIN_DIR}/llama-server" || -d "$SRC_DIR" ]]; then
+    log "Note: Preserved existing local llama.cpp artifacts under ${DATA_DIR} untouched (remove manually if you want to reclaim space)."
+  fi
+  return 0
+}
+
 check_dependencies() {
   source_cuda_env
 
   local missing_pkgs=()
-  command -v git >/dev/null 2>&1 || missing_pkgs+=(git)
-  command -v cmake >/dev/null 2>&1 || missing_pkgs+=(cmake)
-  command -v ninja >/dev/null 2>&1 || missing_pkgs+=(ninja)
-  command -v clang >/dev/null 2>&1 || missing_pkgs+=(clang)
-  command -v clang++ >/dev/null 2>&1 || missing_pkgs+=(clang)
   command -v pw-record >/dev/null 2>&1 || missing_pkgs+=(pipewire)
   command -v python3 >/dev/null 2>&1 || missing_pkgs+=(python)
   command -v stdbuf >/dev/null 2>&1 || missing_pkgs+=(coreutils)
@@ -351,30 +436,40 @@ check_dependencies() {
     command -v curl >/dev/null 2>&1 || missing_pkgs+=(curl)
   fi
 
-  # Check OpenMP runtime library for Clang (avoid grep -q SIGPIPE under pipefail).
-  local ld_cache
-  ld_cache="$(ldconfig -p 2>/dev/null || true)"
-  if ! [[ "$ld_cache" =~ libomp\.so ]]; then
-    missing_pkgs+=(openmp)
-  fi
-
-  # CUDA builds require a GCC host compiler for nvcc (Arch uses /opt/cuda/bin/g++ or /usr/bin/g++).
-  local want_cuda_host=0
-  if [[ "$BUILD_BACKEND" == "cuda" || "$BUILD_BACKEND" == "both" ]]; then
-    [[ -n "$(detect_nvcc || true)" ]] && want_cuda_host=1
-  elif [[ "$BUILD_BACKEND" == "auto" ]]; then
-    if [[ -n "$(detect_nvcc || true)" ]] && detect_nvidia_pci; then
-      want_cuda_host=1
-    fi
-  fi
-  if [[ $want_cuda_host -eq 1 && -z "$(detect_cuda_host_cxx || true)" ]]; then
-    missing_pkgs+=(gcc)
-  fi
-
   # Offer/install onnxruntime-cpu only when no onnxruntime variant (cpu/cuda/rocm) is installed.
   local need_ort=0
   if ! find_ort_include_dir >/dev/null 2>&1 || ! find_ort_lib >/dev/null 2>&1; then
     need_ort=1
+  fi
+
+  if [[ $REUSED_SHARED_LLAMA -eq 0 ]]; then
+    command -v git >/dev/null 2>&1 || missing_pkgs+=(git)
+    command -v cmake >/dev/null 2>&1 || missing_pkgs+=(cmake)
+    command -v ninja >/dev/null 2>&1 || missing_pkgs+=(ninja)
+    command -v clang >/dev/null 2>&1 || missing_pkgs+=(clang)
+    command -v clang++ >/dev/null 2>&1 || missing_pkgs+=(clang)
+
+    # Check OpenMP runtime library for Clang (avoid grep -q SIGPIPE under pipefail).
+    local ld_cache
+    ld_cache="$(ldconfig -p 2>/dev/null || true)"
+    if ! [[ "$ld_cache" =~ libomp\.so ]]; then
+      missing_pkgs+=(openmp)
+    fi
+
+    # CUDA builds require a GCC host compiler for nvcc (Arch uses /opt/cuda/bin/g++ or /usr/bin/g++).
+    local want_cuda_host=0
+    if [[ "$BUILD_BACKEND" == "cuda" || "$BUILD_BACKEND" == "both" ]]; then
+      [[ -n "$(detect_nvcc || true)" ]] && want_cuda_host=1
+    elif [[ "$BUILD_BACKEND" == "auto" ]]; then
+      if [[ -n "$(detect_nvcc || true)" ]] && detect_nvidia_pci; then
+        want_cuda_host=1
+      fi
+    fi
+    if [[ $want_cuda_host -eq 1 && -z "$(detect_cuda_host_cxx || true)" ]]; then
+      missing_pkgs+=(gcc)
+    fi
+  elif [[ -r "${SCRIPT_DIR}/dusky_vad.c" && $need_ort -eq 0 ]]; then
+    command -v clang >/dev/null 2>&1 || missing_pkgs+=(clang)
   fi
 
   if (( ${#missing_pkgs[@]} > 0 )) || [[ $INSTALL_DEPS -eq 1 && $need_ort -eq 1 ]]; then
@@ -541,9 +636,15 @@ build_llama_cpp() {
   [[ -r "$stamp_file" ]] && current_stamp="$(< "$stamp_file")"
 
   if [[ $FORCE_REBUILD -eq 0 && "$current_stamp" == "$desired_stamp" && -x "${BIN_DIR}/llama-server" ]]; then
-    if "${BIN_DIR}/llama-server" --version >/dev/null 2>&1; then
+    if env -u LD_LIBRARY_PATH "${BIN_DIR}/llama-server" --version >/dev/null 2>&1; then
       if [[ $WITH_BENCH -eq 0 || -x "${BIN_DIR}/llama-bench" ]]; then
         log "Existing llama-server build matches host hardware and commit (${commit_sha:0:9}); skipping recompile."
+        RESOLVED_LLAMA_BIN="${BIN_DIR}/llama-server"
+        if [[ $use_vulkan -eq 1 || $PORTABLE -eq 1 ]]; then
+          RESOLVED_LLAMA_SOURCE="local_specialized"
+        else
+          RESOLVED_LLAMA_SOURCE="local"
+        fi
         return 0
       fi
     fi
@@ -573,7 +674,9 @@ build_llama_cpp() {
     -DCMAKE_C_COMPILER_LAUNCHER=""
     -DCMAKE_CXX_COMPILER_LAUNCHER=""
     -DCMAKE_CUDA_COMPILER_LAUNCHER=""
-    -DCMAKE_BUILD_RPATH='$ORIGIN'
+    -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+    -DCMAKE_INSTALL_RPATH='$ORIGIN'
+    -DCMAKE_INSTALL_RPATH_USE_LINK_PATH=ON
     -DGGML_OPENMP=ON
     -DLLAMA_CURL=OFF
     -DLLAMA_BUILD_TESTS=OFF
@@ -596,6 +699,7 @@ build_llama_cpp() {
     export CUDAHOSTCXX="$cuda_host_cxx"
     cmake_args+=(
       -DGGML_CUDA=ON
+      -DGGML_CUDA_FA_ALL_QUANTS=ON
       -DCMAKE_CUDA_COMPILER="$nvcc_bin"
       -DCMAKE_CUDA_HOST_COMPILER="$cuda_host_cxx"
       -DCMAKE_CUDA_ARCHITECTURES="$cuda_archs"
@@ -620,9 +724,9 @@ build_llama_cpp() {
   [[ -x "${build_bin}/llama-server" ]] || die "Build completed without producing ${build_bin}/llama-server"
 
   log "Verifying freshly compiled llama-server..."
-  "${build_bin}/llama-server" --version
+  env -u LD_LIBRARY_PATH "${build_bin}/llama-server" --version
   local devices_out
-  devices_out="$("${build_bin}/llama-server" --list-devices 2>&1 || true)"
+  devices_out="$(env -u LD_LIBRARY_PATH "${build_bin}/llama-server" --list-devices 2>&1 || true)"
   printf '%s\n' "$devices_out"
 
   # Atomically stage binary + any shared GGML/Llama libraries into $BIN_DIR
@@ -641,17 +745,29 @@ build_llama_cpp() {
   done
   shopt -u nullglob
 
-  local old_dir="${DATA_DIR}/.bin.old.$$"
-  rm -rf "$old_dir"
   if [[ -d "$BIN_DIR" ]]; then
-    mv "$BIN_DIR" "$old_dir"
+    if mv -T --exchange -- "$stage_dir" "$BIN_DIR" 2>/dev/null; then
+      rm -rf -- "$stage_dir"
+    else
+      local old_dir="${DATA_DIR}/.bin.old.$$"
+      rm -rf -- "$old_dir"
+      mv -T -- "$BIN_DIR" "$old_dir"
+      mv -T -- "$stage_dir" "$BIN_DIR"
+      rm -rf -- "$old_dir"
+    fi
+  else
+    mv -T -- "$stage_dir" "$BIN_DIR"
   fi
-  mv "$stage_dir" "$BIN_DIR"
-  rm -rf "$old_dir"
 
   printf '%s\n' "$desired_stamp" > "$stamp_file"
   if [[ $using_tmpfs -eq 1 ]]; then
     rm -rf -- "$build_dir"
+  fi
+  RESOLVED_LLAMA_BIN="${BIN_DIR}/llama-server"
+  if [[ $use_vulkan -eq 1 || $PORTABLE -eq 1 ]]; then
+    RESOLVED_LLAMA_SOURCE="local_specialized"
+  else
+    RESOLVED_LLAMA_SOURCE="local"
   fi
   log "Installed llama-server to ${BIN_DIR}/llama-server"
 }
@@ -967,9 +1083,12 @@ PY
 }
 
 # === Main Execution ===
+try_reuse_shared_terminal_llm || true
 check_dependencies
-sync_llama_repo
-build_llama_cpp
+if [[ $REUSED_SHARED_LLAMA -eq 0 ]]; then
+  sync_llama_repo
+  build_llama_cpp
+fi
 ensure_silero_model
 build_vad_shim
 seed_default_config
@@ -980,7 +1099,7 @@ echo
 echo "=== dusky_model setup complete ==="
 echo "App dir      : ${SCRIPT_DIR}"
 echo "Config       : ${CONFIG_FILE}"
-echo "llama-server : ${BIN_DIR}/llama-server"
+echo "llama-server : ${RESOLVED_LLAMA_BIN} [${RESOLVED_LLAMA_SOURCE}]"
 if [[ -r "${LIB_DIR}/libdusky_vad.so" ]]; then
   echo "VAD C shim   : ${LIB_DIR}/libdusky_vad.so"
 else

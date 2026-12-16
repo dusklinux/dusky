@@ -31,6 +31,7 @@ from config import (
     detect_cpu_topology,
     detect_gpus,
     detect_pipewire_sources,
+    discover_external_llama_processes,
     gpu_runtime_status,
     list_sessions,
     llama_log_path,
@@ -39,6 +40,7 @@ from config import (
     match_gpu,
     probe_daemon_lock,
     resolve_llama_backend,
+    resolve_llama_server_binary,
     resolve_session_target,
     runtime_log_path,
     sessions_dir,
@@ -165,6 +167,8 @@ def _offline_status(cfg_file: Path) -> dict[str, Any]:
     cfg = load_config(cfg_file)
     gpus = detect_gpus(query_vram=False)
     target = resolve_llama_backend(cfg, gpus=gpus)
+    bin_info = resolve_llama_server_binary()
+    external_llama = discover_external_llama_processes(gpus=gpus)
     gpu_info = target.get("gpu")
     return {
         "ok": True,
@@ -184,12 +188,15 @@ def _offline_status(cfg_file: Path) -> dict[str, Any]:
         "session_path": None,
         "resumed": False,
         "loaded_turns": 0,
+        "llama_binary": bin_info.to_dict(),
         "llama": {
             "running": False,
             "ready": False,
             "pid": None,
             "url": None,
             "model_path": cfg.model.path,
+            "binary_path": str(bin_info.path),
+            "binary_source": bin_info.source,
             "configured_backend": cfg.llama.backend,
             "resolved_backend": target["backend"],
             "accelerator": target.get("accelerator", "cpu"),
@@ -198,8 +205,21 @@ def _offline_status(cfg_file: Path) -> dict[str, Any]:
             "idle_remaining_s": None,
             "gpu_runtime_status": gpu_runtime_status(gpus),
         },
+        "external_llama": external_llama,
         "gpu_runtime_status": gpu_runtime_status(gpus),
     }
+
+
+def _format_external_proc_line(proc: dict[str, Any]) -> str:
+    ep = f" on {proc['endpoint']}" if proc.get("endpoint") else ""
+    if proc.get("gpu_bound"):
+        vram = proc.get("vram_mib")
+        mem_desc = f"{vram} MiB VRAM" if isinstance(vram, int) and vram > 0 else "GPU VRAM"
+        conflict_note = " [VRAM holder]"
+    else:
+        mem_desc = "CPU-only (0 MiB VRAM)"
+        conflict_note = ""
+    return f"PID {proc.get('pid')} [{proc.get('owner', 'external')}] ({proc.get('name', 'llama')}{ep}, {mem_desc}){conflict_note}"
 
 
 def _print_result(resp: dict[str, Any], *, as_json: bool) -> int:
@@ -224,6 +244,16 @@ def _print_result(resp: dict[str, Any], *, as_json: bool) -> int:
                     print(f"{'llama_url':22}: {value['url']} (pid={value.get('pid')})")
                 if value.get("idle_remaining_s") is not None:
                     print(f"{'llama_idle_remaining':22}: {value['idle_remaining_s']}s")
+            elif key == "llama_binary" and isinstance(value, dict):
+                print(f"{'llama_binary':22}: {value.get('path')} [{value.get('source')}]")
+            elif key in {"external_llama", "evicted_external_llama"} and isinstance(value, list):
+                if not value:
+                    continue
+                for idx, proc in enumerate(value):
+                    if not isinstance(proc, dict):
+                        continue
+                    label = key if idx == 0 else ""
+                    print(f"{label:22}: {_format_external_proc_line(proc)}")
             else:
                 print(f"{key:22}: {value}")
     return 0 if resp.get("ok") else 1
@@ -233,6 +263,7 @@ def _cmd_devices(cfg_file: Path, *, as_json: bool) -> int:
     cfg = load_config(cfg_file)
     gpus = detect_gpus(query_vram=True)
     target = resolve_llama_backend(cfg, gpus=gpus)
+    bin_info = resolve_llama_server_binary()
     topo = detect_cpu_topology()
     pw = detect_pipewire_sources()
 
@@ -240,6 +271,7 @@ def _cmd_devices(cfg_file: Path, *, as_json: bool) -> int:
         "ok": True,
         "configured_backend": cfg.llama.backend,
         "configured_gpu_device": cfg.llama.gpu_device,
+        "llama_binary": bin_info.to_dict(),
         "resolved": target,
         "gpus": gpus,
         "cpu_topology": {
@@ -257,6 +289,7 @@ def _cmd_devices(cfg_file: Path, *, as_json: bool) -> int:
         return 0
 
     print(f"Configured : backend={cfg.llama.backend}  gpu_device={cfg.llama.gpu_device}")
+    print(f"Binary     : {bin_info.path} [{bin_info.source}] (cuda={bin_info.has_cuda}, vulkan={bin_info.has_vulkan})")
     print(f"Resolved   : {target['backend']} ({target['reason']})")
     print(
         f"CPU        : {topo.logical_count} logical | decode={topo.decode_threads}t ({topo.decode_mask}) "
@@ -521,6 +554,15 @@ def _watch_stream(cfg_file: Path, *, as_json: bool, stop_on_exit: bool = False) 
                                 return 0
                             if listen_mode == "ptt" and cur_state == "active":
                                 draw_status(f"[{cur_phase:13}] ready")
+                        elif kind == "external_llama_evicted":
+                            evicted = ev.get("evicted")
+                            if isinstance(evicted, list) and evicted:
+                                clear_status()
+                                items = ", ".join(
+                                    _format_external_proc_line(p) for p in evicted if isinstance(p, dict)
+                                )
+                                if items:
+                                    print(f"[vram-handoff] Stopped external llama-server: {items}", flush=True)
                         elif kind == "mic_level":
                             db = float(ev.get("db", -70.0))
                             prob = float(ev.get("prob", 0.0))
@@ -788,7 +830,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pause", parents=[sub_common], help="Pause or resume microphone capture")
     sub.add_parser("interrupt", parents=[sub_common], help="Manual barge-in: abort LLM and flush TTS")
     sub.add_parser("reset", parents=[sub_common], help="Clear conversation history for the current session")
-    sub.add_parser("status", parents=[sub_common], help="Show daemon, llama-server, and dGPU status (zero-wake)")
+    sub.add_parser("status", parents=[sub_common], help="Show daemon, llama-server, external VRAM, and dGPU status (zero-wake)")
     sub.add_parser("reload", parents=[sub_common], help="Reload config.toml (zero-wake no-op when stopped)")
     sub.add_parser("devices", parents=[sub_common], help="Show passive GPU D3 state, CPU topology, and PipeWire sources")
 
@@ -1040,14 +1082,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if cmd == "unload":
         if running:
-            resp = send_rpc({"cmd": "unload"}, cfg_file=cfg_file, wake=False)
+            unload_payload: dict[str, Any] = {"cmd": "unload"}
+            if args.all:
+                unload_payload["all"] = True
+            resp = send_rpc(
+                unload_payload,
+                cfg_file=cfg_file,
+                wake=False,
+                timeout=35.0 if args.all else 15.0,
+            )
             _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+            if args.all and "dusky_granite" not in resp:
+                cfg = load_config(cfg_file)
+                resp["dusky_granite"] = unload_granite(cfg.stt.trigger_bin)
+            if args.all and "dusky_phonon" not in resp:
+                resp["dusky_phonon"] = unload_phonon()
         else:
             resp = {**_offline_status(cfg_file), "event": "already_unloaded", "llama_evicted": False}
-        if args.all:
-            cfg = load_config(cfg_file)
-            resp["dusky_granite"] = unload_granite(cfg.stt.trigger_bin)
-            resp["dusky_phonon"] = unload_phonon()
+            if args.all:
+                cfg = load_config(cfg_file)
+                resp["dusky_granite"] = unload_granite(cfg.stt.trigger_bin)
+                resp["dusky_phonon"] = unload_phonon()
         return _print_result(resp, as_json=as_json)
 
     ap.error(f"Unhandled command: {cmd}")

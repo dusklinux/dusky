@@ -15,6 +15,7 @@ _BENCH_VRAM_PID=""
 _BENCH_SERVER_PID=""
 _BENCH_LAST_PEAK_VRAM="0"
 _BENCH_WORK_DIR=""
+_BENCH_GPU_ENABLED="0"
 
 _bench_usage() {
   cat <<'EOF'
@@ -71,13 +72,13 @@ _bench_cleanup() {
 }
 
 # ------------------------------------------------------------------------------
-# 100 ms Concurrent nvidia-smi VRAM Telemetry for Tier 1 (Gated on Active GPU)
+# 100 ms Concurrent nvidia-smi VRAM Telemetry for Tier 1 (Gated on GPU Usage)
 # ------------------------------------------------------------------------------
 _bench_vram_start() {
   local out_file="$1"
   : > "$out_file"
   _BENCH_VRAM_PID=""
-  if has_active_nvidia_gpu && command -v nvidia-smi >/dev/null 2>&1; then
+  if [[ "$_BENCH_GPU_ENABLED" == "1" ]] && has_active_nvidia_gpu && command -v nvidia-smi >/dev/null 2>&1; then
     if command -v stdbuf >/dev/null 2>&1; then
       stdbuf -oL nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -lms 100 > "$out_file" 2>/dev/null &
     else
@@ -111,6 +112,7 @@ _bench_vram_stop_and_peak() {
 }
 
 _bench_vram_snapshot() {
+  [[ "$_BENCH_GPU_ENABLED" == "1" ]] || return 0
   local raw=""
   raw="$(query_nvidia_gpu_csv "memory.used,memory.total" "nounits" | head -n 1 || true)"
   raw="${raw//[[:space:]]/}"
@@ -235,7 +237,7 @@ _bench_run_baseline() {
   _bench_run_point "$PROFILE_DECODE_TOPOLOGY" "0" "$tg_list" "$tg_json" "$vram_tmp"
   local tg_peak_vram="$_BENCH_LAST_PEAK_VRAM"
 
-  local vram_snap
+  local vram_snap=""
   vram_snap="$(_bench_vram_snapshot)"
 
   python3 - \
@@ -552,7 +554,7 @@ _bench_run_live() {
   [[ -x "$LLM_SERVER_BIN" ]] || llm_die "llama-server not found at ${LLM_SERVER_BIN}. Run 'llm setup' first."
   command -v python3 >/dev/null 2>&1 || llm_die "python3 is required for --live server benchmarking."
 
-  local port
+  local port=""
   port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 
   build_llama_args server "${extra_args[@]}"
@@ -565,7 +567,7 @@ _bench_run_live() {
 
   local server_log="${_BENCH_WORK_DIR}/server.log"
   local gpu_active="0"
-  has_active_nvidia_gpu && gpu_active="1"
+  args_use_gpu "${LLM_ARGS[@]}" "${LLM_PASS_ARGS[@]}" && gpu_active="1"
 
   local t_start="$EPOCHREALTIME"
 
@@ -984,7 +986,22 @@ llm_bench_main() {
   load_profile "$profile"
   verify_gguf_file "$PROFILE_MODEL" "Base model"
   init_runtime_env
-  stop_existing_instances
+
+  local gpu_needed=0
+  if has_active_nvidia_gpu; then
+    if [[ "$mode" == "live" ]]; then
+      args_use_gpu -ngl "${PROFILE_NGL:-99}" "${PROFILE_COMMON_ARGS[@]}" "${PROFILE_SERVER_ARGS[@]}" "${extra_args[@]}" && gpu_needed=1
+    elif [[ "${PROFILE_NGL:-99}" != "0" ]]; then
+      gpu_needed=1
+    fi
+  fi
+  _BENCH_GPU_ENABLED="$gpu_needed"
+
+  stop_existing_instances --gpu-needed "$gpu_needed"
+
+  export LLM_OWNER="terminal_llm_setup"
+  export LLM_SESSION_KIND="bench"
+  export LLM_PROFILE="$PROFILE_ID"
 
   _BENCH_WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/terminal-llm-bench.XXXXXX")"
   trap _bench_cleanup EXIT
