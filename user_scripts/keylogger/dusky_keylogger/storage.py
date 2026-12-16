@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -93,12 +93,29 @@ _INSERT_SQL = (
 
 
 class PressLike(Protocol):
-    key_name: str
-    keycode: int
-    char: str | None
-    kind: str
-    device: str
-    ts_us: int
+    """Structural type accepted by :func:`row_from_press`.
+
+    Read-only properties match both frozen dataclasses (``KeyPress``) and
+    ordinary value objects.
+    """
+
+    @property
+    def key_name(self) -> str: ...
+
+    @property
+    def keycode(self) -> int: ...
+
+    @property
+    def char(self) -> str | None: ...
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def device(self) -> str: ...
+
+    @property
+    def ts_us(self) -> int: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,6 +258,9 @@ class KeyStore:
             0o600,
         )
         try:
+            # A pre-existing lock may have been created under a looser umask
+            # or by another tool; keep its contents inaccessible either way.
+            os.fchmod(fd, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -249,40 +269,109 @@ class KeyStore:
         finally:
             os.close(fd)
 
+    def _inspect_existing(self) -> tuple[int, int, set[str], set[str]]:
+        """Read application id, version, tables, and events columns read-only."""
+        with self._connect() as conn:
+            application_id = int(conn.execute("PRAGMA application_id").fetchone()[0])
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            tables = {
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            event_columns = (
+                _table_columns(conn, "events") if "events" in tables else set()
+            )
+        return application_id, version, tables, event_columns
+
+    def _check_existing_database(self) -> int:
+        """Validate an existing file before any write. Returns user_version."""
+        if not self._db_path.exists() or self._db_path.stat().st_size == 0:
+            return 0
+        try:
+            application_id, version, tables, event_columns = self._inspect_existing()
+        except sqlite3.DatabaseError as exc:
+            raise sqlite3.OperationalError(
+                f"not a usable SQLite database: {self._db_path}: {exc}"
+            ) from exc
+        if application_id not in (0, APPLICATION_ID):
+            raise sqlite3.OperationalError(
+                f"refusing foreign SQLite database {self._db_path}: "
+                f"application_id={application_id:#x} (expected {APPLICATION_ID:#x})"
+            )
+        if version > SCHEMA_VERSION:
+            raise sqlite3.OperationalError(f"unsupported schema version: {version}")
+        if application_id == 0:
+            foreign = {
+                table
+                for table in tables
+                if table not in {"events", "meta"} and not table.startswith("sqlite_")
+            }
+            if foreign:
+                raise sqlite3.OperationalError(
+                    f"refusing foreign SQLite database {self._db_path}: "
+                    f"unexpected table(s) {', '.join(sorted(foreign))}"
+                )
+            # Legacy (pre-application_id) stores must at least look like ours;
+            # otherwise init_db would add meta tables to someone else's file.
+            required = {"ts_ms", "key_name", "keycode", "char", "kind", "device"}
+            legacy_shape = {"date", "local_date"}
+            if event_columns and required - event_columns:
+                raise sqlite3.OperationalError(
+                    f"refusing foreign SQLite database {self._db_path}: "
+                    f"events table is missing {', '.join(sorted(required - event_columns))}"
+                )
+            if event_columns and not (legacy_shape & event_columns):
+                raise sqlite3.OperationalError(
+                    f"refusing foreign SQLite database {self._db_path}: "
+                    "events table lacks date/local_date columns"
+                )
+        return version
+
+    def validate_existing(self) -> int:
+        """Validate an existing store read-only and return its schema version.
+
+        Missing/empty files return 0 so callers can decide whether to create.
+        """
+        return self._check_existing_database()
+
     def init_db(self) -> None:
         self._db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700, parent_mode=0o700)
+        # Preflight read-only: never let a mistyped data_dir turn an unrelated
+        # SQLite file into a keylogger store (or mutate it with WAL pragmas).
+        self._check_existing_database()
         # If DB already exists, ensure its permissions are tight before opening.
         if self._db_path.exists():
             try:
                 os.chmod(self._db_path, 0o600)
             except OSError:
                 pass
-        with self._connect(writable=True) as conn:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                version = conn.execute("PRAGMA user_version").fetchone()[0]
-                if version > SCHEMA_VERSION:
-                    raise sqlite3.OperationalError(f"unsupported schema version: {version}")
-                tables = {
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table'"
-                    )
-                }
-                if "events" in tables:
-                    cols = _table_columns(conn, "events")
-                    if "date" in cols and "local_date" not in cols:
-                        _migrate_v1_to_v2(conn)
-                # date_mod already indexes the local_date prefix.
-                conn.execute("DROP INDEX IF EXISTS idx_events_date")
-                _execute_schema(conn)
-                conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
-                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (key, value) "
-                    "VALUES ('schema_version', ?)",
-                    (str(SCHEMA_VERSION),),
+        with self._connect(writable=True) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise sqlite3.OperationalError(f"unsupported schema version: {version}")
+            tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
                 )
+            }
+            if "events" in tables:
+                cols = _table_columns(conn, "events")
+                if "date" in cols and "local_date" not in cols:
+                    _migrate_v1_to_v2(conn)
+            # date_mod already indexes the local_date prefix.
+            conn.execute("DROP INDEX IF EXISTS idx_events_date")
+            _execute_schema(conn)
+            conn.execute(f"PRAGMA application_id = {APPLICATION_ID}")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) "
+                "VALUES ('schema_version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
         # The keystroke DB contains typed text (including passphrases):
         # lock it down so no other local user can read it.
         try:
@@ -312,6 +401,22 @@ class KeyStore:
         finally:
             conn.close()
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Open a read-only WAL snapshot shared across multi-query reads.
+
+        Starting a deferred transaction and executing a trivial read pins the
+        WAL snapshot so concurrent daemon commits cannot skew totals or scans.
+        """
+        with self._connect() as conn:
+            conn.execute("BEGIN DEFERRED")
+            conn.execute("SELECT 1").fetchone()
+            try:
+                yield conn
+            finally:
+                if conn.in_transaction:
+                    conn.rollback()
+
     def open_writer(self) -> sqlite3.Connection:
         """Open a long-lived writer connection. Caller owns the lifetime."""
         # Ensure parent exists so sqlite can create the file; chmod will be done in init_db.
@@ -332,9 +437,8 @@ class KeyStore:
             with conn:
                 conn.executemany(_INSERT_SQL, payload)
             return len(rows)
-        with self._connect(writable=True) as owned:
-            with owned:
-                owned.executemany(_INSERT_SQL, payload)
+        with self._connect(writable=True) as owned, owned:
+            owned.executemany(_INSERT_SQL, payload)
         return len(rows)
 
     def optimize(self) -> None:
@@ -402,20 +506,28 @@ class KeyStore:
         return result
 
     def hourly_totals(self, day: str) -> list[tuple[int, int]]:
+        # Derive hour from minute_of_day so idx_events_date_mod is a covering index.
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT hour, COUNT(*) AS c FROM events "
-                "WHERE local_date = ? GROUP BY hour ORDER BY hour",
+                "SELECT minute_of_day / 60 AS h, COUNT(*) AS c FROM events "
+                "WHERE local_date = ? GROUP BY h ORDER BY h",
                 (day,),
             ).fetchall()
         counts = {int(h): int(c) for h, c in rows}
         return [(h, counts.get(h, 0)) for h in range(24)]
 
-    def active_minutes(self, start: datetime, end: datetime) -> int:
+    def active_minutes(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> int:
         lo = int(start.timestamp() * 1000)
         hi = int(end.timestamp() * 1000)
-        with self._connect() as conn:
-            row = conn.execute(
+        ctx = nullcontext(conn) if conn is not None else self._connect()
+        with ctx as c:
+            row = c.execute(
                 "SELECT COUNT(*) AS c FROM ("
                 "  SELECT 1 FROM events"
                 "  WHERE ts_ms >= ? AND ts_ms < ?"
@@ -425,11 +537,18 @@ class KeyStore:
             ).fetchone()
         return int(row[0])
 
-    def kind_totals(self, start: datetime, end: datetime) -> dict[str, int]:
+    def kind_totals(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> dict[str, int]:
         lo = int(start.timestamp() * 1000)
         hi = int(end.timestamp() * 1000)
-        with self._connect() as conn:
-            rows = conn.execute(
+        ctx = nullcontext(conn) if conn is not None else self._connect()
+        with ctx as c:
+            rows = c.execute(
                 "SELECT kind, COUNT(*) AS c FROM events "
                 "WHERE ts_ms >= ? AND ts_ms < ? GROUP BY kind",
                 (lo, hi),
@@ -441,6 +560,8 @@ class KeyStore:
         limit: int = 20,
         start: datetime | None = None,
         end: datetime | None = None,
+        *,
+        conn: sqlite3.Connection | None = None,
     ) -> list[tuple[str, int]]:
         limit = max(1, min(int(limit), 1000))
         if start is not None and end is not None:
@@ -460,8 +581,9 @@ class KeyStore:
                 "GROUP BY key_name ORDER BY c DESC LIMIT ?"
             )
             params = (limit,)
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+        ctx = nullcontext(conn) if conn is not None else self._connect()
+        with ctx as c:
+            rows = c.execute(sql, params).fetchall()
         return [(str(k), int(c)) for k, c in rows]
 
     def printable_frequency(
@@ -469,6 +591,8 @@ class KeyStore:
         limit: int = 20,
         start: datetime | None = None,
         end: datetime | None = None,
+        *,
+        conn: sqlite3.Connection | None = None,
     ) -> list[tuple[str, int]]:
         limit = max(1, min(int(limit), 1000))
         if start is not None and end is not None:
@@ -489,13 +613,15 @@ class KeyStore:
                 "GROUP BY char ORDER BY c DESC LIMIT ?"
             )
             params = (limit,)
-        with self._connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
+        ctx = nullcontext(conn) if conn is not None else self._connect()
+        with ctx as c:
+            rows = c.execute(sql, params).fetchall()
         return [(str(c), int(n)) for c, n in rows]
 
     def recent(self, limit: int = 30) -> list[EventRow]:
         limit = max(1, min(int(limit), 1000))
         with self._connect() as conn:
+            conn.row_factory = None
             rows = conn.execute(
                 "SELECT ts_us, ts_ms, local_date, hour, minute, minute_of_day, "
                 "weekday, key_name, keycode, char, kind, device "
@@ -533,6 +659,7 @@ class KeyStore:
         lo = int(start.timestamp() * 1000)
         hi = int(end.timestamp() * 1000)
         with self._connect() as conn:
+            conn.row_factory = None
             cur = conn.execute(
                 "SELECT ts_us, ts_ms, local_date, hour, minute, minute_of_day, "
                 "weekday, key_name, keycode, char, kind, device "
@@ -541,6 +668,33 @@ class KeyStore:
             )
             for r in cur:
                 yield EventRow(*r)
+
+    def iter_transcript(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        conn: sqlite3.Connection | None = None,
+    ) -> Iterator[tuple[int, str, str | None]]:
+        """Stream minimal (ts_ms, kind, char) tuples for transcript rendering."""
+        lo = int(start.timestamp() * 1000)
+        hi = int(end.timestamp() * 1000)
+        ctx = nullcontext(conn) if conn is not None else self._connect()
+        with ctx as c:
+            prev_factory = c.row_factory
+            c.row_factory = None
+            try:
+                cur = c.execute(
+                    "SELECT ts_ms, kind, char FROM events "
+                    "WHERE ts_ms >= ? AND ts_ms < ? "
+                    "AND kind IN ('printable', 'backspace', 'delete', 'enter', 'tab') "
+                    "ORDER BY ts_ms, ts_us, id",
+                    (lo, hi),
+                )
+                for r in cur:
+                    yield int(r[0]), str(r[1]), r[2]
+            finally:
+                c.row_factory = prev_factory
 
 
 class EventWriter:
@@ -655,9 +809,8 @@ class EventWriter:
                         except queue.Empty:
                             break
                     self._retry = batch
-                if not self._flush(conn):
-                    if self._closing.wait(0.5):
-                        break
+                if not self._flush(conn) and self._closing.wait(0.5):
+                    break
         except Exception as exc:
             self._error = exc
             logger.exception("Writer thread failed")

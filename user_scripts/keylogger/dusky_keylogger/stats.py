@@ -96,7 +96,17 @@ def summarize(
     store: KeyStore, period: str = "today", limit_keys: int = 12
 ) -> PeriodStats:
     start, end = period_range(period)
-    kinds = store.kind_totals(start, end)
+    if hasattr(store, "read_snapshot"):
+        with store.read_snapshot() as conn:
+            kinds = store.kind_totals(start, end, conn=conn)
+            active_minutes = store.active_minutes(start, end, conn=conn)
+            top_keys = store.top_keys(limit_keys, start, end, conn=conn)
+            top_chars = store.printable_frequency(limit_keys, start, end, conn=conn)
+    else:
+        kinds = store.kind_totals(start, end)
+        active_minutes = store.active_minutes(start, end)
+        top_keys = store.top_keys(limit_keys, start, end)
+        top_chars = store.printable_frequency(limit_keys, start, end)
     stats = PeriodStats(period=period, start=start, end=end)
     stats.total_keys = sum(kinds.values())
     stats.printable = kinds.get(kc.KIND_PRINTABLE, 0)
@@ -109,9 +119,9 @@ def summarize(
     stats.navigation = kinds.get(kc.KIND_NAVIGATION, 0)
     stats.function = kinds.get(kc.KIND_FUNCTION, 0)
     stats.other = kinds.get(kc.KIND_OTHER, 0)
-    stats.active_minutes = store.active_minutes(start, end)
-    stats.top_keys = store.top_keys(limit_keys, start, end)
-    stats.top_chars = store.printable_frequency(limit_keys, start, end)
+    stats.active_minutes = active_minutes
+    stats.top_keys = top_keys
+    stats.top_chars = top_chars
     return stats
 
 

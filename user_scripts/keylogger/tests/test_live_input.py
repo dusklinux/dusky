@@ -99,7 +99,9 @@ def test_virtual_keyboard_mask_capture_and_hotplug(monkeypatch):
 def test_live_daemon_sqlite_notify_and_sigterm(tmp_path, monkeypatch):
     import signal
     import socket
+
     from evdev import InputDevice, UInput, ecodes
+
     from dusky_keylogger import daemon as dm
     name = f"Dusky audit daemon {uuid.uuid4()}"
     monkeypatch.setenv("DUSKY_DEVICE_FILTER", name)

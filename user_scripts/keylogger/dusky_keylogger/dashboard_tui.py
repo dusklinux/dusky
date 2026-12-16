@@ -46,8 +46,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from rich.console import Console
 from rich.color import Color, ColorParseError
+from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
@@ -58,17 +58,22 @@ from rich.text import Text
 # ---------------------------------------------------------------------------
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from dusky_keylogger.daemon import default_data_dir
-    from dusky_keylogger.stats import card_totals, hourly_series, summarize, period_range
-    from dusky_keylogger.storage import KeyStore
-    from dusky_keylogger import keycodes as kc
     from dusky_keylogger import __version__
+    from dusky_keylogger import keycodes as kc
+    from dusky_keylogger.daemon import default_data_dir
+    from dusky_keylogger.stats import (
+        card_totals,
+        hourly_series,
+        period_range,
+        summarize,
+    )
+    from dusky_keylogger.storage import KeyStore
 else:
-    from .daemon import default_data_dir
-    from .stats import card_totals, hourly_series, summarize, period_range
-    from .storage import KeyStore
-    from . import keycodes as kc
     from . import __version__
+    from . import keycodes as kc
+    from .daemon import default_data_dir
+    from .stats import card_totals, hourly_series, period_range, summarize
+    from .storage import KeyStore
 
 # ---------------------------------------------------------------------------
 # Theme / paths — never hardcode username, always Path.home() / expanduser
@@ -199,6 +204,19 @@ FRIENDLY_KEY_NAMES: dict[str, str] = {
 }
 
 
+def _safe_text(value: Any, *, allow_tabs: bool = False) -> str:
+    """Escape control characters so DB values cannot emit terminal escapes."""
+    text = str(value)
+    if text.isprintable():
+        return text
+    return "".join(
+        ch
+        if ch.isprintable() or (allow_tabs and ch == "\t")
+        else f"\\x{ord(ch):02x}"
+        for ch in text
+    )
+
+
 def humanize_key(k: str) -> str:
     """Return a human-friendly label for an evdev KEY_ name.
 
@@ -206,16 +224,16 @@ def humanize_key(k: str) -> str:
     KEY_F5 -> F5, KEY_KP5 -> KP 5.
     """
     if not isinstance(k, str):
-        return str(k)
+        return _safe_text(k)
     if k in FRIENDLY_KEY_NAMES:
         return FRIENDLY_KEY_NAMES[k]
     if k.startswith("KEY_"):
         body = k[4:]
         if len(body) == 1:
-            return body
+            return _safe_text(body)
         # Title-case multi-word, e.g. KEY_PAGE_UP -> Page Up (but we already map)
-        return body.replace("_", " ").title()
-    return k
+        return _safe_text(body.replace("_", " ").title())
+    return _safe_text(k)
 
 
 def humanize_char(c: str | None) -> str:
@@ -233,7 +251,7 @@ def humanize_char(c: str | None) -> str:
     # Control / non-printable fallback
     if len(c) == 1 and ord(c) < 32:
         return f"␍ {ord(c):02d}"
-    return c
+    return _safe_text(c)
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +361,7 @@ def format_duration_minutes(m: int) -> str:
 def make_bar(pct: float, colors: dict[str, str], width: int = 20) -> Text:
     """High-contrast bar: bold accent filled, visible muted empty (no dim)."""
     pct = max(0.0, min(100.0, float(pct)))
-    filled = int(round(pct / 100.0 * width))
+    filled = round(pct / 100.0 * width)
     filled = max(0, min(width, filled))
     empty = width - filled
     accent = colors.get("accent", "#ffb779")
@@ -367,7 +385,7 @@ def make_bar_text(
 ) -> Text:
     """Bar for table rows — high contrast variant of screentime's make_bar_text."""
     pct = max(0.0, min(100.0, float(pct)))
-    filled = int(round(pct / 100.0 * width))
+    filled = round(pct / 100.0 * width)
     filled = max(0, min(width, filled))
     empty = width - filled
     accent = colors.get("accent", "#ffb779")
@@ -447,8 +465,17 @@ def _transcript_snapshot(store: Any, period: str) -> tuple[list[tuple[str, str]]
     return _cached(store, ("transcript_snapshot", period), compute)
 
 
+def _store_ready(store: Any) -> bool:
+    if store is None:
+        return False
+    path = getattr(store, "path", None)
+    return True if path is None else Path(path).exists()
+
+
 def _transcript_entries(store: Any, period: str) -> list[tuple[str, str]]:
     """Build (HH:MM:SS, text) transcript lines for a period, newest last."""
+    if not _store_ready(store):
+        return [("--:--:--", "[no typed text]")]
     try:
         start, end = period_range(period)
     except Exception as e:
@@ -458,31 +485,47 @@ def _transcript_entries(store: Any, period: str) -> list[tuple[str, str]]:
     entries: list[tuple[str, str]] = []
     cur_text: list[str] = []
     cur_time: str | None = None
-    try:
-        for row in store.iter_between(start, end):
+    last_sec = -1
+    last_tstr = "--:--:--"
+
+    def _fmt_ts(ts_ms: int) -> str:
+        nonlocal last_sec, last_tstr
+        sec = ts_ms // 1000
+        if sec != last_sec:
+            last_sec = sec
             try:
-                t_str = datetime.fromtimestamp(row.ts_ms / 1000).strftime("%H:%M:%S")
-            except Exception:
-                t_str = "--:--:--"
-            if row.kind == kc.KIND_PRINTABLE and row.char:
+                t = time.localtime(sec)
+                last_tstr = f"{t.tm_hour:02d}:{t.tm_min:02d}:{t.tm_sec:02d}"
+            except (OSError, OverflowError, ValueError):
+                last_tstr = "--:--:--"
+        return last_tstr
+
+    try:
+        rows_iter = (
+            store.iter_transcript(start, end)
+            if hasattr(store, "iter_transcript")
+            else ((r.ts_ms, r.kind, r.char) for r in store.iter_between(start, end))
+        )
+        for ts_ms, kind, char in rows_iter:
+            if kind == kc.KIND_PRINTABLE and char:
                 if cur_time is None:
-                    cur_time = t_str
-                cur_text.append(row.char)
-            elif row.kind == kc.KIND_BACKSPACE:
+                    cur_time = _fmt_ts(ts_ms)
+                cur_text.append(char)
+            elif kind == kc.KIND_BACKSPACE:
                 if cur_time is None:
-                    cur_time = t_str
+                    cur_time = _fmt_ts(ts_ms)
                 cur_text.append("⌫")
-            elif row.kind == kc.KIND_ENTER:
-                entries.append((cur_time or t_str, "".join(cur_text)))
+            elif kind == kc.KIND_ENTER:
+                entries.append((cur_time or _fmt_ts(ts_ms), "".join(cur_text)))
                 cur_text = []
                 cur_time = None
-            elif row.kind == kc.KIND_TAB:
+            elif kind == kc.KIND_TAB:
                 if cur_time is None:
-                    cur_time = t_str
+                    cur_time = _fmt_ts(ts_ms)
                 cur_text.append("\t")
-            elif row.kind == kc.KIND_DELETE:
+            elif kind == kc.KIND_DELETE:
                 if cur_time is None:
-                    cur_time = t_str
+                    cur_time = _fmt_ts(ts_ms)
                 cur_text.append("⌦")
         if cur_text:
             entries.append((cur_time or "--:--:--", "".join(cur_text)))
@@ -536,54 +579,6 @@ def _render_view_tabs(view: str, colors: dict[str, str]) -> Text:
     return t
 
 
-def render_cards_panel(cards: dict[str, int], colors: dict[str, str]) -> Table:
-    """4 period total cards — high contrast, fg primary."""
-    fg = colors.get("fg", "#efe0d5")
-    accent = colors.get("accent", "#ffb779")
-    muted = colors.get("muted", "#a08c7a")
-    tbl = Table(box=None, expand=True, show_header=False, pad_edge=False)
-    for _ in PERIOD_LIST:
-        tbl.add_column(justify="center", ratio=1)
-    # Header row: labels use fg (high contrast)
-    tbl.add_row(*[Text(PERIOD_LABELS[p], style=f"bold {fg}", justify="center") for p in PERIOD_LIST])
-    # Value row: accent bold
-    tbl.add_row(*[Text(f"{cards.get(p, 0):,}", style=f"bold {accent}", justify="center") for p in PERIOD_LIST])
-    # Sub-label
-    tbl.add_row(*[Text("keys", style=f"{muted}", justify="center") for _ in PERIOD_LIST])
-    return tbl
-
-
-def render_overview_metrics(stats: Any, colors: dict[str, str]) -> Table:
-    """Only 6 essential metrics (decluttered). Primary text uses fg, zebra-striped, bar close to value."""
-    fg = colors.get("fg", "#efe0d5")
-    accent = colors.get("accent", "#ffb779")
-    muted = colors.get("muted", "#a08c7a")
-    cursor_bg = colors.get("cursor_bg", "#2a221c")
-    tbl = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 0))
-    tbl.add_column("Metric", style=f"bold {fg}", ratio=1, no_wrap=True, overflow="ellipsis")
-    tbl.add_column("Value", style=f"bold {accent}", justify="right", width=8, no_wrap=True)
-    tbl.add_column("Bar", width=16, no_wrap=True)
-    tbl.add_column("Pct", width=5, justify="right", no_wrap=True)
-    total = max(1, stats.total_keys)
-    essential = [
-        ("Total keystrokes", stats.total_keys, 100.0),
-        ("Printable", stats.printable, stats.printable / total * 100.0),
-        ("Backspace", stats.backspace, stats.backspace / total * 100.0),
-        ("Enter", stats.enter, stats.enter / total * 100.0),
-        ("Modifiers", stats.modifiers, stats.modifiers / total * 100.0),
-        ("Active minutes", stats.active_minutes, min(100.0, stats.active_minutes / 60 * 10)),
-    ]
-    for idx, (label, value, pct) in enumerate(essential):
-        is_even = (idx % 2 == 0)
-        row_bg = f" on {cursor_bg}" if is_even else ""
-        bar = make_bar(pct, colors, width=16)
-        lbl = Text(label, style=f"bold {fg}{row_bg}" if idx == 0 else f"{fg}{row_bg}")
-        val = Text(f"{value:,}", style=f"bold {accent}{row_bg}")
-        pct_txt = Text(f"{pct:.0f}%", style=f"{muted}{row_bg}")
-        tbl.add_row(lbl, val, bar, pct_txt, style=row_bg.strip() if row_bg else None)
-    return tbl
-
-
 def render_kpis_panel(stats: Any, colors: dict[str, str]) -> Text:
     """KPIs line: KPM, WPM, backspace ratio — high contrast."""
     fg = colors.get("fg", "#efe0d5")
@@ -606,23 +601,44 @@ def render_kpis_panel(stats: Any, colors: dict[str, str]) -> Text:
     return t
 
 
-def render_hourly_panel(store: KeyStore, colors: dict[str, str], day: str | None = None) -> Table:
-    """Hourly histogram (0–23) — bars use high-contrast accent, zebra-striped."""
+def render_hourly_panel(
+    store: Any,
+    colors: dict[str, str],
+    day: str | None = None,
+    bucket_hours: int = 1,
+) -> Table:
+    """Hourly histogram — buckets keep the full day visible on short terminals.
+
+    ``bucket_hours`` > 1 aggregates adjacent hours (e.g. 3 → 00–02, 03–05),
+    so a 16-row content area shows the whole day instead of cropping it.
+    """
     fg = colors.get("fg", "#efe0d5")
     accent = colors.get("accent", "#ffb779")
     cursor_bg = colors.get("cursor_bg", "#2a221c")
     if day is None:
         day = datetime.now().strftime("%Y-%m-%d")
-    try:
-        hourly = _cached(store, ("hourly", day), lambda: hourly_series(store, day))
-    except Exception as e:
-        log_error(f"hourly_series error: {e}")
+    if not _store_ready(store):
         hourly = [(h, 0) for h in range(24)]
+    else:
+        try:
+            hourly = _cached(store, ("hourly", day), lambda: hourly_series(store, day))
+        except Exception as e:
+            log_error(f"hourly_series error: {e}")
+            hourly = [(h, 0) for h in range(24)]
+    bucket_hours = max(1, min(24, int(bucket_hours)))
+    if bucket_hours > 1:
+        # Pad the final partial bucket with zeroes so all 24 hours remain
+        # represented; range labels stay exact (e.g. 22–23).
+        counts = dict(hourly)
+        hourly = [
+            (h, sum(counts.get(h + offset, 0) for offset in range(bucket_hours)))
+            for h in range(0, 24, bucket_hours)
+        ]
     max_v = max((v for _, v in hourly), default=1)
     if max_v == 0:
         max_v = 1
     tbl = Table(box=None, expand=True, show_header=True, header_style=f"bold {accent}", pad_edge=False)
-    tbl.add_column("Hour", style=f"bold {fg}", width=5, justify="right", no_wrap=True)
+    tbl.add_column("Hour", style=f"bold {fg}", width=7, justify="right", no_wrap=True)
     tbl.add_column("Keys", style=f"bold {accent}", width=7, justify="right", no_wrap=True)
     tbl.add_column("Activity", ratio=1, no_wrap=True)
     for idx, (h, v) in enumerate(hourly):
@@ -630,7 +646,12 @@ def render_hourly_panel(store: KeyStore, colors: dict[str, str], day: str | None
         bar = make_bar(pct, colors, width=18)
         is_even = (idx % 2 == 0)
         row_bg = f" on {cursor_bg}" if is_even else ""
-        hour_lbl = Text(f"{h:02d}:00", style=f"bold {fg}{row_bg}")
+        if bucket_hours == 1:
+            label = f"{h:02d}:00"
+        else:
+            span = min(24, h + bucket_hours) - 1
+            label = f"{h:02d}–{span:02d}"
+        hour_lbl = Text(label, style=f"bold {fg}{row_bg}")
         val_style = f"bold {accent}{row_bg}" if v == max_v and v > 0 else f"bold {fg}{row_bg}"
         val = Text(f"{v:,}", style=val_style)
         tbl.add_row(hour_lbl, val, bar, style=row_bg.strip() if row_bg else None)
@@ -788,7 +809,10 @@ def render_transcript_panel(
     tbl.add_column("Time", style=f"{colors.get('warning', '#e3c0a5')}", width=8, justify="center", no_wrap=True)
     tbl.add_column("Text", style=f"{fg}", ratio=1, overflow="fold", no_wrap=False)
     for idx, (t_str, line) in enumerate(window, start=scroll + 1):
-        display = line if len(line) < 500 else line[:500] + " …"
+        display = _safe_text(
+            line if len(line) < 500 else line[:500] + " …",
+            allow_tabs=True,
+        )
         is_even = (idx % 2 == 0)
         row_bg = f" on {colors.get('cursor_bg', '#2a221c')}" if is_even else ""
         tbl.add_row(
@@ -813,11 +837,14 @@ def render_recent_panel(store: KeyStore, colors: dict[str, str], scroll: int = 0
     warning = colors.get("warning", "#e3c0a5")
     cursor_bg = colors.get("cursor_bg", "#2a221c")
     # Fetch larger pool to allow scrolling (100 rows); cached per data change
-    try:
-        rows = _cached(store, ("recent",), lambda: store.recent(100))
-    except Exception as e:
-        log_error(f"recent fetch {e}")
+    if not _store_ready(store):
         rows = []
+    else:
+        try:
+            rows = _cached(store, ("recent",), lambda: store.recent(100))
+        except Exception as e:
+            log_error(f"recent fetch {e}")
+            rows = []
     total = len(rows)
     height = max(3, height)
     max_scroll = max(0, total - height)
@@ -837,8 +864,8 @@ def render_recent_panel(store: KeyStore, colors: dict[str, str], scroll: int = 0
             Text(dt, style=f"bold {fg}{row_bg}"),
             Text(humanize_key(r.key_name), style=f"bold {fg}{row_bg}"),
             Text(humanize_char(r.char) if r.char else "—", style=f"{success}{row_bg}"),
-            Text(str(r.kind), style=f"{warning}{row_bg}"),
-            Text(str(r.device)[:24], style=f"{muted}{row_bg}"),
+            Text(_safe_text(r.kind), style=f"{warning}{row_bg}"),
+            Text(_safe_text(str(r.device)[:24]), style=f"{muted}{row_bg}"),
             style=row_bg.strip() if row_bg else None,
         )
     for _ in range(height - len(window)):
@@ -861,13 +888,21 @@ def render_recent_panel(store: KeyStore, colors: dict[str, str], scroll: int = 0
 # ---------------------------------------------------------------------------
 
 def _build_overview_layout(
-    stats: Any, cards: dict[str, int], store: KeyStore, colors: dict[str, str], period: str
+    stats: Any,
+    cards: dict[str, int],
+    store: Any,
+    colors: dict[str, str],
+    period: str,
+    available_height: int = 24,
 ) -> Table:
-    """Overview — elegant, intuitive, high-contrast, decluttered.
+    """Overview that adapts to the terminal instead of cropping the histogram.
 
-    Decluttered: single hero total for selected period (not 4 big cards),
-    compact period-totals row secondary, metrics zebra with bar close to value,
-    full-width Rules, KPIs + hourly. Daily/keys live in dedicated tabs.
+    Fixed essentials always render: hero total, period totals, and the
+    breakdown metrics.  On taller terminals we add separators and the KPI
+    line; whatever height remains goes to the hourly histogram, which is
+    bucketed (2h, 3h, ...) so the full 24-hour day stays visible.  When fewer
+    than four histogram rows fit, the histogram is omitted rather than
+    rendering a cropped, misleading fragment.
     """
     from rich.rule import Rule
 
@@ -879,8 +914,16 @@ def _build_overview_layout(
     cursor_bg = colors.get("cursor_bg", "#2a221c")
     period_label = PERIOD_LABELS.get(period, period.title())
 
+    budget = max(4, int(available_height or 24))
+    # Very short terminals drop the period strip and breakdown title first;
+    # the hero and metric rows are the last thing to go.
+    compact = budget < 9
+    show_kpi = budget >= 10
+    show_rules = budget >= 24
+
     grid = Table.grid(expand=True, padding=(0, 0))
     grid.add_column(ratio=1)
+    rows_used = 0
 
     # Hero — single big number for selected period (high-contrast, not dim)
     hero = Text(justify="center", overflow="fold", no_wrap=False)
@@ -895,20 +938,29 @@ def _build_overview_layout(
     hero.append(f"{stats.keys_per_minute:.1f} KPM", style=f"bold {warning}")
     hero.append(")", style=f"bold {fg}")
     grid.add_row(hero)
+    rows_used += 1
 
-    grid.add_row(Rule(style=accent))
+    if show_rules:
+        grid.add_row(Rule(style=accent))
+        rows_used += 1
 
     # Period context — secondary but still readable (high contrast, not dim)
-    tiny = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 0))
-    for _ in PERIOD_LIST:
-        tiny.add_column(justify="center", ratio=1)
-    tiny.add_row(*[Text(PERIOD_LABELS[p], style=f"bold {accent}" if p == period else f"bold {fg}", justify="center") for p in PERIOD_LIST])
-    tiny.add_row(*[Text(f"{cards.get(p, 0):,}", style=f"bold {accent}" if p == period else f"bold {warning}", justify="center") for p in PERIOD_LIST])
-    grid.add_row(tiny)
-    grid.add_row(Rule(style=muted))
+    if not compact:
+        tiny = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 0))
+        for _ in PERIOD_LIST:
+            tiny.add_column(justify="center", ratio=1)
+        tiny.add_row(*[Text(PERIOD_LABELS[p], style=f"bold {accent}" if p == period else f"bold {fg}", justify="center") for p in PERIOD_LIST])
+        tiny.add_row(*[Text(f"{cards.get(p, 0):,}", style=f"bold {accent}" if p == period else f"bold {warning}", justify="center") for p in PERIOD_LIST])
+        grid.add_row(tiny)
+        rows_used += 2
 
-    # Breakdown — elegant, bar CLOSE to value (no far gap), zebra for scan
-    grid.add_row(Text(f"Breakdown — {period_label}", style=f"bold {accent}"))
+        if show_rules:
+            grid.add_row(Rule(style=muted))
+            rows_used += 1
+
+        # Breakdown — bar CLOSE to value (no far gap), zebra for scan
+        grid.add_row(Text(f"Breakdown — {period_label}", style=f"bold {accent}"))
+        rows_used += 1
     metrics_table = Table(box=None, expand=True, show_header=False, pad_edge=False, padding=(0, 0))
     metrics_table.add_column("Metric", style=f"bold {fg}", ratio=2, no_wrap=True, overflow="ellipsis")
     metrics_table.add_column("Value", style=f"bold {accent}", justify="right", width=8, no_wrap=True)
@@ -921,6 +973,8 @@ def _build_overview_layout(
         ("Modifiers", stats.modifiers, stats.modifiers / total * 100.0),
         ("Active min", stats.active_minutes, min(100.0, stats.active_minutes / 60 * 10)),
     ]
+    if compact:
+        essential = essential[: max(1, budget - rows_used)]
     for idx, (label, value, pct) in enumerate(essential):
         is_even = (idx % 2 == 0)
         row_bg = f" on {cursor_bg}" if is_even else ""
@@ -928,19 +982,26 @@ def _build_overview_layout(
         lbl = Text(label, style=f"{fg}{row_bg}")
         val = Text(f"{value:,}", style=f"bold {accent}{row_bg}")
         metrics_table.add_row(lbl, val, bar, style=row_bg.strip() if row_bg else None)
-    metrics_panel = Panel(
-        metrics_table,
-        border_style=accent,
-        padding=(0, 1),
-        title=f"[bold {accent}]Breakdown[/] [bold {fg}]• {stats.total_keys:,} total[/]",
-    )
-    grid.add_row(metrics_panel)
+    grid.add_row(metrics_table)
+    rows_used += len(essential)
 
-    grid.add_row(Rule(style=accent))
-    grid.add_row(render_kpis_panel(stats, colors))
-    grid.add_row(Rule(style=accent))
-    grid.add_row(Text(f"Hourly — {datetime.now().strftime('%Y-%m-%d')}", style=f"bold {accent}"))
-    grid.add_row(render_hourly_panel(store, colors))
+    if show_kpi:
+        if show_rules:
+            grid.add_row(Rule(style=accent))
+            rows_used += 1
+        grid.add_row(render_kpis_panel(stats, colors))
+        rows_used += 1
+
+    # Hourly: optional rule + title + table header + at least four bucket rows.
+    rule_cost = 1 if show_rules else 0
+    hourly_rows = budget - rows_used - rule_cost - 2
+    if hourly_rows >= 4:
+        buckets = min(24, hourly_rows)
+        bucket_hours = -(-24 // buckets)  # ceil division keeps all hours covered
+        if show_rules:
+            grid.add_row(Rule(style=accent))
+        grid.add_row(Text(f"Hourly — {datetime.now().strftime('%Y-%m-%d')}", style=f"bold {accent}"))
+        grid.add_row(render_hourly_panel(store, colors, bucket_hours=bucket_hours))
     return grid
 
 
@@ -1000,6 +1061,7 @@ def _build_layout_impl(
             # Create dummy in-memory? Use temp
             store = None  # type: ignore
 
+    store_ok = _store_ready(store)
     # Gather aggregates only for views that display them.
     try:
         current_stats = (
@@ -1008,7 +1070,7 @@ def _build_layout_impl(
                 ("stats", period),
                 lambda: summarize(store, period, limit_keys=1000),  # type: ignore[arg-type]
             )
-            if store is not None and view in {"overview", "keys", "chars"}
+            if store_ok and view in {"overview", "keys", "chars"}
             else None
         )
     except Exception as e:
@@ -1017,7 +1079,7 @@ def _build_layout_impl(
     try:
         cards = (
             _cached(store, ("cards",), lambda: card_totals(store))  # type: ignore[arg-type]
-            if store is not None and view == "overview"
+            if store_ok and view == "overview"
             else {p: 0 for p in PERIOD_LIST}
         )
     except Exception as e:
@@ -1026,7 +1088,8 @@ def _build_layout_impl(
 
     # Fallback empty stats object for rendering when DB missing
     if current_stats is None:
-        from dataclasses import dataclass, field as _field
+        from dataclasses import dataclass
+        from dataclasses import field as _field
 
         @dataclass
         class _Empty:
@@ -1079,7 +1142,7 @@ def _build_layout_impl(
     footer = Text(overflow="ellipsis", no_wrap=True)
     footer.append(" Controls: ", style=f"bold {muted}")
     footer.append("[1-4] Period", style=f"{fg}")
-    footer.append("  [Tab/Shift+Tab] View  ", style=f"{fg}")
+    footer.append("  [Tab/⇧Tab/⌫] View  ", style=f"{fg}")
     footer.append("[j/k/↑↓] Scroll", style=f"bold {fg}")
     footer.append("  [PgUp/PgDn] Page  ", style=f"{fg}")
     footer.append("[Q/Esc] Quit", style=f"bold {accent}")
@@ -1087,14 +1150,16 @@ def _build_layout_impl(
     # Content area height budgeting
     # Header(1) + period_tabs(1) + view_tabs(1) + footer(1) + borders(2) = 6 chrome lines
     # Content height = console_height - chrome - padding
-    content_height = max(8, console_height - 8)
+    content_height = max(4, console_height - 8)
 
     # Dispatch view
     content: Any
     subtitle_extra = ""
 
     if view == "overview":
-        content = _build_overview_layout(current_stats, cards, store, colors, period)  # type: ignore[arg-type]
+        content = _build_overview_layout(  # type: ignore[arg-type]
+            current_stats, cards, store, colors, period, available_height=content_height
+        )
     elif view == "keys":
         # Keys tab — full keys table, scrollable (use scrolls['keys'])
         kh = max(8, content_height - 2)
@@ -1120,7 +1185,7 @@ def _build_layout_impl(
         # Efficient clamp via helper; caller (run_live_dashboard) handles auto-follow to bottom.
         # Do NOT force scroll==0 to bottom here — that would trap user at bottom.
         try:
-            if store is not None:
+            if store_ok:
                 total_lines = _transcript_line_count(store, period)
                 max_s = max(0, total_lines - th)
                 scrolls["transcript"] = max(0, min(int(scrolls.get("transcript", scroll)), max_s))
@@ -1138,7 +1203,7 @@ def _build_layout_impl(
         try:
             recent_rows = (
                 _cached(store, ("recent",), lambda: store.recent(100))  # type: ignore[arg-type,union-attr]
-                if store is not None
+                if store_ok
                 else []
             )
             total_r = len(recent_rows)
@@ -1202,19 +1267,21 @@ def set_terminal_cbreak(fd: int) -> list[Any]:
 
 
 def restore_terminal(fd: int, old_settings: list[Any], old_flags: int | None = None) -> None:
+    # Cleanup runs from `finally`; it must never mask the original failure even
+    # if the terminal vanished mid-run.
     try:
         sys.stdout.write(_MOUSE_OFF + _CURSOR_SHOW + _CLEAR_HOME)
         sys.stdout.flush()
-    except Exception:
+    except (OSError, ValueError):
         pass
     if old_flags is not None:
         try:
             fcntl.fcntl(fd, fcntl.F_SETFL, old_flags)
-        except Exception:
+        except OSError:
             pass
     try:
         termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-    except Exception:
+    except OSError:
         pass
 
 
@@ -1222,7 +1289,7 @@ def _write_tty(data: str) -> None:
     try:
         sys.stdout.write(data)
         sys.stdout.flush()
-    except Exception:
+    except (OSError, ValueError):
         pass
 
 
@@ -1238,7 +1305,9 @@ def parse_input_sequence(buf: bytes) -> tuple[str | None, int]:
     if buf[0] == 0x1B:
         if len(buf) == 1:
             return None, 0
-        # SGR mouse: ESC [ < btn ; x ; y M/m  — 64 scroll_up, 65 scroll_down
+        # SGR mouse: ESC [ < btn ; x ; y M/m  — 64 scroll_up, 65 scroll_down.
+        # Shift/Meta/Ctrl add bits 2/3/4 to the button code; mask them off so
+        # Ctrl+wheel still scrolls instead of being silently ignored.
         if buf.startswith(b"\x1b[<"):
             for i in range(3, len(buf)):
                 if buf[i] in (ord("M"), ord("m")):
@@ -1246,12 +1315,12 @@ def parse_input_sequence(buf: bytes) -> tuple[str | None, int]:
                         body = buf[3:i].decode("ascii", errors="ignore")
                         parts = body.split(";")
                         if parts and parts[0].isdigit():
-                            bcode = int(parts[0])
+                            bcode = int(parts[0]) & ~0x1C
                             if bcode == 64:
                                 return "scroll_up", i + 1
                             if bcode == 65:
                                 return "scroll_down", i + 1
-                    except Exception:
+                    except ValueError:
                         pass
                     return None, i + 1
             return (None, 0) if len(buf) < 64 else (None, 1)
@@ -1279,12 +1348,11 @@ def parse_input_sequence(buf: bytes) -> tuple[str | None, int]:
                     if final == "Z":
                         # Shift+Tab — CSI Z (most terminals) or ESC [ Z
                         return "prev_view", i + 1
-                    if final == "u":
-                        # kitty keyboard protocol uses CSI ... u
-                        if num == "9":
-                            if ";2" in inner or ":2" in inner:
-                                return "prev_view", i + 1
-                            return "next_view", i + 1
+                    # kitty keyboard protocol uses CSI ... u
+                    if final == "u" and num == "9":
+                        if ";2" in inner or ":2" in inner:
+                            return "prev_view", i + 1
+                        return "next_view", i + 1
                     if final == "~":
                         if num == "5":
                             return "page_up", i + 1
@@ -1323,8 +1391,6 @@ def parse_input_sequence(buf: bytes) -> tuple[str | None, int]:
 
     ch = buf[:1]
     match ch:
-        case b"\x1b":
-            return "escape", 1
         case b"q" | b"Q":
             return "quit", 1
         case b"\x03":
@@ -1380,7 +1446,7 @@ def parse_input_sequence(buf: bytes) -> tuple[str | None, int]:
 class _DashCache:
     """Cache theme colors and store reference with TTLs."""
 
-    __slots__ = ("store", "colors", "colors_ts", "store_path")
+    __slots__ = ("colors", "colors_ts", "store", "store_path")
 
     def __init__(self, store_path: Path | None = None) -> None:
         self.store_path: Path | None = store_path
@@ -1422,34 +1488,6 @@ class _DashCache:
 
 
 # ---------------------------------------------------------------------------
-# Live pause/resume helpers (for future FZF etc)
-# ---------------------------------------------------------------------------
-
-def _pause_live(live: Live, fd: int, old_settings: list[Any]) -> None:
-    try:
-        live.stop()
-    except Exception as e:
-        log_error(f"live.stop: {e}")
-    _write_tty(_MOUSE_OFF + _CURSOR_SHOW + _CLEAR_HOME)
-    try:
-        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-    except Exception as e:
-        log_error(f"pause termios restore: {e}")
-
-
-def _resume_live(live: Live, fd: int) -> None:
-    try:
-        set_terminal_cbreak(fd)
-    except Exception as e:
-        log_error(f"resume cbreak: {e}")
-    _write_tty(_MOUSE_ON + _CURSOR_HIDE)
-    try:
-        live.start(refresh=True)
-    except Exception as e:
-        log_error(f"live.start: {e}")
-
-
-# ---------------------------------------------------------------------------
 # Main live dashboard loop
 # ---------------------------------------------------------------------------
 
@@ -1467,11 +1505,16 @@ def run_live_dashboard(store_path: str | Path | None = None) -> None:
         return
 
     fd = sys.stdin.fileno()
-    old_settings = set_terminal_cbreak(fd)
+    try:
+        old_settings = set_terminal_cbreak(fd)
+    except (OSError, termios.error) as e:
+        log_error(f"set_terminal_cbreak: {e}")
+        console.print(f"[bold red]Unable to configure terminal: {e}[/bold red]")
+        return
     old_flags: int | None = None
     try:
         old_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-    except Exception:
+    except OSError:
         pass
 
     _write_tty(_CLEAR_HOME + _MOUSE_ON + _CURSOR_HIDE)
@@ -1494,7 +1537,6 @@ def run_live_dashboard(store_path: str | Path | None = None) -> None:
     scrolls: dict[str, int] = {"transcript": 0, "recent": 0, "keys": 0, "chars": 0}
     _prev_transcript_total: int | None = None
     _prev_transcript_period: str | None = None
-    _prev_transcript_th: int | None = None
     _prev_view: str = view
 
     def build_panel() -> Panel:
@@ -1560,10 +1602,14 @@ def run_live_dashboard(store_path: str | Path | None = None) -> None:
                         case "force_quit":
                             running = False
                             break
-                        case "quit" | "escape" | "back":
+                        case "quit" | "escape":
                             # Esc/q quits from any view
                             running = False
                             break
+                        case "back":
+                            # Backspace steps back a view; quitting requires
+                            # the clearly advertised Esc/Q (or Ctrl-C).
+                            view = _get_cycled_view(view, -1)
                         case "up":
                             # Up arrow / k — scroll current view's scrollable pane
                             if view in ("transcript", "recent", "keys", "chars"):
@@ -1665,8 +1711,6 @@ def run_live_dashboard(store_path: str | Path | None = None) -> None:
                 # If user scrolled down viewing older, keep offset stable by shifting down.
                 try:
                     if view == "transcript" and cache.store is not None:
-                        content_height = max(8, console.height - 8)
-                        th = max(6, content_height - 2)
                         new_total = _transcript_line_count(cache.store, period)
                         prev_total = _prev_transcript_total
                         prev_period = _prev_transcript_period
@@ -1683,7 +1727,6 @@ def run_live_dashboard(store_path: str | Path | None = None) -> None:
                                 scrolls["transcript"] = 0
                         _prev_transcript_total = new_total
                         _prev_transcript_period = period
-                        _prev_transcript_th = th
                     _prev_view = view
                 except Exception as e:
                     log_error(f"transcript auto-follow {e}")
@@ -1727,7 +1770,7 @@ def main(store_path: str | Path | None = None) -> None:
             print("    Tab / Shift+Tab                    — view tabs (Overview Keys Chars Transcript Recent)")
             print("    j/k  ↑/↓  PgUp/PgDn  Wheel        — scroll Transcript/Recent")
             print("    q / Esc / Ctrl-C                   — quit")
-            print("")
+            print()
             print(f"  Theme: {THEME_FILE} (muted #a08c7a high contrast)")
             print(f"  Log:   {LOG_FILE}")
             print(f"  DB:    {Path.home() / '.config' / 'dusky' / 'settings' / 'keylogger' / 'data' / 'keys.db'}")

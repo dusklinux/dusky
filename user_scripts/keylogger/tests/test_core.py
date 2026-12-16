@@ -7,11 +7,12 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
-from dusky_keylogger import keycodes as kc
 from dusky_keylogger import daemon as dm
+from dusky_keylogger import keycodes as kc
 from dusky_keylogger import listener as lm
 from dusky_keylogger.listener import KeyEventClassifier, KeyPress
 from dusky_keylogger.storage import EventWriter, KeyStore, row_from_press
@@ -74,6 +75,33 @@ def test_known_codes_agree_with_evdev(code):
             assert value is None or isinstance(value, str)
 
 
+@pytest.mark.parametrize("code", range(0x160, 0x2BE))
+def test_extended_key_names_match_evdev(code):
+    from evdev import ecodes
+
+    name = kc.KEY_NAMES.get(code)
+    if code in ecodes.KEY and not kc.is_button(code):
+        assert name is not None, hex(code)
+    if name is not None:
+        assert getattr(ecodes, name) == code
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        (0x109, True), (0x10A, False), (0x10F, False),
+        (0x110, True), (0x117, True), (0x118, False),
+        (0x12B, True), (0x12C, False), (0x12F, True),
+        (0x130, True), (0x13E, True), (0x13F, False),
+        (0x140, True), (0x151, True), (0x152, False),
+        (0x220, True), (0x224, True), (0x227, True), (0x228, False),
+        (0x2C0, True), (0x2E7, True), (0x2E8, False),
+    ],
+)
+def test_is_button_exact_ranges(code, expected):
+    assert kc.is_button(code) is expected
+
+
 @pytest.mark.parametrize("value", [None, [], {}, 123, "", "   "])
 def test_malformed_config_paths_use_defaults(tmp_path, value):
     path = tmp_path / "config.json"
@@ -123,6 +151,42 @@ def test_store_roundtrip_and_boundaries(store):
             conn.execute("DELETE FROM events")
 
 
+def test_init_refuses_foreign_sqlite_databases(tmp_path):
+    foreign = tmp_path / "notes.db"
+    conn = sqlite3.connect(foreign)
+    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
+    conn.commit()
+    conn.close()
+    with pytest.raises(sqlite3.OperationalError, match="foreign SQLite database"):
+        KeyStore(foreign).init_db()
+    conn = sqlite3.connect(foreign)
+    try:
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall() == [("items",)]
+    finally:
+        conn.close()
+
+    mismatch = tmp_path / "mismatch.db"
+    conn = sqlite3.connect(mismatch)
+    conn.execute("PRAGMA application_id = 12345")
+    conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY)")
+    conn.commit()
+    conn.close()
+    with pytest.raises(sqlite3.OperationalError, match="application_id"):
+        KeyStore(mismatch).init_db()
+
+
+def test_init_refuses_wrong_shaped_legacy_events(tmp_path):
+    legacy_name = tmp_path / "other-events.db"
+    conn = sqlite3.connect(legacy_name)
+    conn.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT)")
+    conn.commit()
+    conn.close()
+    with pytest.raises(sqlite3.OperationalError, match="missing"):
+        KeyStore(legacy_name).init_db()
+
+
 def test_v1_migration_preserves_id_and_text(tmp_path):
     path = tmp_path / "legacy.db"
     conn = sqlite3.connect(path)
@@ -158,10 +222,12 @@ def test_newer_schema_is_not_overwritten(tmp_path):
 
 
 def test_collector_exclusion(store):
-    with store.collector_lock():
-        with pytest.raises(RuntimeError, match="already owns"):
-            with store.collector_lock():
-                pass
+    with (
+        store.collector_lock(),
+        pytest.raises(RuntimeError, match="already owns"),
+        store.collector_lock(),
+    ):
+        pass
     with store.collector_lock():
         pass
 
@@ -201,9 +267,8 @@ def test_timed_out_writer_retains_collector_lock(store):
             assert writer.submit([row_from_press(press())])
             wait_for(lambda: writer._queue.empty())
             assert not writer.close(timeout=0)
-        with pytest.raises(RuntimeError, match="already owns"):
-            with store.collector_lock():
-                pass
+        with pytest.raises(RuntimeError, match="already owns"), store.collector_lock():
+            pass
         with pytest.raises(RuntimeError, match="still owns"):
             writer.take_pending()
     finally:
@@ -236,7 +301,7 @@ def test_backpressure_hard_bound_order_and_recovery(tmp_path, caplog):
     class RecoveringWriter:
         accept = False
         calls = 0
-        accepted = []
+        accepted: ClassVar[list] = []
         def submit(self, rows):
             self.calls += 1
             if self.accept:
@@ -348,7 +413,7 @@ def test_watch_retry_after_missing_directory(tmp_path, monkeypatch):
     directory = tmp_path / "input"
     real_open = lm._open_inotify
     monkeypatch.setattr(lm, "_open_inotify", lambda _: real_open(str(directory)))
-    monkeypatch.setattr(lm, "_list_device_paths", lambda: [])
+    monkeypatch.setattr(lm, "_list_device_paths", list)
     listener = lm.KeyListener()
     async def run():
         await listener.start()
@@ -381,3 +446,53 @@ def test_repeated_dst_minutes_count_separately(store, monkeypatch):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+def test_read_snapshot_isolates_concurrent_writer(store):
+    now = datetime.now().replace(minute=0, second=0, microsecond=0)
+    ts_us = int(now.timestamp() * 1_000_000) + 5000
+    store.insert_many([row_from_press(press(kc.KEY_A, ts_us=ts_us))])
+    with store.read_snapshot() as snap_conn:
+        before_kinds = store.kind_totals(now, now + timedelta(hours=1), conn=snap_conn)
+        before_tx = list(store.iter_transcript(now, now + timedelta(hours=1), conn=snap_conn))
+        # Concurrent commit from another connection must not leak into snap_conn.
+        store.insert_many([row_from_press(press(kc.KEY_GRAVE, ts_us=ts_us + 1000))])
+        after_kinds = store.kind_totals(now, now + timedelta(hours=1), conn=snap_conn)
+        after_tx = list(store.iter_transcript(now, now + timedelta(hours=1), conn=snap_conn))
+        assert before_kinds == after_kinds == {kc.KIND_PRINTABLE: 1}
+        assert len(before_tx) == len(after_tx) == 1
+    assert store.total() == 2
+
+
+def test_hourly_totals_covering_index_matches_hours(store):
+    day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    rows = [
+        row_from_press(press(kc.KEY_A, ts_us=int((day + timedelta(hours=h, minutes=15)).timestamp() * 1_000_000)))
+        for h in (0, 5, 5, 13, 23)
+    ]
+    store.insert_many(rows)
+    totals = dict(store.hourly_totals(day.strftime("%Y-%m-%d")))
+    assert totals[0] == 1
+    assert totals[5] == 2
+    assert totals[13] == 1
+    assert totals[23] == 1
+    assert sum(totals.values()) == 5
+
+
+@pytest.mark.parametrize("wd_pid,expect_watchdog", [("", True), (str(os.getpid()), True), ("999999999", False), ("bad", False)])
+def test_watchdog_pid_handling(tmp_path, monkeypatch, wd_pid, expect_watchdog):
+    class SyntheticListener:
+        async def start(self): pass
+        async def stop(self): pass
+    monkeypatch.setattr(dm, "KeyListener", SyntheticListener)
+    monkeypatch.setattr(dm, "_setup_logging", lambda *_: None)
+    monkeypatch.setenv("WATCHDOG_USEC", "1000000")
+    monkeypatch.setenv("WATCHDOG_PID", wd_pid)
+    pings = []
+    monkeypatch.setattr(dm, "sd_notify", pings.append)
+    d = dm.Daemon(tmp_path, config=dict(dm.DEFAULT_CONFIG))
+    async def run():
+        asyncio.get_running_loop().call_later(0.05, d.stop_sync)
+        await asyncio.wait_for(d.run(), 2)
+    asyncio.run(run())
+    assert ("WATCHDOG=1" in pings) is expect_watchdog

@@ -30,8 +30,9 @@ from python.frontend.core_types import ConfigItem
 # The TUI router loads this file by path, outside this package directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # Share configuration defaults/path resolution with the daemon and CLI.
-from dusky_keylogger.daemon import default_config_path, load_config
 import shlex
+
+from dusky_keylogger.daemon import default_config_path, load_config
 
 load_config()
 
@@ -307,7 +308,7 @@ SCHEMA = {
             type_="action",
             default=_cli_action("devices"),
             group="Diagnostics",
-            extended_help="**List Keyboards**\n\nRuns `dusky devices` via venv python (discovers `EV_KEY <256` keyboards, respects `DUSKY_DEVICE_FILTER`).",
+            extended_help="**List Keyboards**\n\nRuns `dusky devices` via venv python (discovers non-BTN `EV_KEY` keyboards, respects `DUSKY_DEVICE_FILTER`).",
             force_interactive=True,
         ),
     ],
@@ -480,7 +481,10 @@ if __name__ == "__main__":
     script_path = Path(__file__).resolve()
     main_router = Path.home() / "user_scripts" / "dusky_tui" / "python" / "main" / "main.py"
     if main_router.exists():
-        sys.exit(subprocess.run([sys.executable, str(main_router), str(script_path)] + sys.argv[1:]).returncode)
+        sys.exit(subprocess.run(
+            [sys.executable, str(main_router), str(script_path), *sys.argv[1:]],
+            check=False,
+        ).returncode)
     else:
         print(f"[-] Error: Main Dusky TUI router not found at {main_router}", file=sys.stderr)
         sys.exit(1)

@@ -8,7 +8,6 @@ under systemd Type=notify, stopping cleanly on SIGINT/SIGTERM.
 import asyncio
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 import math
 import os
 import signal
@@ -16,6 +15,7 @@ import socket
 import sys
 import time
 from collections import deque
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from . import __version__
@@ -258,7 +258,7 @@ class Daemon:
         # Clamp flush interval to avoid tight loops if config is malformed.
         try:
             fi = float(self._config.get("flush_interval", DEFAULT_FLUSH_INTERVAL))
-        except Exception:
+        except (TypeError, ValueError, OverflowError):
             fi = DEFAULT_FLUSH_INTERVAL
         self._flush_interval = max(0.05, min(fi, 5.0)) if math.isfinite(fi) else DEFAULT_FLUSH_INTERVAL
         self._stop = asyncio.Event()
@@ -298,21 +298,18 @@ class Daemon:
             )
 
     async def _flush_loop(self) -> None:
-        try:
-            while not self._stop.is_set():
-                try:
-                    await asyncio.wait_for(
-                        self._stop.wait(), timeout=self._flush_interval
-                    )
-                except TimeoutError:
-                    self._kick_flush()
-                    err = self._writer.last_error
-                    if err is not None:
-                        logger.error("Writer error: %s", err)
-                    if not self._writer.is_alive:
-                        raise RuntimeError("SQLite writer stopped unexpectedly") from err
-        except asyncio.CancelledError:
-            raise
+        while not self._stop.is_set():
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(), timeout=self._flush_interval
+                )
+            except TimeoutError:
+                self._kick_flush()
+                err = self._writer.last_error
+                if err is not None:
+                    logger.error("Writer error: %s", err)
+                if not self._writer.is_alive:
+                    raise RuntimeError("SQLite writer stopped unexpectedly") from err
 
     async def _watchdog_loop(self, interval: float) -> None:
         """Ping systemd's watchdog at half WatchdogSec when WATCHDOG_USEC is set."""
@@ -345,10 +342,20 @@ class Daemon:
             await listener.start()
             async with asyncio.TaskGroup() as tasks:
                 tasks.create_task(self._flush_loop(), name="dusky-flush")
-                wd_usec = int(os.environ.get("WATCHDOG_USEC", "0"))
-                if wd_usec > 0:
+                try:
+                    wd_usec = int(os.environ.get("WATCHDOG_USEC") or "0")
+                except ValueError:
+                    wd_usec = 0
+                try:
+                    wd_pid = int(os.environ.get("WATCHDOG_PID") or "0")
+                except ValueError:
+                    wd_pid = -1
+                # WATCHDOG_PID is optional; when present it must name this
+                # process, otherwise another unit's watchdog interval leaked in.
+                if wd_usec > 0 and wd_pid in (0, os.getpid()):
                     tasks.create_task(
-                        self._watchdog_loop(wd_usec / 2_000_000), name="dusky-watchdog"
+                        self._watchdog_loop(max(0.05, wd_usec / 2_000_000)),
+                        name="dusky-watchdog",
                     )
                 sd_notify(f"READY=1\nSTATUS=dusky v{__version__} listening\n")
                 logger.info("Dusky Keylogger v%s started (data: %s)", __version__, self._store.path)

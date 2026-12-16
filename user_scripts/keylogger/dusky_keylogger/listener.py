@@ -3,8 +3,9 @@
 Architecture (Kernel 7.3+ input subsystem, python-evdev):
 
 * Single-pass discovery. A device is a keyboard if it reports any
-  EV_KEY code < 256. Combo boards (wheel / touch-strip) are accepted;
-  pure mice fail the key-code test because BTN_* starts at 256.
+  non-BTN EV_KEY code, including the extended KEY_* namespace above 248.
+  Combo boards (wheel / touch-strip) are accepted; pure mice fail the
+  test because every code they expose is a BTN_*.
 * EVIOCSMASK restricts the per-client kernel queue to EV_KEY + EV_LED
   (EV_SYN is always delivered). REL/ABS floods from combo devices can
   no longer push KEY events out of the ring.
@@ -28,6 +29,7 @@ import asyncio
 import contextlib
 import ctypes
 import fcntl
+import functools
 import glob
 import logging
 import os
@@ -37,8 +39,9 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
-from . import keycodes as kc
 lazy from evdev import InputDevice
+
+from . import keycodes as kc
 
 logger = logging.getLogger(__name__)
 MAX_READ_BATCHES = 16
@@ -289,6 +292,7 @@ _IN_WATCH_MASK = (
 _INOTIFY_HDR = struct.Struct("iIII")  # wd, mask, cookie, len
 
 
+@functools.cache
 def _libc() -> ctypes.CDLL:
     # Linux exposes libc symbols through the current process handle; no
     # library-name guessing or external discovery command is needed.
@@ -321,6 +325,8 @@ def _parse_inotify(data: bytes) -> list[tuple[int, str]]:
     while offset + _INOTIFY_HDR.size <= n:
         _wd, mask, _cookie, name_len = _INOTIFY_HDR.unpack_from(data, offset)
         offset += _INOTIFY_HDR.size
+        if offset + name_len > n:
+            break
         raw = data[offset : offset + name_len]
         offset += name_len
         name = raw.split(b"\x00", 1)[0].decode("utf-8", "replace")
@@ -378,6 +384,7 @@ class KeyListener:
         self._inotify_fd: int | None = None
         self._rescan_handle: asyncio.TimerHandle | None = None
         self._device_filter = os.environ.get("DUSKY_DEVICE_FILTER", "")
+        self.on_key: KeyEventHandler = self._on_key
         self.received_events = 0
         self.logged_presses = 0
         self.dropped_overruns = 0
@@ -394,10 +401,13 @@ class KeyListener:
         def _code(v: Any) -> int:
             if isinstance(v, int):
                 return v
-            if isinstance(v, (list, tuple)) and v:
-                return int(v[0]) if isinstance(v[0], int) else 0
-            return 999
-        return any(_code(k) < 256 for k in keys)
+            if isinstance(v, (list, tuple)) and v and isinstance(v[0], int):
+                return v[0]
+            return 0
+        return any(
+            0 < (c := _code(key)) <= kc.KEY_MAX and not kc.is_button(c)
+            for key in keys
+        )
 
     def _passes_filter(self, name: str) -> bool:
         if not self._device_filter:
@@ -560,12 +570,17 @@ class KeyListener:
         )
         if press is not None:
             self.logged_presses += 1
-            self.on_key(press)
+            try:
+                self.on_key(press)
+            except Exception:  # a bad sink must not kill evdev reads
+                logger.exception(
+                    "on_key handler failed for %s (%s); continuing",
+                    press.key_name,
+                    live.path,
+                )
 
     def _on_key(self, press: KeyPress) -> None:
         logger.debug("Key: %s %r", press.key_name, press.char)
-
-    on_key: KeyEventHandler = _on_key
 
     # -- inotify + safety rescan ------------------------------------------
 

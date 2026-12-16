@@ -12,18 +12,24 @@ Subcommands:
 """
 
 import argparse
-lazy import asyncio
-lazy import json
 import os
-lazy import random
-lazy import sqlite3
 import sys
+from typing import Any
+lazy import asyncio
+lazy import grp
+lazy import json
+lazy import random
+lazy import re
+lazy import sqlite3
+lazy import subprocess
+lazy import tempfile
 lazy from datetime import datetime, timedelta
 lazy from pathlib import Path
 
-lazy from rich import box
+lazy from rich import box, get_console
 lazy from rich.console import Console
 lazy from rich.table import Table
+lazy from rich.text import Text
 
 from . import __version__
 lazy from . import keycodes as kc
@@ -35,44 +41,42 @@ lazy from .daemon import (
     load_config,
     resolve_path,
 )
+lazy from .dashboard_tui import main as dashboard_main
 lazy from .listener import KeyListener, KeyPress
+lazy from .maintenance import ensure_input_group
 lazy from .stats import daily_series, period_range, summarize
 lazy from .storage import SCHEMA_VERSION, EventRow, KeyStore, row_from_press
 
-lazy from rich import get_console
-lazy import grp
-lazy import re
-lazy import subprocess
-lazy from .maintenance import ensure_input_group
-lazy from .dashboard_tui import main as dashboard_main
+
+def _safe_cell(value: str) -> str:
+    """Escape control characters before a value reaches the terminal."""
+    return "".join(
+        ch if ch.isprintable() else f"\\x{ord(ch):02x}" for ch in str(value)
+    )
 
 
-def _get_store(args: argparse.Namespace) -> KeyStore:
+def _get_store(args: argparse.Namespace, *, create: bool = True) -> KeyStore:
     data_dir = getattr(args, "data_dir", None)
     # Resolve via env/default; allow explicit override for testing.
     base = resolve_path(data_dir) if data_dir else default_data_dir()
-    base.mkdir(parents=True, exist_ok=True, mode=0o700, parent_mode=0o700)
+    if create:
+        base.mkdir(parents=True, exist_ok=True, mode=0o700, parent_mode=0o700)
     db_path = base / "keys.db"
     store = KeyStore(db_path)
     if not store.path.exists():
-        store.init_db()
-    else:
-        # Ensure existing DB has correct restrictive permissions (defense in depth).
-        try:
-            os.chmod(store.path, 0o600)
-        except OSError:
-            pass
-        # If an old-schema (v1) DB is present, migrate before readers query
-        # columns that only exist in v2. Cheap read-only check first.
-        conn = sqlite3.connect(store.path.absolute().as_uri() + "?mode=ro", uri=True)
-        try:
-            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        finally:
-            conn.close()
-        if version > SCHEMA_VERSION:
-            raise sqlite3.OperationalError(f"unsupported schema version: {version}")
-        if version < SCHEMA_VERSION:
+        if create:
             store.init_db()
+        return store
+    # Ensure existing DB has correct restrictive permissions (defense in depth).
+    try:
+        os.chmod(store.path, 0o600)
+    except OSError:
+        pass
+    # Validate application_id/schema read-only first. This refuses to treat an
+    # unrelated SQLite file as a keylogger store and avoids WAL writes.
+    version = store.validate_existing()
+    if version < SCHEMA_VERSION and create:
+        store.init_db()
     return store
 
 
@@ -95,10 +99,26 @@ def cmd_daemon(args: argparse.Namespace) -> int:
 
 def _render_stats(store: KeyStore, period: str, top: int) -> None:
     stats = summarize(store, period, limit_keys=top)
-    start_s = stats.start.strftime("%Y-%m-%d %H:%M")
-    end_s = stats.end.strftime("%Y-%m-%d %H:%M")
+    if period == "all":
+        # The all-period bounds are query sentinels; show real history.
+        try:
+            first, last = store.first_last_ts()
+        except (OSError, sqlite3.Error):
+            first, last = None, None
+        if first is None or last is None:
+            range_label = "no recorded events"
+        else:
+            range_label = (
+                f"{datetime.fromtimestamp(first / 1000).strftime('%Y-%m-%d %H:%M')}"
+                f" -> {datetime.fromtimestamp(last / 1000).strftime('%Y-%m-%d %H:%M')}"
+            )
+    else:
+        range_label = (
+            f"{stats.start.strftime('%Y-%m-%d %H:%M')}"
+            f" -> {stats.end.strftime('%Y-%m-%d %H:%M')}"
+        )
     get_console().print(
-        f"[bold cyan]Dusky Keylogger[/] -- {period} stats ({start_s} -> {end_s})"
+        f"[bold cyan]Dusky Keylogger[/] -- {period} stats ({range_label})"
     )
 
     table = Table(box=box.SIMPLE_HEAVY)
@@ -131,7 +151,7 @@ def _render_stats(store: KeyStore, period: str, top: int) -> None:
         keys_table.add_column("Key", style="bold")
         keys_table.add_column("Count", justify="right")
         for name, count in stats.top_keys:
-            keys_table.add_row(name, f"{count:,}")
+            keys_table.add_row(Text(_safe_cell(name)), f"{count:,}")
         get_console().print(keys_table)
 
     if stats.top_chars:
@@ -140,7 +160,7 @@ def _render_stats(store: KeyStore, period: str, top: int) -> None:
         chars_table.add_column("Count", justify="right")
         for char, count in stats.top_chars:
             display = char if char != " " else "(space)"
-            chars_table.add_row(display, f"{count:,}")
+            chars_table.add_row(Text(_safe_cell(display)), f"{count:,}")
         get_console().print(chars_table)
 
     day_table = Table(title="Daily totals (last 14 days)", box=box.SIMPLE)
@@ -192,15 +212,18 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    store = _get_store(args)
+    # Status must be diagnostic only: do not create a database or migrate
+    # anything just to answer "what is here?".
+    store = _get_store(args, create=False)
     db_path = store.path
+    exists = db_path.exists()
     try:
-        total = store.total() if db_path.exists() else 0
-    except Exception:
+        total = store.total() if exists else 0
+    except (OSError, sqlite3.Error):
         total = 0
     try:
-        first, last = store.first_last_ts() if db_path.exists() else (None, None)
-    except Exception:
+        first, last = store.first_last_ts() if exists else (None, None)
+    except (OSError, sqlite3.Error):
         first, last = None, None
 
     cfg = load_config()
@@ -212,10 +235,29 @@ def cmd_status(args: argparse.Namespace) -> int:
     status.add_column("Item", style="bold")
     status.add_column("Value")
     status.add_row("Version", __version__)
-    status.add_row("Database (persistent)", str(db_path))
+    db_cell = Text(_safe_cell(str(db_path)))
+    if not exists:
+        db_cell.append("  (not created yet)", style="dim")
+    status.add_row("Database (persistent)", db_cell)
     status.add_row("Total events (persistent)", f"{total:,}")
-    status.add_row("Transcript dir (ephemeral)", f"{tdir}  [dim](cleared on reboot, change via config/env)[/]")
-    status.add_row("Transcript format", tformat)
+    status.add_row(
+        "Persistent collection",
+        Text("enabled")
+        if cfg["persistent_enabled"]
+        else Text("disabled", style="yellow"),
+    )
+    status.add_row(
+        "Transcript generation",
+        Text("enabled")
+        if cfg["ephemeral_enabled"]
+        else Text("disabled", style="yellow"),
+    )
+    tdir_cell = Text(_safe_cell(str(tdir)))
+    tdir_cell.append(
+        "  (often cleared on reboot; change via config/env)", style="dim"
+    )
+    status.add_row("Transcript dir (ephemeral)", tdir_cell)
+    status.add_row("Transcript format", Text(_safe_cell(tformat)))
     if first is not None and last is not None:
         status.add_row(
             "First event",
@@ -228,19 +270,25 @@ def cmd_status(args: argparse.Namespace) -> int:
     get_console().print(status)
 
     try:
-        active = subprocess.run(
+        active_proc = subprocess.run(
             ["systemctl", "is-active", "dusky_keylogger"],
             capture_output=True,
             text=True,
-        ).stdout.strip()
-        enabled = subprocess.run(
+            encoding="utf-8",
+            check=False,
+        )
+        enabled_proc = subprocess.run(
             ["systemctl", "is-enabled", "dusky_keylogger"],
             capture_output=True,
             text=True,
-        ).stdout.strip()
+            encoding="utf-8",
+            check=False,
+        )
+        active = active_proc.stdout.strip() or active_proc.stderr.strip() or "unknown"
+        enabled = enabled_proc.stdout.strip() or enabled_proc.stderr.strip() or "unknown"
         get_console().print(f"Service: [bold]{active}[/] (enabled: {enabled})")
     except OSError:
-        pass
+        get_console().print("[yellow]Service: systemctl unavailable[/]")
     return 0
 
 
@@ -253,9 +301,15 @@ def cmd_devices(_args: argparse.Namespace) -> int:
     table = Table(title="Discovered keyboards", box=box.SIMPLE_HEAVY)
     table.add_column("Device", style="bold")
     table.add_column("Path")
-    for device in devices:
-        table.add_row(device.name, device.path)
-        device.close()
+    try:
+        for device in devices:
+            table.add_row(Text(_safe_cell(device.name)), Text(_safe_cell(device.path)))
+    finally:
+        for device in devices:
+            try:
+                device.close()
+            except OSError:
+                pass
     get_console().print(table)
     return 0
 
@@ -271,7 +325,13 @@ def cmd_events(args: argparse.Namespace) -> int:
         table.add_column(col)
     for row in rows:
         dt = datetime.fromtimestamp(row.ts_ms / 1000).strftime("%Y-%m-%d %H:%M:%S")
-        table.add_row(dt, row.key_name, row.char or "", row.kind, row.device)
+        table.add_row(
+            dt,
+            Text(_safe_cell(row.key_name)),
+            Text(_safe_cell(row.char or "")),
+            Text(_safe_cell(row.kind)),
+            Text(_safe_cell(row.device)),
+        )
     get_console().print(table)
     return 0
 
@@ -306,25 +366,116 @@ def _resolve_transcript_path(
     return base / filename
 
 
-def _format_markdown(
-    text: str, period: str, start: datetime, end: datetime, db_path: Path | None = None
-) -> str:
-    """Wrap raw transcript in markdown with metadata header."""
+def _iter_transcript_parts(
+    store: KeyStore,
+    start: datetime,
+    end: datetime,
+    *,
+    conn: Any = None,
+):
+    """Yield the rendered transcript incrementally, one event at a time."""
+    if hasattr(store, "iter_transcript"):
+        for _ts_ms, kind, char in store.iter_transcript(start, end, conn=conn):
+            if kind == kc.KIND_PRINTABLE and char:
+                yield char
+            elif kind == kc.KIND_BACKSPACE:
+                yield "\u232b"  # ⌫
+            elif kind == kc.KIND_DELETE:
+                yield "⌦"
+            elif kind == kc.KIND_ENTER:
+                yield "\n"
+            elif kind == kc.KIND_TAB:
+                yield "\t"
+        return
+    for row in store.iter_between(start, end):
+        if row.kind == kc.KIND_PRINTABLE and row.char:
+            yield row.char
+        elif row.kind == kc.KIND_BACKSPACE:
+            yield "\u232b"  # ⌫
+        elif row.kind == kc.KIND_DELETE:
+            yield "⌦"
+        elif row.kind == kc.KIND_ENTER:
+            yield "\n"
+        elif row.kind == kc.KIND_TAB:
+            yield "\t"
+
+
+def _scan_transcript(
+    store: KeyStore,
+    start: datetime,
+    end: datetime,
+    *,
+    conn: Any = None,
+) -> tuple[int, int]:
+    """Return (character count, longest backtick run) without buffering."""
+    chars = 0
+    longest = 0
+    run = 0
+    for part in _iter_transcript_parts(store, start, end, conn=conn):
+        chars += len(part)
+        if "`" in part:
+            for ch in part:
+                if ch == "`":
+                    run += 1
+                    longest = max(longest, run)
+                else:
+                    run = 0
+        else:
+            run = 0
+    return chars, longest
+
+
+def _copy_transcript(
+    store: KeyStore,
+    start: datetime,
+    end: datetime,
+    fh: Any,
+    *,
+    conn: Any = None,
+) -> int:
+    """Stream transcript parts into an open text file, returning char count."""
+    chars = 0
+    for part in _iter_transcript_parts(store, start, end, conn=conn):
+        fh.write(part)
+        chars += len(part)
+    return chars
+
+
+def _markdown_header_and_fence(
+    char_count: int,
+    period: str,
+    start: datetime,
+    end: datetime,
+    db_path: Path | None = None,
+    longest_backtick_run: int = 0,
+) -> tuple[str, str]:
+    """Return (metadata header + opening fence, closing fence)."""
     db_note = str(db_path) if db_path else "the configured data_dir/keys.db"
+    fence = "`" * max(3, longest_backtick_run + 1)
     header = (
         f"# Dusky Keylogger — Transcript\n\n"
         f"- **Period:** `{period}`  \n"
         f"- **Range:** `{start.strftime('%Y-%m-%d %H:%M')}` → `{end.strftime('%Y-%m-%d %H:%M')}`  \n"
         f"- **Generated:** `{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`  \n"
-        f"- **Characters:** `{len(text):,}`  \n"
+        f"- **Characters:** `{char_count:,}`  \n"
         f"- **Note:** Backspace rendered as `⌫`, Delete as `⌦`, Enter as newline, Tab as tab.  \n"
         f"  Default exports live in `/tmp`; custom directories may persist.  \n"
         f"  Source events and characters stay in `{db_note}` until you delete them.\n\n"
         f"---\n\n"
+        f"{fence}text\n"
     )
-    # Choose a longer fence without altering any recorded text.
-    fence = "`" * max(3, 1 + max((len(m.group()) for m in re.finditer(r"`+", text)), default=0))
-    return header + fence + "text\n" + text + "\n" + fence + "\n"
+    return header, fence
+
+
+def _format_markdown(
+    text: str, period: str, start: datetime, end: datetime, db_path: Path | None = None
+) -> str:
+    """Wrap an in-memory transcript in markdown (kept for small callers/tests)."""
+    longest = max((len(m.group()) for m in re.finditer(r"`+", text)), default=0)
+    header, fence = _markdown_header_and_fence(
+        len(text), period, start, end, db_path, longest_backtick_run=longest
+    )
+    return header + text + "\n" + fence + "\n"
 
 
 def cmd_text(args: argparse.Namespace) -> int:
@@ -360,50 +511,77 @@ def cmd_text(args: argparse.Namespace) -> int:
     else:
         fmt = get_transcript_format(cfg)
 
-    parts: list[str] = []
-    for row in store.iter_between(start, end):
-        if row.kind == kc.KIND_PRINTABLE and row.char:
-            parts.append(row.char)
-        elif row.kind == kc.KIND_BACKSPACE:
-            parts.append("\u232b")  # ⌫
-        elif row.kind == kc.KIND_DELETE:
-            parts.append("⌦")
-        elif row.kind == kc.KIND_ENTER:
-            parts.append("\n")
-        elif row.kind == kc.KIND_TAB:
-            parts.append("\t")
-    raw_text = "".join(parts)
-    # Apply markdown wrapper if requested
-    output_text = (
-        _format_markdown(raw_text, args.period, start, end, db_path=store.path)
-        if fmt == "markdown"
-        else raw_text
-    )
+    # The "all" sentinel (1970 → 9999) is a query bound, not a user-facing
+    # range. Show the real first/last event times when they exist.
+    report_start, report_end = start, end
+    if args.period == "all":
+        try:
+            first, last = store.first_last_ts()
+        except (OSError, sqlite3.Error):
+            first, last = None, None
+        if first is not None and last is not None:
+            report_start = datetime.fromtimestamp(first / 1000)
+            report_end = datetime.fromtimestamp(last / 1000)
 
     out_path = _resolve_transcript_path(args, args.period, fmt, cfg)
+    tmp_path: Path | None = None
     try:
         # Auto-create transcript dir for fresh installs; don't chmod the system
         # tmp root itself, only the file (and leaf dir if we created it).
         out_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700, parent_mode=0o700)
-        # Create with 0600 from the start: no world-readable window, and
-        # O_NOFOLLOW refuses to write through a pre-planted symlink in /tmp.
-        fd = os.open(
-            out_path,
-            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-            0o600,
+        # Stream into a 0600 temp file in the same directory, then atomically
+        # replace the destination. This never follows a pre-planted symlink and
+        # leaves the old export intact if the store fails mid-write.
+        fd, tmp_name = tempfile.mkstemp(
+            dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp"
         )
+        tmp_path = Path(tmp_name)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             os.fchmod(fh.fileno(), 0o600)
-            fh.write(output_text)
+            if fmt == "markdown":
+                # Pin a single WAL read snapshot so the backtick/char scan and
+                # body stream see the exact same rows even under active typing.
+                with store.read_snapshot() as snap_conn:
+                    chars, longest = _scan_transcript(
+                        store, start, end, conn=snap_conn
+                    )
+                    header, fence = _markdown_header_and_fence(
+                        chars,
+                        args.period,
+                        report_start,
+                        report_end,
+                        db_path=store.path,
+                        longest_backtick_run=longest,
+                    )
+                    fh.write(header)
+                    written = _copy_transcript(store, start, end, fh, conn=snap_conn)
+                    fh.write("\n" + fence + "\n")
+            else:
+                written = _copy_transcript(store, start, end, fh)
+        os.replace(tmp_path, out_path)
+        tmp_path = None
     except OSError as exc:
         get_console().print(f"[red]Could not write transcript to {out_path}: {exc}[/]")
         return 1
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     Console(stderr=True).print(
-        f"Typed transcript ({args.period}, {fmt}) — {len(raw_text):,} chars → {out_path}",
+        f"Typed transcript ({args.period}, {fmt}) — {written:,} chars → {out_path}",
         markup=False,
     )
-    # Also echo to stdout for piping; use raw_text for text, full markdown for md
-    sys.stdout.write(output_text)
+    # Echo the exact bytes written so `dusky text ... | ...` remains useful.
+    try:
+        with out_path.open("r", encoding="utf-8") as fh:
+            while chunk := fh.read(64 * 1024):
+                sys.stdout.write(chunk)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        # Downstream closed the pipe (e.g. `| head`); not an error.
+        pass
     return 0
 
 
@@ -451,12 +629,15 @@ def cmd_seed(args: argparse.Namespace) -> int:
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(
             days=day_offset
         )
+        # Never seed events in the future: today is capped at "now", older
+        # days keep a realistic 16-hour waking window.
+        if day_offset == 0:
+            max_offset_us = max(0, int((now - day_start).total_seconds() * 1_000_000))
+        else:
+            max_offset_us = 16 * 3600 * 1_000_000
         events_today = random.randint(200, 1200)
         for _ in range(events_today):
-            ts = day_start + timedelta(
-                seconds=random.randint(0, 16 * 3600),
-                microseconds=random.randint(0, 999_000),
-            )
+            ts = day_start + timedelta(microseconds=random.randint(0, max_offset_us))
             keycode = random.choices(codes, weights=weights)[0]
             ts_us = int(ts.timestamp() * 1_000_000)
             press = _synthetic_press(keycode, ts_us)

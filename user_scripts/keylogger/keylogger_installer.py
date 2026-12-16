@@ -25,18 +25,19 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import pwd
 import shlex
 import shutil
 import sqlite3
 import string
-import json
 import subprocess
 import sys
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
+from typing import NoReturn
 
 INSTALL_DIR = Path(__file__).resolve().parent
 SERVICE_NAME = "dusky_keylogger"
@@ -69,7 +70,7 @@ def step(msg: str) -> None:
     print(f"{C_CYAN}[....]{C_RESET} {msg}")
 
 
-def fail(msg: str) -> None:
+def fail(msg: str) -> NoReturn:
     print(f"{C_RED}[FAIL]{C_RESET} {msg}")
     sys.exit(1)
 
@@ -82,7 +83,9 @@ def fail(msg: str) -> None:
 def run(
     cmd: list[str], check: bool = True, capture: bool = False
 ) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, capture_output=capture, text=True)
+    proc = subprocess.run(
+        cmd, capture_output=capture, text=True, encoding="utf-8", check=False
+    )
     if check and proc.returncode != 0:
         fail(
             f"Command failed ({proc.returncode}): "
@@ -122,13 +125,28 @@ def venv_dir(home: str) -> Path:
 
 
 def user_in_group(user: str, group: str) -> bool:
-    proc = subprocess.run(["id", "-nG", user], capture_output=True, text=True)
+    proc = subprocess.run(
+        ["id", "-nG", user],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
     if proc.returncode != 0:
         return False
     return group in proc.stdout.split()
 
 
 def system_python() -> str:
+    for candidate in (
+        shutil.which("python3.15"),
+        shutil.which("python3"),
+        sys.executable,
+    ):
+        if candidate:
+            ver = python_version(candidate)
+            if ver and ver >= REQUIRED_PYTHON:
+                return candidate
     return shutil.which("python3") or "python3"
 
 
@@ -142,14 +160,16 @@ def python_version(exe: str = sys.executable) -> tuple[int, int, int] | None:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            check=False,
         )
         if proc.returncode != 0:
             return None
         parts = proc.stdout.strip().split(".")
         if len(parts) != 3:
             return None
-        return tuple(map(int, parts))
-    except Exception:
+        return int(parts[0]), int(parts[1]), int(parts[2])
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
@@ -215,7 +235,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
             if shown_legacy:
                 label += f"  {C_YELLOW}(legacy path; canonical is {new_data}){C_RESET}"
             print(f"Database:       {label}")
-        except Exception as exc:
+        except (OSError, sqlite3.Error) as exc:
             print(f"Database:       {db} -- unreadable ({exc})")
     else:
         print(f"Database:       {C_YELLOW}no data yet{C_RESET}")
@@ -232,7 +252,11 @@ def cmd_status(_args: argparse.Namespace) -> int:
 
     for svc, flag in (("is-active", "active"), ("is-enabled", "enabled")):
         proc = subprocess.run(
-            ["systemctl", svc, SERVICE_NAME], capture_output=True, text=True
+            ["systemctl", svc, SERVICE_NAME],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
         )
         print(f"Service {flag}: {C_GREEN}{proc.stdout.strip()}{C_RESET}")
 
@@ -394,6 +418,8 @@ def _build_venv(user: str, home: str, *, offline: bool = False) -> str:
                 ["uv", "venv", str(venv), "--python", system_python(), "--no-python-downloads"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                check=False,
             )
             created = proc.returncode == 0
             if not created:
