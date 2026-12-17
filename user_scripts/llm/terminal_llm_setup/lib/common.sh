@@ -35,6 +35,42 @@ LLM_SRC_DIR="${LLM_SRC_DIR:-${LLM_DATA_DIR}/llama.cpp}"
 LLM_REPO_URL="${LLM_REPO_URL:-https://github.com/ggml-org/llama.cpp.git}"
 # shellcheck disable=SC2034
 LLM_MODELS_DIR="${LLM_MODELS_DIR:-/mnt/media/downloads/llm/models}"
+LLM_DEFAULT_CONFIG_FILE="${LLM_DEFAULT_CONFIG_FILE:-${XDG_CONFIG_HOME}/terminal_llm_setup/default}"
+LLM_DEFAULT_REPO_FILE="${LLM_PROFILES_DIR}/_default"
+_LLM_ENV_DEFAULT_PROFILE="${LLM_DEFAULT_PROFILE:-}"
+
+_read_default_profile_file() {
+  local path="$1" line=""
+  [[ -r "$path" ]] || return 1
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [[ -n "$line" ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+  done < "$path"
+  return 1
+}
+
+resolve_default_profile() {
+  # shellcheck disable=SC2034
+  LLM_DEFAULT_SOURCE="builtin"
+  if [[ -n "$_LLM_ENV_DEFAULT_PROFILE" ]]; then
+    LLM_DEFAULT_PROFILE="$_LLM_ENV_DEFAULT_PROFILE"
+    LLM_DEFAULT_SOURCE="env:LLM_DEFAULT_PROFILE"
+  elif LLM_DEFAULT_PROFILE="$(_read_default_profile_file "$LLM_DEFAULT_CONFIG_FILE")"; then
+    LLM_DEFAULT_SOURCE="$LLM_DEFAULT_CONFIG_FILE"
+  elif LLM_DEFAULT_PROFILE="$(_read_default_profile_file "$LLM_DEFAULT_REPO_FILE")"; then
+    # shellcheck disable=SC2034
+    LLM_DEFAULT_SOURCE="$LLM_DEFAULT_REPO_FILE"
+  else
+    LLM_DEFAULT_PROFILE="inkling"
+  fi
+}
+
+resolve_default_profile
 
 LLM_CLI_BIN="${LLM_CLI_BIN:-${LLM_RUNTIME_BIN_DIR}/llama-cli}"
 LLM_SERVER_BIN="${LLM_SERVER_BIN:-${LLM_RUNTIME_BIN_DIR}/llama-server}"

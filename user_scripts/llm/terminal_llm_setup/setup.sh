@@ -173,14 +173,16 @@ else
       load_profile "$p"
       err_msg=""
       if err_msg="$(verify_gguf_file "$PROFILE_MODEL" "$PROFILE_ID" 2>&1 >/dev/null)"; then
-        printf '  %-12s : ready (%s)\n' "$PROFILE_ID" "$PROFILE_MODEL"
+        def_tag=""
+        [[ "$PROFILE_ID" == "$LLM_DEFAULT_PROFILE" ]] && def_tag=" [default]"
+        printf '  %-16s : ready%s (%s)\n' "$PROFILE_ID" "$def_tag" "$PROFILE_MODEL"
       else
         err_msg="${err_msg%%$'\n'*}"
         err_msg="${err_msg#\[llm\] ERROR: }"
-        printf '  %-12s : unavailable (%s)\n' "$PROFILE_ID" "${err_msg:-$PROFILE_MODEL}"
+        printf '  %-16s : unavailable (%s)\n' "$PROFILE_ID" "${err_msg:-$PROFILE_MODEL}"
       fi
     ); then
-      printf '  %-12s : ERROR (invalid profile config)\n' "$p"
+      printf '  %-16s : ERROR (invalid profile config)\n' "$p"
     fi
   done
 fi

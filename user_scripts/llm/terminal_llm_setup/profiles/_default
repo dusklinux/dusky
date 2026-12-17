@@ -1,0 +1,4 @@
+# Default profile used when no <profile> is passed to `llm chat|server|bench`,
+# and default model in generated OpenCode configuration.
+# Override per-user via `llm default <profile>` or env `LLM_DEFAULT_PROFILE`.
+inkling

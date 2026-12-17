@@ -68,6 +68,7 @@ EOF
 _oc_stop_service() {
   local candidate="" bin=""
   for candidate in \
+    "${1:-}" \
     "${_OC_HOME_BIN:-}" \
     "${_OC_LOCAL_BIN:-}/opencode" \
     "$(command -v opencode 2>/dev/null || true)"; do
@@ -513,6 +514,7 @@ _oc_phase_deploy_config() {
       "$_OC_LMSTUDIO_BASE_URL" \
       "$_OC_LMSTUDIO_CTX" \
       "$_OC_LMSTUDIO_OUT" \
+      "${LLM_DEFAULT_PROFILE:-inkling}" \
       "$records_tmp" <<'PYEOF'
 import json
 import re
@@ -523,7 +525,8 @@ include_lmstudio = sys.argv[1] == "1"
 lmstudio_url = sys.argv[2]
 lmstudio_ctx = int(sys.argv[3])
 lmstudio_out = min(int(sys.argv[4]), lmstudio_ctx)
-records_path = Path(sys.argv[5])
+default_profile = sys.argv[5]
+records_path = Path(sys.argv[6])
 
 raw = records_path.read_bytes()
 fields = [f.decode("utf-8") for f in raw.split(b"\0")]
@@ -535,6 +538,7 @@ if len(fields) % 9 != 0:
     sys.exit(1)
 
 providers: dict[str, dict] = {}
+default_model_ref = ""
 
 if include_lmstudio:
     providers["lmstudio"] = {
@@ -643,18 +647,22 @@ for i in range(0, len(fields), 9):
             "output": out_val,
         },
     }
+    if profile_id == default_profile:
+        default_model_ref = f"{prov_id}/{model_id}"
 
-config = {
+config: dict = {
     "$schema": "https://opencode.ai/config.json",
-    "providers": providers,
-    "permissions": [
+}
+if default_model_ref:
+    config["model"] = default_model_ref
+config["providers"] = providers
+config["permissions"] = [
         {"action": "shell", "resource": "*", "effect": "allow"},
         {"action": "edit", "resource": "*", "effect": "allow"},
         {"action": "read", "resource": "*", "effect": "allow"},
         {"action": "external_directory", "resource": "*", "effect": "allow"},
         {"action": "doom_loop", "resource": "*", "effect": "allow"},
-    ],
-}
+]
 
 sys.stdout.write(json.dumps(config, indent=2) + "\n")
 PYEOF
@@ -679,6 +687,10 @@ _oc_verify_debug_config() {
   local debug_out="${_OC_WORK_DIR}/debug_stdout.json"
   local debug_err="${_OC_WORK_DIR}/debug_stderr.log"
   printf '%s' "$_OC_EXPECTED_JSON" > "$expected_tmp"
+
+  # Stop any running background OpenCode service first so `debug config`
+  # reads the newly written opencode.json instead of a cached in-memory copy.
+  _oc_stop_service "$oc_bin"
 
   _OC_VERIFICATION_ACTIVE=1
   local rc=0
@@ -725,6 +737,7 @@ if not isinstance(parsed, list):
 
 actual_providers: dict = {}
 actual_perms: list = []
+actual_model: dict | str | None = None
 matched_doc = False
 info_count = 0
 
@@ -739,6 +752,9 @@ for entry in parsed:
     if isinstance(entry_path, str) and os.path.realpath(entry_path) == expected_config_real:
         matched_doc = True
 
+    if "model" in info:
+        actual_model = info["model"]
+
     provs = info.get("providers")
     if isinstance(provs, dict):
         deep_merge(actual_providers, provs)
@@ -748,6 +764,17 @@ for entry in parsed:
         actual_perms.extend(perms)
 
 errors: list[str] = []
+
+exp_default = expected.get("model")
+if isinstance(exp_default, str) and "/" in exp_default:
+    exp_def_prov, exp_def_mod = exp_default.split("/", 1)
+    if isinstance(actual_model, dict):
+        if actual_model.get("providerID") != exp_def_prov or actual_model.get("model") != exp_def_mod:
+            errors.append(
+                f"default model mismatch (expected {exp_def_prov}/{exp_def_mod}, got {actual_model})"
+            )
+    elif actual_model != exp_default:
+        errors.append(f"default model mismatch (expected '{exp_default}', got '{actual_model}')")
 
 if info_count == 0:
     errors.append("config source array contained no 'info' documents")

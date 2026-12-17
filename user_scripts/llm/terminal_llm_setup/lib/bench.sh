@@ -19,7 +19,7 @@ _BENCH_GPU_ENABLED="0"
 
 _bench_usage() {
   cat <<'EOF'
-Usage: llm bench <profile> [OPTIONS] [-- <extra llama-server args for --live>]
+Usage: llm bench [<profile>] [OPTIONS] [-- <extra llama-server args for --live>]
 
 Benchmarks a profile on local CPU + GPU hardware with 100 ms nvidia-smi VRAM tracking
 (when an NVIDIA GPU is active) and persists results under
@@ -887,13 +887,18 @@ PYEOF
 }
 
 llm_bench_main() {
-  if (( $# == 0 )) || [[ "$1" == "-h" || "$1" == "--help" ]]; then
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     _bench_usage
     return 0
   fi
 
-  local profile="$1"
-  shift
+  local profile=""
+  if (( $# == 0 )) || [[ "$1" == -* ]]; then
+    profile="$LLM_DEFAULT_PROFILE"
+  else
+    profile="$1"
+    shift
+  fi
 
   local mode="baseline"
   local mode_set=0

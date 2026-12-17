@@ -12,9 +12,10 @@ source "${_LLM_SCRIPT_DIR}/lib/common.sh"
 _llm_usage() {
   cat <<'EOF'
 Usage:
-  llm chat <profile> [--save|--no-save] [--no-lora] [llama-cli args...]
-  llm server <profile> [--no-lora] [llama-server args...]
-  llm bench <profile> [--sweep|--live] [--reps N] [--pp LIST] [--tg LIST] [-- <server args>]
+  llm chat [<profile>] [--save|--no-save] [--no-lora] [llama-cli args...]
+  llm server [<profile>] [--no-lora] [llama-server args...]
+  llm bench [<profile>] [--sweep|--live] [--reps N] [--pp LIST] [--tg LIST] [-- <server args>]
+  llm default [<profile>|--reset]
   llm list
   llm status
   llm stop [--all]
@@ -25,12 +26,16 @@ Shortcut symlinks in ~/.local/bin (created by setup.sh):
   <profile>-chat   -> llm chat <profile>
   <profile>-server -> llm server <profile>
 
+Default profile resolution (used when <profile> is omitted):
+  LLM_DEFAULT_PROFILE env > ~/.config/terminal_llm_setup/default (`llm default`) > profiles/_default > inkling
+
 Environment:
   LLM_KEEP_EXISTING=1   Do not terminate running llama.cpp or dusky_model processes before launch.
   LLM_BACKEND=<mode>    Build backend selection (auto|cuda|cpu) for setup/build.
   LLM_MODELS_DIR=<dir>  Base directory for profile GGUF models.
   LLM_<FIELD>=<val>     Override any profile knob at runtime (e.g., LLM_CTX, LLM_OT, LLM_PORT).
 EOF
+  printf '  Active default: %s (source: %s)\n' "$LLM_DEFAULT_PROFILE" "$LLM_DEFAULT_SOURCE"
 }
 
 _args_request_info() {
@@ -54,13 +59,18 @@ _args_request_info() {
 }
 
 cmd_chat() {
-  (( $# >= 1 )) || llm_die "Usage: llm chat <profile> [--save|--no-save] [--no-lora] [llama-cli args...]"
-  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     _llm_usage
     return 0
   fi
-  local profile="$1"
-  shift
+
+  local profile=""
+  if (( $# == 0 )) || [[ "$1" == -* ]]; then
+    profile="$LLM_DEFAULT_PROFILE"
+  else
+    profile="$1"
+    shift
+  fi
 
   local save_mode="${LLM_SAVE:-auto}"
   local -a user_args=()
@@ -108,13 +118,18 @@ cmd_chat() {
 }
 
 cmd_server() {
-  (( $# >= 1 )) || llm_die "Usage: llm server <profile> [--no-lora] [llama-server args...]"
-  if [[ "$1" == "-h" || "$1" == "--help" ]]; then
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     _llm_usage
     return 0
   fi
-  local profile="$1"
-  shift
+
+  local profile=""
+  if (( $# == 0 )) || [[ "$1" == -* ]]; then
+    profile="$LLM_DEFAULT_PROFILE"
+  else
+    profile="$1"
+    shift
+  fi
 
   [[ -x "$LLM_SERVER_BIN" ]] \
     || llm_die "llama-server binary not found or not executable: ${LLM_SERVER_BIN}. Run 'llm setup' first."
@@ -161,9 +176,9 @@ cmd_list() {
     return 0
   fi
 
-  printf '%-14s %-12s %-8s %-11s %-18s %-14s %s\n' \
+  printf '%-16s %-16s %-8s %-11s %-18s %-14s %s\n' \
     "PROFILE" "ALIAS" "CTX" "KV" "ENDPOINT" "MODEL" "NAME"
-  printf '%s\n' "--------------------------------------------------------------------------------------------------"
+  printf '%s\n' "--------------------------------------------------------------------------------------------------------"
 
   local p
   for p in "${profiles[@]}"; do
@@ -177,13 +192,77 @@ cmd_list() {
         host_disp="[${host_disp}]"
       fi
       local endpoint="${host_disp}:${PROFILE_PORT}"
-      printf '%-14s %-12s %-8s %-11s %-18s %-14s %s\n' \
-        "$PROFILE_ID" "$PROFILE_ALIAS" "${PROFILE_CTX:-default}" "$kv" "$endpoint" "$status" "$PROFILE_NAME"
+      local name_disp="$PROFILE_NAME"
+      [[ "$PROFILE_ID" == "$LLM_DEFAULT_PROFILE" ]] && name_disp="${name_disp} [default]"
+      printf '%-16s %-16s %-8s %-11s %-18s %-14s %s\n' \
+        "$PROFILE_ID" "$PROFILE_ALIAS" "${PROFILE_CTX:-default}" "$kv" "$endpoint" "$status" "$name_disp"
     ); then
-      printf '%-14s %-12s %-8s %-11s %-18s %-14s %s\n' \
+      printf '%-16s %-16s %-8s %-11s %-18s %-14s %s\n' \
         "$p" "-" "-" "-" "-" "ERROR" "(invalid profile config)"
     fi
   done
+}
+
+_sync_opencode_if_v2() {
+  local oc_bin=""
+  if [[ -x "${HOME}/.opencode/bin/opencode" ]]; then
+    oc_bin="${HOME}/.opencode/bin/opencode"
+  elif command -v opencode >/dev/null 2>&1; then
+    oc_bin="$(command -v opencode)"
+  fi
+  [[ -n "$oc_bin" ]] || return 0
+  local oc_ver=""
+  oc_ver="$("$oc_bin" --version 2>&1 || true)"
+  if [[ "$oc_ver" =~ (^|[^0-9])v?2\.[0-9]+\.[0-9]+ ]]; then
+    # shellcheck source=./lib/opencode.sh
+    source "${LLM_LIB_DIR}/opencode.sh"
+    llm_opencode_main --config-only
+  fi
+}
+
+cmd_default() {
+  if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+    cat <<'EOF'
+Usage:
+  llm default           Show current default profile and its source.
+  llm default <profile> Set per-user default profile (also refreshes OpenCode default model).
+  llm default --reset   Remove per-user override and fall back to profiles/_default.
+EOF
+    return 0
+  fi
+
+  if (( $# == 0 )); then
+    printf 'Default profile : %s (source: %s)\n' "$LLM_DEFAULT_PROFILE" "$LLM_DEFAULT_SOURCE"
+    return 0
+  fi
+
+  (( $# == 1 )) || llm_die "Usage: llm default [<profile>|--reset]"
+
+  if [[ "$1" == "--reset" ]]; then
+    if [[ -e "$LLM_DEFAULT_CONFIG_FILE" ]]; then
+      rm -f -- "$LLM_DEFAULT_CONFIG_FILE"
+      _LLM_ENV_DEFAULT_PROFILE=""
+      resolve_default_profile
+      llm_log "Removed per-user override; default profile is now '${LLM_DEFAULT_PROFILE}' (${LLM_DEFAULT_SOURCE})."
+    else
+      llm_log "No per-user override set; default profile remains '${LLM_DEFAULT_PROFILE}' (${LLM_DEFAULT_SOURCE})."
+    fi
+    _sync_opencode_if_v2
+    return 0
+  fi
+
+  local target="$1"
+  load_profile "$target"
+  mkdir -p -- "$(dirname -- "$LLM_DEFAULT_CONFIG_FILE")"
+  local tmp_file
+  tmp_file="$(mktemp "${LLM_DEFAULT_CONFIG_FILE}.tmp.XXXXXX")"
+  printf '%s\n' "$target" > "$tmp_file"
+  mv -f -- "$tmp_file" "$LLM_DEFAULT_CONFIG_FILE"
+
+  _LLM_ENV_DEFAULT_PROFILE=""
+  resolve_default_profile
+  llm_log "Default profile set to '${LLM_DEFAULT_PROFILE}' (${LLM_DEFAULT_CONFIG_FILE})."
+  _sync_opencode_if_v2
 }
 
 cmd_status() {
@@ -407,6 +486,7 @@ main() {
     chat)       cmd_chat "$@" ;;
     server)     cmd_server "$@" ;;
     bench)      cmd_bench "$@" ;;
+    default)    cmd_default "$@" ;;
     list)       cmd_list "$@" ;;
     status)     cmd_status "$@" ;;
     stop)       cmd_stop "$@" ;;
