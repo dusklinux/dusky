@@ -55,21 +55,24 @@ preserving library data and downloads. `--help` and `--version` work without a d
 - Artwork fetched independently of sync, decoded with bounded allocations,
   resized to 420 pixels and cached on disk.
 - Sleep timers and end-of-episode sleep. Player controls wrap in narrow windows.
-- Account shows actual listening time today, total listening on this PC, and
-  the most recent 14 recorded listening days. While signed in, it also shows a
-  combined account listening total using the same device-statistics protocol as
-  the phone. The daily history is for this PC; phone days are not reconstructed.
-  Playback speed and seeking do not inflate elapsed listening time. Paused,
-  buffering and inactive playback are excluded; event-loop gaps over two seconds
-  are discarded to avoid counting suspend time. Local calendar days split at
-  midnight. Totals persist with playback saves and graceful shutdown; abrupt
-  termination can lose the unsaved interval. Sampling has approximately 0.5-second
-  resolution, so these are listening estimates rather than an audio-output meter.
+- Account shows actual listening time across Today, Last 7 Days, Last 30 Days,
+  and All-Time, a toggleable **Listened Today** list showing both podcast
+  episodes and local audio files listened to today (also accessible in full via
+  **History → Listened today** with search and live per-episode durations), plus
+  a daily breakdown chart (last 30 active days or all active days) combining
+  this PC with optional iPhone FTP local stats. While signed in, it also shows
+  the combined Pocket Casts all-devices total using the same device-statistics
+  protocol as the phone. Listening is tracked directly from mpv playback events
+  (`time-pos`, `pause`, `paused-for-cache`, `end-file`), excluding pauses,
+  buffering, seeks, and suspend gaps over two seconds, while splitting intervals
+  across local midnight. Playback speed and silence trimming do not inflate
+  elapsed listening time. Totals flush to SQLite every 5 seconds, on pause/EOF,
+  and on graceful exit (including a final `.dusky_casts-stats-pc.json` export).
 
-Not implemented: a full smart-playlist editor, playlist membership reordering,
-chapters, transcripts, bookmarks, uploaded files, video surfaces,
-Voice Boost and MPRIS/media keys. Do not treat this release as a
-complete port of every iPhone feature. Playback settings are local to this PC;
+Not implemented: a full smart-playlist editor, chapters, transcripts, bookmarks,
+uploaded files, video surfaces, Voice Boost, and D-Bus MPRIS (media control is
+supported via Wayland media keys, `--play-pause`/`--media-next`/`--media-prev`,
+and the mpv-compatible IPC socket). Playback settings are local to this PC;
 episode and library state use account sync.
 
 ## Local audio folder
@@ -119,18 +122,18 @@ SVG actions with tooltips; the main player stays compact. Open its control icon
 or press **Ctrl+,** for trim, volume and sleep settings. Speed stays in the player
 on wider windows and moves into those settings in compact windows.
 
-The primary palette is `$XDG_CONFIG_HOME/matugen/generated/dusky_center.json`
-(normally `~/.config/matugen/generated/dusky_center.json`). It uses the existing
-Center keys such as `bg`, `sidebar_bg`, `card_bg`, `card_hover`, `fg`, `fg_muted`,
-`accent` and `accent_fg`. Without a valid palette, the app uses a built-in dark
-slate palette with a soft blue accent. No username or home path is embedded.
+The primary palette is `$XDG_CONFIG_HOME/matugen/generated/dusky.json` with a
+fallback to `dusky_center.json` (or `$DUSKY_CASTS_THEME`). It uses the standard
+Dusky keys such as `bg`, `sidebar_bg`, `card_bg`, `card_hover`, `fg`, `fg_muted`,
+`accent` and `accent_fg`. Without a valid palette, the app uses a built-in warm
+dark palette. No username or home path is embedded.
 
-Palette metadata is checked every three seconds; valid changes apply without
-restarting. Partial/invalid writes retain the last valid colors until a complete
-palette arrives. Colors and SVG icon handles are cached rather than reloaded for
-each row. Narrow windows collapse the sidebar to icons and tooltips, while
-keeping podcast/folder/playlist navigation and the Account button accessible.
-The requested minimum window size is 600 × 540 logical pixels.
+Palette metadata is checked on focus and every five seconds; valid changes apply
+without restarting. Partial/invalid writes retain the last valid colors until a
+complete palette arrives. Colors and SVG icon handles are cached rather than
+reloaded for each row. Narrow windows collapse the sidebar to icons and tooltips,
+while keeping podcast/folder/playlist navigation and the Account button
+accessible. The requested minimum window size is 600 × 540 logical pixels.
 
 ## mpv and silence trimming
 
@@ -144,9 +147,11 @@ Silence script lookup:
 3. The bundled copy of Dusky Player's script, extracted to a temporary directory.
 
 Default trim level/enabled state comes from the installed
-`mpv/script-opts/dusky_silence.conf`. Choices are off, mild, medium, max and
-max-plus. Changing trim restarts mpv and restores position and pause state.
-The script retains source timestamps, preserving seeking and sync positions.
+`mpv/script-opts/dusky_silence.conf`. Choices are `off`, `low`, `medium`, and
+`max`. Changing trim updates the silence filter live via mpv `script-opts`
+without restarting playback (falling back to restart with position restoration
+if needed). The script retains source timestamps, preserving seeking and sync
+positions.
 IPC uses an inherited Unix socket pair; no filesystem socket or startup polling
 is needed. Normal shutdown reaps mpv; Linux parent-death handling also kills
 mpv if the desktop process is killed.
@@ -186,14 +191,17 @@ Queue-only podcast metadata does not create a subscription. Unsubscribing logs
 queue and playlist removals, and pending unsubscribe tombstones block stale
 cache responses from restoring the show.
 
-Sync runs on startup, focus, manual request and local state changes; while
-playing it runs about every 20 seconds, otherwise every five minutes. Local
-positions save every five seconds, on pause and on graceful exit. Network errors
-use bounded exponential retry delays. HTTP errors, 304 responses with pending
-edits, empty acknowledgements and regressing cursors retain pending data.
-Closing saves locally, stops audio and allows up to eight seconds for a final
-network operation; unsent edits retry next launch. Abrupt process termination
-can lose the few seconds since the last local position save.
+Sync runs on startup, focus, network reconnection, manual request, and local
+state changes; while playing online it runs about every 20 seconds, otherwise
+every five minutes. Local positions and listening time save every five seconds,
+on pause/EOF, and on graceful exit. When the machine is offline, Linux kernel
+route checks (`/proc/net/route`, `/proc/net/ipv6_route`) and an `AF_NETLINK`
+(`NETLINK_ROUTE`) monitor keep the UI in a calm neutral offline state without
+red error banners while accumulating listening time and pending edits locally;
+when connectivity returns, the client automatically syncs all pending edits and
+cumulative listening seconds. Genuine authentication/server errors use bounded
+exponential retry delays and retain pending data on HTTP errors, 304 responses
+with pending edits, empty acknowledgements, or regressing cursors.
 
 This has been tested with protocol fixtures and mock servers, not with your
 live signed-in account. First-login import and two-device handoff still need

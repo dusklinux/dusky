@@ -215,9 +215,9 @@ pub fn drawer_box(c: Colors) -> container::Style {
 
 pub fn scrollbar() -> scrollable::Scrollbar {
     scrollable::Scrollbar::new()
-        .width(8)
-        .scroller_width(8)
-        .margin(2)
+        .width(6)
+        .scroller_width(5)
+        .margin(1)
 }
 
 pub fn scroll(theme: &Theme, c: Colors, status: scrollable::Status) -> scrollable::Style {
@@ -226,80 +226,111 @@ pub fn scroll(theme: &Theme, c: Colors, status: scrollable::Status) -> scrollabl
         scrollable::Status::Dragged {
             is_vertical_scrollbar_dragged: true,
             ..
-        } => (c.accent, Some(Background::Color(mix(c.bg, c.hover, 0.72)))),
+        } => (c.accent, Some(Background::Color(mix(c.bg, c.hover, 0.65)))),
         scrollable::Status::Hovered {
             is_vertical_scrollbar_hovered: true,
             ..
         } => (
             mix(c.muted, c.accent, 0.55),
-            Some(Background::Color(mix(c.bg, c.hover, 0.45))),
+            Some(Background::Color(mix(c.bg, c.hover, 0.35))),
         ),
-        scrollable::Status::Hovered { .. } => (mix(c.bg, c.muted, 0.48), None),
-        _ => (mix(c.bg, c.border, 0.58), None),
+        scrollable::Status::Hovered { .. } => (mix(c.bg, c.muted, 0.42), None),
+        _ => (mix(c.bg, c.border, 0.45), None),
     };
     style.vertical_rail.background = v_rail;
     style.vertical_rail.border = Border {
         color: Color::TRANSPARENT,
         width: 0.0,
-        radius: 4.0.into(),
+        radius: 3.0.into(),
     };
     style.vertical_rail.scroller.background = Background::Color(v_scroller);
     style.vertical_rail.scroller.border = Border {
         color: Color::TRANSPARENT,
         width: 0.0,
-        radius: 4.0.into(),
+        radius: 3.0.into(),
     };
     style.horizontal_rail.background = None;
     style.horizontal_rail.border = Border {
         color: Color::TRANSPARENT,
         width: 0.0,
-        radius: 4.0.into(),
+        radius: 3.0.into(),
     };
-    style.horizontal_rail.scroller.background = Background::Color(mix(c.bg, c.border, 0.58));
+    style.horizontal_rail.scroller.background = Background::Color(mix(c.bg, c.border, 0.45));
     style.horizontal_rail.scroller.border = Border {
         color: Color::TRANSPARENT,
         width: 0.0,
-        radius: 4.0.into(),
+        radius: 3.0.into(),
     };
     style
 }
 
 pub fn button_style(c: Colors, kind: Button, status: button::Status) -> button::Style {
+    let disabled = matches!(status, button::Status::Disabled);
     let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-    let (bg, fg, border) = match kind {
-        Button::Accent => (
-            if hovered {
-                mix(c.accent, c.fg, 0.14)
-            } else {
-                c.accent
-            },
-            c.on_accent,
-            Color::TRANSPARENT,
-        ),
-        Button::Selected => (
-            mix(c.card, c.accent, if hovered { 0.22 } else { 0.15 }),
-            c.fg,
-            mix(c.card, c.accent, 0.35),
-        ),
-        Button::Soft => (
-            if hovered {
-                c.hover
-            } else {
-                mix(c.card, c.fg, 0.04)
-            },
-            c.fg,
-            mix(c.bg, c.border, 0.35),
-        ),
-        Button::Quiet => (
-            if hovered { c.hover } else { Color::TRANSPARENT },
-            if hovered { c.fg } else { c.muted },
-            Color::TRANSPARENT,
-        ),
-        Button::Danger => (
-            mix(c.card, c.danger, if hovered { 0.22 } else { 0.12 }),
-            c.danger,
-            mix(c.card, c.danger, 0.3),
-        ),
+    let (bg, fg, border) = if disabled {
+        match kind {
+            Button::Accent => (
+                mix(c.card, c.accent, 0.28),
+                mix(c.bg, c.muted, 0.65),
+                Color::TRANSPARENT,
+            ),
+            Button::Selected => (
+                mix(c.card, c.accent, 0.08),
+                mix(c.bg, c.muted, 0.6),
+                mix(c.card, c.accent, 0.18),
+            ),
+            Button::Soft => (
+                mix(c.card, c.bg, 0.35),
+                mix(c.bg, c.muted, 0.5),
+                mix(c.bg, c.border, 0.2),
+            ),
+            Button::Quiet => (
+                Color::TRANSPARENT,
+                mix(c.bg, c.muted, 0.45),
+                Color::TRANSPARENT,
+            ),
+            Button::Danger => (
+                mix(c.card, c.danger, 0.06),
+                mix(c.bg, c.danger, 0.45),
+                mix(c.card, c.danger, 0.15),
+            ),
+        }
+    } else {
+        match kind {
+            Button::Accent => (
+                if hovered {
+                    mix(c.accent, c.fg, 0.14)
+                } else {
+                    c.accent
+                },
+                c.on_accent,
+                Color::TRANSPARENT,
+            ),
+            Button::Selected => (
+                mix(c.card, c.accent, if hovered { 0.22 } else { 0.15 }),
+                c.fg,
+                mix(c.card, c.accent, 0.35),
+            ),
+            Button::Soft => (
+                if hovered {
+                    c.hover
+                } else {
+                    mix(c.card, c.fg, 0.04)
+                },
+                c.fg,
+                mix(c.bg, c.border, 0.35),
+            ),
+            Button::Quiet => (
+                if hovered { c.hover } else { Color::TRANSPARENT },
+                if hovered { c.fg } else { c.muted },
+                Color::TRANSPARENT,
+            ),
+            Button::Danger => (
+                mix(c.card, c.danger, if hovered { 0.22 } else { 0.12 }),
+                c.danger,
+                mix(c.card, c.danger, 0.3),
+            ),
+        }
     };
     button::Style {
         background: Some(Background::Color(bg)),

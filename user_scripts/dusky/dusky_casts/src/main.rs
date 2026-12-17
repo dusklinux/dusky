@@ -1,9 +1,9 @@
 use anyhow::{Context, Result};
 use dusky_casts::{
-    api::Api,
-    db::{self, Db, Episode, Podcast, UpNextSort, n, s},
+    api::{self, Api, ErrorKind},
+    db::{self, Db, Episode, ListenedEpisode, Podcast, UpNextSort, n, s},
     library,
-    listening::StatsSyncReport,
+    listening::{Listening, StatsSyncReport},
     player::{Player, TRIMS},
     sync,
 };
@@ -103,6 +103,7 @@ pub(crate) fn format_clock(value: f64) -> String {
 #[derive(Default, Clone)]
 pub(crate) struct AccountViewData {
     pub signed_in: bool,
+    pub stats_day: String,
     pub history: Vec<(String, i64, i64)>, // (day, pc_ms, ios_ms), newest first
     pub total_ms: i64,
     pub today_ms: i64,
@@ -121,6 +122,16 @@ pub(crate) struct AccountViewData {
     pub last_sync_error: String,
     pub podcast_count: usize,
     pub pending_sync_count: i64,
+    pub unacked_listening_secs: i64,
+    pub today_episodes: Vec<ListenedEpisode>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct JobError {
+    pub kind: ErrorKind,
+    pub message: String,
+    pub is_sync_like: bool,
+    pub is_network: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -128,6 +139,7 @@ pub(crate) enum Msg {
     Noop,
     Tick,
     Ipc,
+    NetworkChanged(bool),
     Focused,
     Resized(iced::Size),
     Escape,
@@ -206,9 +218,10 @@ pub(crate) enum Msg {
     Search,
     Subscribe(usize),
     Download(i64),
-    Downloaded(i64, std::result::Result<Outcome, String>),
+    Downloaded(i64, std::result::Result<Outcome, JobError>),
     CancelDownload(i64),
-    Done(std::result::Result<Outcome, String>),
+    DeleteDownload(i64),
+    Done(std::result::Result<Outcome, JobError>),
     Close,
     Name(String),
     CreateFolder,
@@ -227,6 +240,9 @@ pub(crate) enum Msg {
     PlayAll,
     QueueAllView,
     ToggleAccountAllDays,
+    ToggleListenedToday,
+    OpenHistoryToday,
+    HistoryScope(bool),
     FtpStatsDir(String),
     SaveFtpStatsDir,
     ClearFtpStatsDir,
@@ -284,6 +300,143 @@ fn ipc_stream() -> impl iced::futures::Stream<Item = Msg> {
             }
         },
     )
+}
+
+fn netlink_stream() -> impl iced::futures::Stream<Item = Msg> {
+    iced::stream::channel(
+        8,
+        |mut output: iced::futures::channel::mpsc::Sender<Msg>| async move {
+            use iced::futures::SinkExt;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+            let _ = std::thread::Builder::new()
+                .name("dusky_casts-netlink".into())
+                .spawn(move || run_netlink_monitor(tx));
+            while let Some(online) = rx.recv().await {
+                if output.send(Msg::NetworkChanged(online)).await.is_err() {
+                    break;
+                }
+            }
+        },
+    )
+}
+
+fn drain_netlink_socket(fd: libc::c_int) {
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = unsafe { libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if n > 0 {
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        match std::io::Error::last_os_error().raw_os_error() {
+            Some(libc::EINTR | libc::ENOBUFS) => continue,
+            _ => break,
+        }
+    }
+}
+
+fn run_netlink_monitor(tx: tokio::sync::mpsc::UnboundedSender<bool>) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    const SOL_NETLINK: libc::c_int = 270;
+    const NETLINK_NO_ENOBUFS: libc::c_int = 5;
+    // RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE
+    const RTMGRP_MASK: u32 = 0x1 | 0x10 | 0x40 | 0x100 | 0x400;
+
+    let raw_fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if raw_fd < 0 {
+        return;
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let one: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            SOL_NETLINK,
+            NETLINK_NO_ENOBUFS,
+            (&raw const one).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    addr.nl_pid = 0;
+    addr.nl_groups = RTMGRP_MASK;
+    let bound = unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if bound != 0 {
+        return;
+    }
+
+    let mut pfd = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+
+    loop {
+        pfd.revents = 0;
+        let ready = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+            drain_netlink_socket(fd.as_raw_fd());
+            if tx.is_closed() {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        }
+        if (pfd.revents & libc::POLLIN) == 0 {
+            continue;
+        }
+        drain_netlink_socket(fd.as_raw_fd());
+
+        // Coalesce rapid interface/DHCP/route updates before notifying the UI.
+        let hard_cap = Instant::now() + Duration::from_secs(3);
+        let mut settle = Instant::now() + Duration::from_millis(1200);
+        loop {
+            let now = Instant::now();
+            let target = settle.min(hard_cap);
+            if now >= target {
+                break;
+            }
+            let wait_ms = (target - now).as_millis().min(1500) as libc::c_int;
+            pfd.revents = 0;
+            let more = unsafe { libc::poll(&raw mut pfd, 1, wait_ms) };
+            if more > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                drain_netlink_socket(fd.as_raw_fd());
+                settle = (Instant::now() + Duration::from_millis(600)).min(hard_cap);
+            } else if more >= 0
+                || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+            {
+                break;
+            }
+        }
+
+        let online = api::has_default_route();
+        if tx.send(online).is_err() {
+            break;
+        }
+    }
 }
 
 fn mpv_ipc_path() -> PathBuf {
@@ -421,6 +574,7 @@ pub(crate) enum Outcome {
         message: String,
         reload_db: bool,
         stats_report: Option<StatsSyncReport>,
+        is_network: bool,
     },
     Search(Vec<Value>),
 }
@@ -471,11 +625,16 @@ pub(crate) struct App {
     pub(crate) editing_item: Option<(bool, i64, String)>,
     pub(crate) confirm_action: Option<ConfirmAction>,
     pub(crate) busy: bool,
+    pub(crate) quiet_sync: bool,
     queued_job: Option<Job>,
     pub(crate) downloads: HashMap<i64, Arc<library::DownloadControl>>,
     pending_sync: bool,
     pub(crate) status: String,
     pub(crate) status_is_error: bool,
+    pub(crate) offline: bool,
+    offline_probes: u32,
+    pub(crate) pending_changes_count: i64,
+    pub(crate) unacked_listening_secs: i64,
     pub(crate) speed: f64,
     pub(crate) volume: f64,
     pub(crate) trim: String,
@@ -500,7 +659,7 @@ pub(crate) struct App {
     pub(crate) playback_settings: bool,
     pub(crate) queue_drawer_open: bool,
     pub(crate) queue_drawer_local: bool,
-    pub(crate) listening: dusky_casts::listening::Listening,
+    pub(crate) listening: Arc<Mutex<Listening>>,
     pub(crate) local_path: String,
     pub(crate) editing_local_path: bool,
     pub(crate) local_display: String,
@@ -511,10 +670,16 @@ pub(crate) struct App {
     pub(crate) show_remaining: bool,
     pub(crate) view_stats: (usize, f64, Option<f64>),
     pub(crate) queue_summary: (usize, f64, Option<f64>, Option<Episode>),
+    pub(crate) cloud_queue_summary: (usize, f64, Option<f64>, Option<Episode>),
+    pub(crate) local_queue_summary: (usize, f64, Option<f64>, Option<Episode>),
     pub(crate) cloud_queue_count: usize,
     pub(crate) local_queue_count: usize,
     pub(crate) account_stats: AccountViewData,
     pub(crate) account_show_all_days: bool,
+    pub(crate) show_listened_today: bool,
+    pub(crate) history_today: bool,
+    pub(crate) history_day: String,
+    pub(crate) today_episode_meta: HashMap<i64, (i64, i64, bool)>,
     pub(crate) stats_report: StatsSyncReport,
     pub(crate) ftp_stats_dir_input: String,
     pub(crate) local_drive_locked: bool,
@@ -574,6 +739,8 @@ impl App {
         let local_sort_asc = db.get("local_sort_asc")? != "0";
         let local_autoqueue = db.get("local_autoqueue")? != "0";
         let show_remaining = db.get("show_remaining")? == "1";
+        let show_listened_today = !matches!(db.get("show_listened_today")?.as_str(), "0" | "false");
+        let history_day = chrono::Local::now().format("%Y-%m-%d").to_string();
         let podcasts_grid = db.get("podcasts_grid")? != "0";
         let podcasts_sort = match db.get("podcasts_sort")?.as_str() {
             v @ ("sort_order" | "title" | "latest" | "added") => v.into(),
@@ -601,7 +768,17 @@ impl App {
             .ok()
             .filter(|id| *id > 0)
             .and_then(|id| db.episode(id).ok());
+        // Clear any pre-upgrade offline transport error persisted in settings.
+        if db
+            .get("last_sync_error")
+            .unwrap_or_default()
+            .contains("connection failed")
+        {
+            let _ = db.set("last_sync_error", "");
+        }
         let signed_in = !db.get("account_token")?.is_empty();
+        let route_ok = api::api_base_is_loopback() || api::has_default_route();
+        let offline = signed_in && !route_ok;
         let local_drive_locked =
             !local_path.is_empty() && !db.is_local_drive_accessible(&local_path);
         let (nav, podcast) = if let Ok(view) = std::env::var("DUSKY_CASTS_VIEW") {
@@ -655,17 +832,27 @@ impl App {
             editing_item: None,
             confirm_action: None,
             busy: false,
+            quiet_sync: false,
             queued_job: None,
             downloads: HashMap::new(),
             pending_sync: false,
-            status: "Ready".into(),
+            status: if offline {
+                "Offline — saving locally".into()
+            } else {
+                "Ready".into()
+            },
             status_is_error: false,
+            offline,
+            offline_probes: 0,
+            pending_changes_count: 0,
+            unacked_listening_secs: 0,
             speed,
             volume,
             trim,
             last_save: Instant::now(),
             last_sync: Instant::now(),
-            next_sync: Instant::now() + Duration::from_secs(if signed_in { 2 } else { 300 }),
+            next_sync: Instant::now()
+                + Duration::from_secs(if signed_in && route_ok { 2 } else { 300 }),
             last_focus_stats: Instant::now() - Duration::from_secs(60),
             last_theme_check: Instant::now(),
             failures: 0,
@@ -690,7 +877,7 @@ impl App {
             playback_settings: false,
             queue_drawer_open: false,
             queue_drawer_local,
-            listening: Default::default(),
+            listening: Arc::new(Mutex::new(Listening::default())),
             local_path,
             editing_local_path,
             local_display,
@@ -701,10 +888,16 @@ impl App {
             show_remaining,
             view_stats: (0, 0.0, None),
             queue_summary: (0, 0.0, None, None),
+            cloud_queue_summary: (0, 0.0, None, None),
+            local_queue_summary: (0, 0.0, None, None),
             cloud_queue_count: 0,
             local_queue_count: 0,
             account_stats: AccountViewData::default(),
             account_show_all_days: false,
+            show_listened_today,
+            history_today: false,
+            history_day,
+            today_episode_meta: HashMap::new(),
             stats_report: StatsSyncReport::default(),
             ftp_stats_dir_input,
             local_drive_locked,
@@ -805,19 +998,86 @@ impl App {
             .or_else(|| self.db.episode(id).ok())
     }
 
-    fn sample_listening(&mut self) {
-        let state = self.player.as_ref().map(|p| p.state());
-        self.listening.sample(
-            Instant::now(),
-            chrono::Local::now(),
-            state
-                .filter(|s| s.loaded && !s.paused && !s.buffering && !s.eof && s.error.is_none())
-                .and_then(|s| {
-                    self.current
-                        .as_ref()
-                        .map(|e| (e.id, s.generation, s.position))
-                }),
-        );
+    pub(crate) fn pending_listening_totals(&self, today: &str) -> (i64, i64) {
+        self.listening
+            .lock()
+            .map(|l| l.pending_totals(today))
+            .unwrap_or((0, 0))
+    }
+
+    pub(crate) fn pending_episode_ms(&self, day: &str, episode_id: i64) -> i64 {
+        self.listening
+            .lock()
+            .map(|l| l.pending_episode_ms(day, episode_id))
+            .unwrap_or(0)
+    }
+
+    fn active_episode_filter(&self) -> String {
+        if self.nav == "History" && self.history_today {
+            format!("listened_day:{}", self.history_day)
+        } else {
+            self.nav.clone()
+        }
+    }
+
+    fn refresh_today_episode_meta(&mut self) {
+        self.today_episode_meta.clear();
+        for item in self
+            .db
+            .listened_on_day(&self.history_day)
+            .unwrap_or_default()
+        {
+            self.today_episode_meta.insert(
+                item.episode.id,
+                (
+                    item.listened_ms,
+                    item.last_listened_at,
+                    item.local_available,
+                ),
+            );
+        }
+    }
+
+    fn finish_listening_segment(&self) {
+        if let Ok(mut l) = self.listening.lock() {
+            l.finish_segment(Instant::now(), chrono::Local::now());
+        }
+    }
+
+    fn flush_listening(&mut self) -> Result<bool> {
+        let flushed = {
+            let mut l = self.listening.lock().unwrap_or_else(|e| e.into_inner());
+            l.flush(&mut self.db)?
+        };
+        if flushed {
+            self.unacked_listening_secs = self.db.unacked_listening_seconds().unwrap_or(0);
+            if self.nav == "Account" {
+                self.refresh_account_stats();
+            } else if self.nav == "History" && self.history_today {
+                let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let day_changed = self.history_day != today;
+                self.history_day = today;
+                self.refresh_today_episode_meta();
+                let filter = self.active_episode_filter();
+                let next_ids = self
+                    .db
+                    .view_ids(&filter, &self.active_query, 0)
+                    .unwrap_or_default();
+                if day_changed || next_ids != self.view_ids {
+                    let _ = self.reload_episodes();
+                }
+            }
+        }
+        Ok(flushed)
+    }
+
+    fn has_api_route(&self) -> bool {
+        api::api_base_is_loopback() || api::has_default_route()
+    }
+
+    fn refresh_pending_scalars(&mut self) {
+        self.pending_changes_count = self.db.pending_sync_count().unwrap_or(0);
+        self.unacked_listening_secs = self.db.unacked_listening_seconds().unwrap_or(0);
     }
 
     fn sync_ipc(&self) {
@@ -920,24 +1180,15 @@ impl App {
         let stats_error = self.db.get("stats_error").unwrap_or_default();
         let last_sync_time = self.db.number("last_sync_time").unwrap_or(0);
         let last_sync_error = self.db.get("last_sync_error").unwrap_or_default();
-        let pending_sync_count: i64 = self
-            .db
-            .conn
-            .query_row(
-                "SELECT
-                    (SELECT count(*) FROM episodes e JOIN podcasts p ON p.id=e.podcast_id WHERE e.needs_sync=1 AND p.feed_url LIKE 'pcast://%') +
-                    (SELECT count(*) FROM podcasts WHERE needs_sync=1 AND feed_url LIKE 'pcast://%') +
-                    (SELECT count(*) FROM folders WHERE needs_sync=1) +
-                    (SELECT count(*) FROM playlists WHERE needs_sync=1) +
-                    (SELECT count(*) FROM podcast_tombstones) +
-                    (SELECT count(*) FROM queue_actions)",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
+        let pending_sync_count = self.db.pending_sync_count().unwrap_or(0);
+        let unacked_listening_secs = self.db.unacked_listening_seconds().unwrap_or(0);
+        let today_episodes = self.db.listened_on_day(&today).unwrap_or_default();
+        self.pending_changes_count = pending_sync_count;
+        self.unacked_listening_secs = unacked_listening_secs;
 
         self.account_stats = AccountViewData {
             signed_in,
+            stats_day: today,
             history,
             total_ms,
             today_ms,
@@ -956,6 +1207,8 @@ impl App {
             last_sync_error,
             podcast_count: self.podcasts.len(),
             pending_sync_count,
+            unacked_listening_secs,
+            today_episodes,
         };
     }
 
@@ -976,35 +1229,31 @@ impl App {
         ) {
             (0, 0.0, None)
         } else {
+            let filter = self.active_episode_filter();
             self.db
-                .view_stats(&self.nav, &self.active_query, 0, active_id)
+                .view_stats(&filter, &self.active_query, 0, active_id)
                 .unwrap_or((0, 0.0, None))
         };
+        self.cloud_queue_summary = self
+            .db
+            .queue_summary(false, active_id)
+            .unwrap_or((0, 0.0, None, None));
+        self.local_queue_summary = self
+            .db
+            .queue_summary(true, active_id)
+            .unwrap_or((0, 0.0, None, None));
+        self.cloud_queue_count = self.cloud_queue_summary.0;
+        self.local_queue_count = self.local_queue_summary.0;
         let is_local_context = self
             .current
             .as_ref()
             .map(Episode::is_local)
             .unwrap_or(matches!(self.nav.as_str(), "Local files" | "Local queue"));
-        self.queue_summary = self
-            .db
-            .queue_summary(is_local_context, active_id)
-            .unwrap_or((0, 0.0, None, None));
-        self.cloud_queue_count = self
-            .db
-            .conn
-            .query_row("SELECT count(*) FROM queue", [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            .max(0) as usize;
-        self.local_queue_count = self
-            .db
-            .conn
-            .query_row(
-                "SELECT count(*) FROM local_queue q JOIN local_files f ON f.episode_id=q.episode_id WHERE f.available=1",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .unwrap_or(0)
-            .max(0) as usize;
+        self.queue_summary = if is_local_context {
+            self.local_queue_summary.clone()
+        } else {
+            self.cloud_queue_summary.clone()
+        };
         self.queued_ids = self.db.queued_ids().unwrap_or_default();
     }
 
@@ -1147,7 +1396,7 @@ impl App {
     }
 
     fn spawn_local_stats_sync(&mut self) -> Task<Msg> {
-        let _ = self.listening.flush(&mut self.db);
+        let _ = self.flush_listening();
         let path = self.db.path.clone();
         Task::perform(run_local_stats_job(path), Msg::LocalStatsDone)
     }
@@ -1174,6 +1423,12 @@ impl App {
 
     fn reload_episodes(&mut self) -> Result<()> {
         self.row_cache.clear();
+        if self.nav == "History" && self.history_today && self.podcast == 0 {
+            self.history_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+            self.refresh_today_episode_meta();
+        } else {
+            self.today_episode_meta.clear();
+        }
         self.view_ids = if self.podcast > 0 {
             let sort = self
                 .selected_podcast()
@@ -1191,7 +1446,8 @@ impl App {
         ) {
             Vec::new()
         } else {
-            self.db.view_ids(&self.nav, &self.active_query, 0)?
+            let filter = self.active_episode_filter();
+            self.db.view_ids(&filter, &self.active_query, 0)?
         };
         if self.window_start >= self.view_ids.len() {
             self.window_start = 0;
@@ -1225,11 +1481,18 @@ impl App {
         self.playlists = self
             .db
             .rows("SELECT * FROM playlists WHERE is_deleted=0 ORDER BY sort_position,title")?;
-        self.refresh_account_stats();
+        self.refresh_pending_scalars();
+        if self.nav == "Account" {
+            self.refresh_account_stats();
+        }
         self.reload_episodes()
     }
 
     fn task(&mut self, job: Job) -> Task<Msg> {
+        self.task_with_quiet(job, false)
+    }
+
+    fn task_with_quiet(&mut self, job: Job, quiet: bool) -> Task<Msg> {
         if self.busy {
             if matches!(job, Job::Sync) {
                 self.pending_sync = true;
@@ -1239,37 +1502,56 @@ impl App {
             return Task::none();
         }
         self.busy = true;
-        self.status = "Working…".into();
-        self.status_is_error = false;
+        self.quiet_sync = quiet;
+        if !quiet {
+            self.status = "Working…".into();
+            self.status_is_error = false;
+        }
         let path = self.db.path.clone();
         Task::perform(run_job(path, job), Msg::Done)
     }
 
-    fn request_sync(&mut self) -> Task<Msg> {
-        if let Err(e) = self.listening.flush(&mut self.db) {
+    fn request_sync(&mut self, user_initiated: bool) -> Task<Msg> {
+        if let Err(e) = self.flush_listening() {
             self.status = format!("Saving listening statistics: {e:#}");
             return Task::none();
         }
+        self.refresh_pending_scalars();
         self.last_sync = Instant::now();
         if self.db.get("account_token").unwrap_or_default().is_empty() {
+            self.offline = false;
+            self.offline_probes = 0;
             self.next_sync = self.last_sync + Duration::from_secs(300);
             return self.spawn_local_stats_sync();
+        }
+        if !self.has_api_route() {
+            self.offline = true;
+            self.offline_probes = 0;
+            self.pending_sync = false;
+            self.status = "Offline — saving locally".into();
+            self.status_is_error = false;
+            self.next_sync = self.last_sync + Duration::from_secs(300);
+            if self.nav == "Account" {
+                self.refresh_account_stats();
+            }
+            return if user_initiated {
+                self.spawn_local_stats_sync()
+            } else {
+                Task::none()
+            };
         }
         if self.busy {
             self.pending_sync = true;
             Task::none()
         } else {
             self.pending_sync = false;
-            self.task(Job::Sync)
+            let quiet = !user_initiated && self.offline;
+            self.task_with_quiet(Job::Sync, quiet)
         }
     }
 
     fn save(&mut self) -> Result<()> {
-        let had_pending = !self.listening.pending().is_empty();
-        self.listening.flush(&mut self.db)?;
-        if had_pending && self.nav == "Account" {
-            self.refresh_account_stats();
-        }
+        let _ = self.flush_listening()?;
         if let Some(e) = &mut self.current {
             self.db.set("last_episode_id", &e.id.to_string())?;
             if let Some(p) = &self.player {
@@ -1288,7 +1570,7 @@ impl App {
     }
 
     fn play(&mut self, id: i64) -> Result<()> {
-        self.sample_listening();
+        self.finish_listening_segment();
         self.save()?;
         self.player_error_latched = false;
         let e = self.db.episode(id)?;
@@ -1315,11 +1597,12 @@ impl App {
             self.player.take();
         }
         if self.player.is_none() {
-            self.player = Some(Player::start(
+            self.player = Some(Player::start_with_listening(
                 &self.trim,
                 self.speed,
                 self.volume,
                 std::env::var("DUSKY_CASTS_SILENT").as_deref() == Ok("1"),
+                Some(self.listening.clone()),
             )?);
         }
         let uri = if !e.downloaded_path.is_empty()
@@ -1340,13 +1623,16 @@ impl App {
         if e.duration > 0 && resume >= e.duration as f64 - 1.0 {
             resume = (e.duration as f64 - 5.0).max(0.0);
         }
-        self.player.as_mut().unwrap().load(uri, resume, false)?;
+        let player = self.player.as_mut().unwrap();
+        player.load_episode(id, uri, resume, false)?;
         self.db.progress(id, resume, e.duration as f64)?;
         self.db.change(id, "playing_status", 1)?;
         self.db.edit_queue(id, 1)?;
         self.queue_drawer_local = e.is_local();
         self.current = Some(e);
-        self.next_sync = Instant::now() + Duration::from_secs(20);
+        if !self.offline {
+            self.next_sync = Instant::now() + Duration::from_secs(20);
+        }
         Ok(())
     }
 
@@ -1371,6 +1657,9 @@ impl App {
             self.db.edit_queue(current, 4)?;
         }
         self.current = None;
+        if let Some(p) = &self.player {
+            p.set_episode_id(None);
+        }
         if let Some(id) = queue.into_iter().find(|id| Some(*id) != current) {
             self.play(id)?;
         } else {
@@ -1445,18 +1734,6 @@ impl App {
 
 impl App {
     fn handle(&mut self, msg: Msg) -> Result<Task<Msg>> {
-        if matches!(
-            msg,
-            Msg::Tick
-                | Msg::Close
-                | Msg::Pause
-                | Msg::MediaPause
-                | Msg::Seek(_)
-                | Msg::Skip(_)
-                | Msg::Next
-        ) {
-            self.sample_listening();
-        }
         let mut sync_needed = false;
         let mut reload_all = false;
         let mut reload_eps = false;
@@ -1707,7 +1984,7 @@ impl App {
                 return Ok(if self.current.as_ref().is_some_and(Episode::is_local) {
                     Task::none()
                 } else {
-                    self.request_sync()
+                    self.request_sync(false)
                 });
             }
             Msg::MediaPause => {
@@ -1719,7 +1996,7 @@ impl App {
                     return Ok(if self.current.as_ref().is_some_and(Episode::is_local) {
                         Task::none()
                     } else {
-                        self.request_sync()
+                        self.request_sync(false)
                     });
                 }
                 return Ok(Task::none());
@@ -1762,7 +2039,7 @@ impl App {
                         return Ok(if is_local {
                             Task::none()
                         } else {
-                            self.request_sync()
+                            self.request_sync(false)
                         });
                     }
                 }
@@ -1816,6 +2093,40 @@ impl App {
                 self.shift_held = held;
                 return Ok(Task::none());
             }
+            Msg::NetworkChanged(online) => {
+                if self.closing.is_some() {
+                    return Ok(Task::none());
+                }
+                let signed_in = !self.db.get("account_token").unwrap_or_default().is_empty();
+                if !online {
+                    if signed_in {
+                        self.offline = true;
+                        self.offline_probes = 0;
+                        self.next_sync = Instant::now() + Duration::from_secs(300);
+                        if !self.busy {
+                            self.status = "Offline — saving locally".into();
+                            self.status_is_error = false;
+                        }
+                    }
+                    return Ok(Task::none());
+                }
+                self.offline_probes = 0;
+                self.artwork_tried
+                    .retain(|uuid| self.artwork_handles.contains_key(uuid));
+                let mut tasks = vec![self.maybe_fetch_artwork()];
+                if signed_in {
+                    let has_pending = self.db.has_pending_sync().unwrap_or(false);
+                    if self.offline
+                        || self.failures > 0
+                        || has_pending
+                        || self.last_sync.elapsed() >= Duration::from_secs(60)
+                    {
+                        self.failures = 0;
+                        tasks.push(self.request_sync(false));
+                    }
+                }
+                return Ok(Task::batch(tasks));
+            }
             Msg::Focused => {
                 self.appearance.refresh();
                 let mut tasks = Vec::new();
@@ -1823,13 +2134,18 @@ impl App {
                     self.last_focus_stats = Instant::now();
                     tasks.push(self.spawn_local_stats_sync());
                 }
-                if !self.busy
-                    && self.closing.is_none()
-                    && self.failures == 0
-                    && self.last_sync.elapsed() >= Duration::from_secs(60)
-                    && !self.db.get("account_token").unwrap_or_default().is_empty()
-                {
-                    tasks.push(self.request_sync());
+                let signed_in = !self.db.get("account_token").unwrap_or_default().is_empty();
+                if !self.busy && self.closing.is_none() && signed_in {
+                    if self.offline && self.has_api_route() {
+                        if self.last_sync.elapsed() >= Duration::from_secs(10) {
+                            tasks.push(self.request_sync(false));
+                        }
+                    } else if !self.offline
+                        && self.failures == 0
+                        && self.last_sync.elapsed() >= Duration::from_secs(60)
+                    {
+                        tasks.push(self.request_sync(false));
+                    }
                 }
                 return Ok(Task::batch(tasks));
             }
@@ -1844,7 +2160,9 @@ impl App {
             Msg::LocalStatsDone(result) => {
                 if let Ok(report) = result {
                     self.stats_report = report;
-                    self.refresh_account_stats();
+                    if self.nav == "Account" {
+                        self.refresh_account_stats();
+                    }
                 }
                 return Ok(Task::none());
             }
@@ -1869,6 +2187,39 @@ impl App {
                     self.last_theme_check = Instant::now();
                     self.appearance.refresh();
                 }
+                if self.nav == "Account" {
+                    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    if self.account_stats.stats_day != today {
+                        self.refresh_account_stats();
+                    } else if self.show_listened_today {
+                        let known: HashSet<i64> = self
+                            .account_stats
+                            .today_episodes
+                            .iter()
+                            .map(|item| item.episode.id)
+                            .collect();
+                        if self
+                            .listening
+                            .lock()
+                            .is_ok_and(|l| l.has_unlisted_pending_episode(&today, &known))
+                        {
+                            let _ = self.flush_listening();
+                        }
+                    }
+                } else if self.nav == "History" && self.history_today {
+                    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    if self.history_day != today {
+                        self.history_day = today;
+                        let _ = self.reload_episodes();
+                    } else {
+                        let known: HashSet<i64> = self.today_episode_meta.keys().copied().collect();
+                        if self.listening.lock().is_ok_and(|l| {
+                            l.has_unlisted_pending_episode(&self.history_day, &known)
+                        }) {
+                            let _ = self.flush_listening();
+                        }
+                    }
+                }
                 if self.screenshot.is_some() && Instant::now() >= self.screenshot_at {
                     self.screenshot_at = Instant::now() + Duration::from_secs(3600);
                     return Ok(iced::window::latest()
@@ -1888,7 +2239,7 @@ impl App {
                     return Ok(if self.current.as_ref().is_some_and(Episode::is_local) {
                         Task::none()
                     } else {
-                        self.request_sync()
+                        self.request_sync(false)
                     });
                 }
                 if let Some(p) = &self.player {
@@ -1918,6 +2269,9 @@ impl App {
                         if self.sleep_eof {
                             self.sleep_eof = false;
                             self.current = None;
+                            if let Some(p) = &self.player {
+                                p.set_episode_id(None);
+                            }
                             self.db.active(None)?;
                         } else {
                             self.next()?;
@@ -1932,11 +2286,11 @@ impl App {
                     }
                 }
                 if Instant::now() >= self.next_sync && !self.busy {
-                    return Ok(self.request_sync());
+                    return Ok(self.request_sync(false));
                 }
                 let artwork_task = self.maybe_fetch_artwork();
                 let sync_task = if sync_needed {
-                    self.request_sync()
+                    self.request_sync(false)
                 } else {
                     Task::none()
                 };
@@ -1956,12 +2310,21 @@ impl App {
                 self.confirm_action = None;
                 self.playlist_picker = None;
                 self.editing_item = None;
+                if !self.busy && self.failures == 0 {
+                    self.status_is_error = false;
+                }
                 self.db.set("last_nav", &self.nav)?;
                 self.db.set("last_podcast", "0")?;
+                if self.nav == "History" && self.history_today {
+                    self.history_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+                    let _ = self.flush_listening();
+                }
                 self.reload_episodes()?;
                 let scroll_task = self.reset_main_scroll();
                 if self.nav == "Account" {
-                    self.refresh_account_stats();
+                    if !self.flush_listening().unwrap_or(false) {
+                        self.refresh_account_stats();
+                    }
                     return Ok(Task::batch([scroll_task, self.spawn_local_stats_sync()]));
                 }
                 return Ok(scroll_task);
@@ -1986,6 +2349,9 @@ impl App {
                 self.confirm_action = None;
                 self.playlist_picker = None;
                 self.editing_item = None;
+                if !self.busy && self.failures == 0 {
+                    self.status_is_error = false;
+                }
                 self.db.set("last_nav", &self.nav)?;
                 self.db.set("last_podcast", &id.to_string())?;
                 self.reload_episodes()?;
@@ -2159,7 +2525,7 @@ impl App {
                         self.selected.clear();
                         self.last_selected = None;
                         self.reload_episodes()?;
-                        Ok(self.request_sync())
+                        Ok(self.request_sync(false))
                     }
                     ConfirmAction::ClearLocalQueue => self.handle(Msg::ClearLocalQueue),
                     ConfirmAction::ClearPlaylist(pid) => self.handle(Msg::ClearPlaylist(pid)),
@@ -2440,7 +2806,7 @@ impl App {
                         return Ok(if is_local {
                             Task::none()
                         } else {
-                            self.request_sync()
+                            self.request_sync(false)
                         });
                     }
                     return Ok(Task::none());
@@ -2457,7 +2823,7 @@ impl App {
                     return Ok(if is_local {
                         Task::none()
                     } else {
-                        self.request_sync()
+                        self.request_sync(false)
                     });
                 }
                 let now_paused = if let Some(p) = &mut self.player {
@@ -2475,7 +2841,7 @@ impl App {
                 return Ok(if self.current.as_ref().is_some_and(Episode::is_local) {
                     Task::none()
                 } else {
-                    self.request_sync()
+                    self.request_sync(false)
                 });
             }
             Msg::Seek(pos) => {
@@ -2547,11 +2913,12 @@ impl App {
                 {
                     let state = old.state();
                     drop(old);
-                    let mut restarted = Player::start(
+                    let mut restarted = Player::start_with_listening(
                         &self.trim,
                         self.speed,
                         self.volume,
                         std::env::var("DUSKY_CASTS_SILENT").as_deref() == Ok("1"),
+                        Some(self.listening.clone()),
                     )?;
                     if let Some(e) = &self.current {
                         let e = self.db.episode(e.id)?;
@@ -2560,7 +2927,7 @@ impl App {
                         } else {
                             &e.audio_url
                         };
-                        restarted.load(uri, state.position, state.paused)?;
+                        restarted.load_episode(e.id, uri, state.position, state.paused)?;
                     }
                     self.player = Some(restarted);
                 }
@@ -2603,7 +2970,8 @@ impl App {
                 sync_needed = !e.is_local();
                 if self.podcast > 0 {
                     reload_all = true;
-                } else if matches!(self.nav.as_str(), "In progress" | "History")
+                } else if self.nav == "In progress"
+                    || (self.nav == "History" && !self.history_today)
                     || self.nav.starts_with("playlist:")
                 {
                     reload_eps = true;
@@ -2722,10 +3090,13 @@ impl App {
                 self.password.clear();
                 self.status = "Signed out; local library retained".into();
                 self.status_is_error = false;
+                self.offline = false;
+                self.offline_probes = 0;
+                self.failures = 0;
                 self.pending_sync = false;
                 reload_all = true;
             }
-            Msg::Sync => return Ok(self.request_sync()),
+            Msg::Sync => return Ok(self.request_sync(true)),
             Msg::Refresh if matches!(self.nav.as_str(), "Local files" | "Local queue") => {
                 return Ok(self.task(Job::LocalScan(self.local_path.clone())));
             }
@@ -2772,13 +3143,20 @@ impl App {
                     Ok(Outcome::Status { message, .. }) => {
                         self.status = message;
                         self.status_is_error = false;
+                        self.offline = false;
+                        self.offline_probes = 0;
                         if let Ok(fresh) = self.db.episode(id) {
                             let path = fresh.downloaded_path;
                             self.update_cached_episode(id, |ep| ep.downloaded_path = path.clone());
                         }
                     }
+                    Err(error) if error.kind == ErrorKind::Offline => {
+                        self.offline = true;
+                        self.status = "Offline — download could not complete".into();
+                        self.status_is_error = true;
+                    }
                     Err(error) => {
-                        self.status = error;
+                        self.status = error.message;
                         self.status_is_error = true;
                     }
                     _ => {}
@@ -2793,18 +3171,37 @@ impl App {
                 self.status = "Cancelling download…".into();
                 return Ok(Task::none());
             }
+            Msg::DeleteDownload(id) => {
+                if library::delete_download(&mut self.db, id)? {
+                    self.update_cached_episode(id, |ep| ep.downloaded_path.clear());
+                    self.status = "Download removed".into();
+                    self.status_is_error = false;
+                    reload_eps = self.nav == "Downloads"
+                        || (self.podcast > 0 && self.podcast_filter == "Downloaded");
+                }
+            }
             Msg::Done(result) => {
                 self.busy = false;
+                let was_quiet = self.quiet_sync;
+                self.quiet_sync = false;
                 let mut should_reload = false;
+                let mut touched_network = false;
+                let mut just_failed_offline = false;
                 match result {
                     Ok(Outcome::Status {
                         message,
                         reload_db,
                         stats_report,
+                        is_network,
                     }) => {
                         self.status = message;
                         self.status_is_error = false;
-                        self.failures = 0;
+                        if is_network {
+                            touched_network = true;
+                            self.failures = 0;
+                            self.offline = false;
+                            self.offline_probes = 0;
+                        }
                         should_reload = reload_db;
                         if let Some(report) = stats_report {
                             self.stats_report = report;
@@ -2814,32 +3211,70 @@ impl App {
                         self.results = results;
                         self.status = format!("{} results", self.results.len());
                         self.status_is_error = false;
+                        touched_network = true;
                         self.failures = 0;
+                        self.offline = false;
+                        self.offline_probes = 0;
+                    }
+                    Err(error) if error.kind == ErrorKind::Offline => {
+                        touched_network = true;
+                        just_failed_offline = true;
+                        self.offline = true;
+                        self.offline_probes = (self.offline_probes + 1).min(4);
+                        if error.is_sync_like {
+                            self.status = "Offline — saving locally".into();
+                            self.status_is_error = false;
+                        } else {
+                            self.status = "Offline — connect to the internet and try again".into();
+                            self.status_is_error = true;
+                        }
                     }
                     Err(error) => {
-                        self.status = error;
+                        self.status = error.message;
                         self.status_is_error = true;
-                        self.failures = (self.failures + 1).min(6);
-                        should_reload = true;
+                        if error.is_network {
+                            touched_network = true;
+                            self.offline = false;
+                            self.offline_probes = 0;
+                            self.failures = (self.failures + 1).min(6);
+                            should_reload = !was_quiet;
+                        }
                     }
                 }
                 if self.status.starts_with("Local library:") {
                     self.local_path = self.db.get("local_library_path")?;
                     self.editing_local_path = false;
                 }
-                self.last_sync = Instant::now();
-                self.next_sync = self.last_sync
-                    + Duration::from_secs(if self.failures > 0 {
-                        (5u64 << self.failures).min(300)
-                    } else if self.player.as_ref().is_some_and(|p| !p.state().paused) {
-                        20
-                    } else {
-                        300
-                    });
+                if touched_network {
+                    self.last_sync = Instant::now();
+                    self.next_sync = self.last_sync
+                        + Duration::from_secs(if self.offline {
+                            if !self.has_api_route() {
+                                300
+                            } else {
+                                match self.offline_probes {
+                                    0 | 1 => 30,
+                                    2 => 60,
+                                    3 => 120,
+                                    _ => 300,
+                                }
+                            }
+                        } else if self.failures > 0 {
+                            (5u64 << self.failures).min(300)
+                        } else if self.player.as_ref().is_some_and(|p| !p.state().paused) {
+                            20
+                        } else {
+                            300
+                        });
+                }
                 self.email = self.db.get("account_email")?;
                 if should_reload {
                     self.reload()?;
                     self.validate_nav();
+                } else if self.nav == "Account" {
+                    self.refresh_account_stats();
+                } else {
+                    self.refresh_pending_scalars();
                 }
                 if let Some(current) = &self.current {
                     let exists: bool = self.db.conn.query_row(
@@ -2881,16 +3316,18 @@ impl App {
                     tasks.push(self.task(job));
                     return Ok(Task::batch(tasks));
                 }
-                if self.pending_sync && self.failures == 0 {
-                    tasks.push(self.request_sync());
+                if self.pending_sync
+                    && !just_failed_offline
+                    && self.failures == 0
+                    && (!self.offline || self.has_api_route())
+                {
+                    tasks.push(self.request_sync(false));
                     return Ok(Task::batch(tasks));
                 }
-                if self.failures == 0
-                    && self.db.conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM episodes e JOIN podcasts p ON p.id=e.podcast_id WHERE e.needs_sync=1 AND p.feed_url LIKE 'pcast://%')",
-                        [],
-                        |r| r.get::<_, bool>(0),
-                    )?
+                if !self.offline
+                    && self.failures == 0
+                    && !self.db.get("account_token").unwrap_or_default().is_empty()
+                    && self.db.has_pending_sync()?
                 {
                     self.next_sync = Instant::now() + Duration::from_secs(2);
                 }
@@ -2900,6 +3337,7 @@ impl App {
                 if self.closing.is_some() {
                     return Ok(Task::none());
                 }
+                self.finish_listening_segment();
                 self.save()?;
                 self.db.set("last_nav", &self.nav)?;
                 self.db.set("last_podcast", &self.podcast.to_string())?;
@@ -2912,6 +3350,11 @@ impl App {
                     let _ = std::fs::remove_file(path);
                 }
                 self.player.take();
+                let _ = self
+                    .listening
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .flush_for_shutdown(&mut self.db);
                 let _ = self.db.optimize();
                 self.closing = Some(Instant::now());
                 self.quit_after = None;
@@ -3098,7 +3541,7 @@ impl App {
                     "SELECT * FROM playlists WHERE is_deleted=0 ORDER BY sort_position,title",
                 )?;
                 self.reload_episodes()?;
-                return Ok(self.request_sync());
+                return Ok(self.request_sync(false));
             }
             Msg::PlayAll => {
                 if let Some(&first) = self.view_ids.first() {
@@ -3144,6 +3587,39 @@ impl App {
                 self.account_show_all_days = !self.account_show_all_days;
                 return Ok(Task::none());
             }
+            Msg::ToggleListenedToday => {
+                self.show_listened_today = !self.show_listened_today;
+                self.db.set(
+                    "show_listened_today",
+                    if self.show_listened_today { "1" } else { "0" },
+                )?;
+                if self.show_listened_today
+                    && self.nav == "Account"
+                    && !self.flush_listening().unwrap_or(false)
+                {
+                    self.refresh_account_stats();
+                }
+                return Ok(Task::none());
+            }
+            Msg::OpenHistoryToday => {
+                self.history_today = true;
+                self.history_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+                return self.handle(Msg::Nav("History".into()));
+            }
+            Msg::HistoryScope(today_only) => {
+                if self.history_today != today_only {
+                    self.history_today = today_only;
+                    if today_only {
+                        self.history_day = chrono::Local::now().format("%Y-%m-%d").to_string();
+                        let _ = self.flush_listening();
+                    }
+                    self.selected.clear();
+                    self.last_selected = None;
+                    self.reload_episodes()?;
+                    return Ok(self.reset_main_scroll());
+                }
+                return Ok(Task::none());
+            }
             Msg::FtpStatsDir(value) => {
                 self.ftp_stats_dir_input = value;
                 return Ok(Task::none());
@@ -3170,7 +3646,7 @@ impl App {
                 return self.handle(Msg::SyncLocalStats);
             }
             Msg::SyncLocalStats => {
-                self.listening.flush(&mut self.db)?;
+                self.flush_listening()?;
                 let report = dusky_casts::listening::sync_local_stats_files_report(&mut self.db)?;
                 self.status = if report.imported_days > 0 {
                     format!(
@@ -3241,7 +3717,7 @@ impl App {
             self.sync_ipc();
         }
         Ok(if sync_needed {
-            self.request_sync()
+            self.request_sync(false)
         } else {
             Task::none()
         })
@@ -3274,6 +3750,7 @@ impl App {
         Subscription::batch([
             iced::time::every(tick_interval).map(|_| Msg::Tick),
             Subscription::run(ipc_stream),
+            Subscription::run(netlink_stream),
             iced::event::listen_with(|event, status, _| match event {
                 iced::Event::Window(iced::window::Event::CloseRequested) => Some(Msg::Close),
                 iced::Event::Window(iced::window::Event::Focused) => Some(Msg::Focused),
@@ -3344,74 +3821,63 @@ impl App {
 }
 
 async fn debounce_filter(generation: u64) -> u64 {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let _ = std::thread::Builder::new()
-        .name("dusky_casts-debounce".into())
-        .spawn(move || {
-            std::thread::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS));
-            let _ = tx.send(generation);
-        });
-    rx.await.unwrap_or(generation)
+    tokio::time::sleep(Duration::from_millis(SEARCH_DEBOUNCE_MS)).await;
+    generation
 }
 
 async fn run_artwork_job(batch: Vec<(String, String)>) -> Vec<(String, u32, u32, Vec<u8>)> {
-    let (send, receive) = tokio::sync::oneshot::channel();
-    let spawned = std::thread::Builder::new()
-        .name("dusky_casts-artwork".into())
-        .spawn(move || {
-            let api = Api::new(String::new()).ok();
-            let mut decoded = Vec::new();
-            for (uuid, url) in batch {
-                if !library::artwork_path(&uuid).is_file()
-                    && !url.is_empty()
-                    && let Some(api) = &api
-                {
-                    let _ = library::cache_artwork(api, &uuid, &url);
-                }
-                if let Some((w, h, pixels)) =
-                    library::decode_artwork_rgba(&uuid, ARTWORK_DECODE_DIM)
-                {
-                    decoded.push((uuid, w, h, pixels));
-                }
+    tokio::task::spawn_blocking(move || {
+        let api = (api::api_base_is_loopback() || api::has_default_route())
+            .then(|| Api::new(String::new()).ok())
+            .flatten();
+        let mut decoded = Vec::new();
+        for (uuid, url) in batch {
+            if !library::artwork_path(&uuid).is_file()
+                && !url.is_empty()
+                && let Some(api) = &api
+            {
+                let _ = library::cache_artwork(api, &uuid, &url);
             }
-            let _ = send.send(decoded);
-        });
-    if spawned.is_ok() {
-        receive.await.unwrap_or_default()
-    } else {
-        Vec::new()
-    }
+            if let Some((w, h, pixels)) = library::decode_artwork_rgba(&uuid, ARTWORK_DECODE_DIM) {
+                decoded.push((uuid, w, h, pixels));
+            }
+        }
+        decoded
+    })
+    .await
+    .unwrap_or_default()
 }
 
 async fn run_local_stats_job(path: PathBuf) -> std::result::Result<StatsSyncReport, String> {
-    let (send, receive) = tokio::sync::oneshot::channel();
-    match std::thread::Builder::new()
-        .name("dusky_casts-local-stats".into())
-        .spawn(move || {
-            let res = Db::open(path)
-                .and_then(|mut db| dusky_casts::listening::sync_local_stats_files_report(&mut db))
-                .map_err(|e| format!("{e:#}"));
-            let _ = send.send(res);
-        }) {
-        Ok(_) => receive
-            .await
-            .unwrap_or_else(|_| Err("Local stats worker stopped unexpectedly".into())),
-        Err(error) => Err(error.to_string()),
-    }
+    tokio::task::spawn_blocking(move || {
+        Db::open(path)
+            .and_then(|mut db| dusky_casts::listening::sync_local_stats_files_report(&mut db))
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
+    .unwrap_or_else(|_| Err("Local stats worker stopped unexpectedly".into()))
 }
 
-async fn run_job(path: PathBuf, job: Job) -> std::result::Result<Outcome, String> {
-    let (send, receive) = tokio::sync::oneshot::channel();
-    match std::thread::Builder::new()
-        .name("dusky_casts-network".into())
-        .spawn(move || {
-            let _ = send.send(work(path, job).map_err(|e| format!("{e:#}")));
-        }) {
-        Ok(_) => receive
-            .await
-            .unwrap_or_else(|_| Err("Network worker stopped unexpectedly".into())),
-        Err(error) => Err(error.to_string()),
-    }
+async fn run_job(path: PathBuf, job: Job) -> std::result::Result<Outcome, JobError> {
+    let is_sync_like = matches!(job, Job::Sync | Job::Refresh | Job::RefreshPodcast(_));
+    let is_network = !matches!(job, Job::LocalScan(_));
+    tokio::task::spawn_blocking(move || {
+        work(path, job).map_err(|e| JobError {
+            kind: api::classify_error(&e),
+            message: format!("{e:#}"),
+            is_sync_like,
+            is_network,
+        })
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(JobError {
+            kind: ErrorKind::Other,
+            message: "Network worker stopped unexpectedly".into(),
+            is_sync_like,
+            is_network,
+        })
+    })
 }
 
 fn work(path: PathBuf, job: Job) -> Result<Outcome> {
@@ -3436,6 +3902,7 @@ fn work(path: PathBuf, job: Job) -> Result<Outcome> {
                     message,
                     reload_db: true,
                     stats_report: report,
+                    is_network: false,
                 }
             }
             Job::Login(email, password) => {
@@ -3467,31 +3934,50 @@ fn work(path: PathBuf, job: Job) -> Result<Outcome> {
                     message: "Signed in; library imported and synced".into(),
                     reload_db: true,
                     stats_report: report,
+                    is_network: true,
                 }
             }
             Job::Sync => {
                 let report = dusky_casts::listening::sync_local_stats_files_report(&mut db).ok();
+                if !api.has_route() {
+                    return Err(
+                        api::ApiError::new(ErrorKind::Offline, "Offline — saving locally").into(),
+                    );
+                }
                 sync::run(&mut db, &api)?;
                 Outcome::Status {
                     message: "Sync complete".into(),
                     reload_db: true,
                     stats_report: report,
+                    is_network: true,
                 }
             }
             Job::Refresh => {
+                if !api.has_route() {
+                    return Err(
+                        api::ApiError::new(ErrorKind::Offline, "Offline — saving locally").into(),
+                    );
+                }
                 let count = library::refresh(&mut db, &api)?;
                 Outcome::Status {
                     message: format!("Refreshed {count} podcasts"),
                     reload_db: true,
                     stats_report: None,
+                    is_network: true,
                 }
             }
             Job::RefreshPodcast(id) => {
+                if !api.has_route() {
+                    return Err(
+                        api::ApiError::new(ErrorKind::Offline, "Offline — saving locally").into(),
+                    );
+                }
                 library::refresh_one(&mut db, &api, id)?;
                 Outcome::Status {
                     message: "Podcast refreshed".into(),
                     reload_db: true,
                     stats_report: None,
+                    is_network: true,
                 }
             }
             Job::Feed(url) => {
@@ -3500,6 +3986,7 @@ fn work(path: PathBuf, job: Job) -> Result<Outcome> {
                     message: "Feed added".into(),
                     reload_db: true,
                     stats_report: None,
+                    is_network: true,
                 }
             }
             Job::Search(query) => Outcome::Search(library::search(&api, &query)?),
@@ -3512,6 +3999,7 @@ fn work(path: PathBuf, job: Job) -> Result<Outcome> {
                     message: "Subscribed".into(),
                     reload_db: true,
                     stats_report: None,
+                    is_network: true,
                 }
             }
             Job::Download(id, control) => {
@@ -3520,20 +4008,22 @@ fn work(path: PathBuf, job: Job) -> Result<Outcome> {
                     message: "Download complete".into(),
                     reload_db: true,
                     stats_report: None,
+                    is_network: true,
                 }
             }
         };
         Ok(outcome)
     })();
     if account_operation {
-        let _ = db.set(
-            "last_sync_error",
-            &result
-                .as_ref()
-                .err()
-                .map(|e| format!("{e:#}"))
-                .unwrap_or_default(),
-        );
+        match &result {
+            Ok(_) => {
+                let _ = db.set("last_sync_error", "");
+            }
+            Err(e) if !api::is_offline_error(e) => {
+                let _ = db.set("last_sync_error", &format!("{e:#}"));
+            }
+            Err(_) => {}
+        }
     }
     result
 }

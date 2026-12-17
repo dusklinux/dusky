@@ -73,7 +73,10 @@ pub fn icon<'a, M: 'a>(name: Icon, size: f32, color: Color) -> Element<'a, M> {
                 Play,
                 "<path d='m9 5 11 7-11 7Z' fill='currentColor' stroke='none'/>",
             ),
-            (Pause, "<path d='M8 5v14M16 5v14' stroke-width='3'/>"),
+            (
+                Pause,
+                "<rect x='6.5' y='5' width='4' height='14' rx='1' fill='currentColor' stroke='none'/><rect x='13.5' y='5' width='4' height='14' rx='1' fill='currentColor' stroke='none'/>",
+            ),
             (Next, "<path d='m5 5 10 7-10 7ZM19 5v14'/>"),
             (Back, "<path d='M3 9h6V3M4 9a8 8 0 1 1 0 7'/>"),
             (Forward, "<path d='M21 9h-6V3m5 6a8 8 0 1 0 0 7'/>"),

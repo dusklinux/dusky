@@ -1333,7 +1333,16 @@ fn user_version_4_migration_adds_podcast_columns_and_indexes() {
         .conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
+    let led_table: bool = db
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='listening_episode_days')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(led_table);
     let cols: Vec<String> = db
         .conn
         .prepare("PRAGMA table_info(podcasts)")
@@ -1450,4 +1459,653 @@ fn podcast_summaries_and_per_podcast_filters_and_sort() {
         f.db.podcast_episode_ids(pid, "Archived", "", 0).unwrap(),
         vec![c]
     );
+}
+
+#[test]
+fn error_classification_loopback_and_route_table_parsing() {
+    use dusky_casts::api::{
+        self, ApiError, ErrorKind, classify_error, is_loopback_url, is_offline_error,
+        parse_ipv4_route_table, parse_ipv6_route_table,
+    };
+
+    assert_eq!(
+        classify_error(&ApiError::new(ErrorKind::Offline, "offline").into()),
+        ErrorKind::Offline
+    );
+    assert!(is_offline_error(
+        &ApiError::new(ErrorKind::Offline, "offline").into()
+    ));
+    assert_eq!(
+        classify_error(&ApiError::new(ErrorKind::Auth, "401").into()),
+        ErrorKind::Auth
+    );
+    assert_eq!(
+        classify_error(&ApiError::new(ErrorKind::TransientServer, "503").into()),
+        ErrorKind::TransientServer
+    );
+    assert_eq!(
+        classify_error(&anyhow::anyhow!("generic error")),
+        ErrorKind::Other
+    );
+
+    assert!(is_loopback_url("http://127.0.0.1:8080/"));
+    assert!(is_loopback_url("http://[::1]:9000/user/sync"));
+    assert!(is_loopback_url("http://localhost:1234/"));
+    assert!(!is_loopback_url("https://api.pocketcasts.com/"));
+
+    // Closed loopback port classifies as Offline transport failure.
+    let closed_addr = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap()
+    };
+    let mut closed_api = Api::new("tok".into()).unwrap();
+    closed_api.base = format!("http://{closed_addr}/");
+    let err = closed_api
+        .post::<SyncUpdateRequest, SyncUpdateResponse>(
+            "user/sync/update",
+            &SyncUpdateRequest::default(),
+        )
+        .unwrap_err();
+    assert_eq!(classify_error(&err), ErrorKind::Offline);
+
+    // HTTP status classification: 401 -> Auth, 503 -> TransientServer, 400 -> Other.
+    for (status, expected) in [
+        (401, ErrorKind::Auth),
+        (403, ErrorKind::Auth),
+        (503, ErrorKind::TransientServer),
+        (429, ErrorKind::TransientServer),
+        (400, ErrorKind::Other),
+    ] {
+        let mock = Mock::all_requests(move |_, _| Response {
+            status,
+            body: vec![],
+        });
+        let err = mock
+            .api()
+            .post::<SyncUpdateRequest, SyncUpdateResponse>(
+                "user/sync/update",
+                &SyncUpdateRequest::default(),
+            )
+            .unwrap_err();
+        assert_eq!(api::classify_error(&err), expected, "status {status}");
+    }
+
+    // IPv4 route table parsing (little-endian hex representation from /proc/net/route).
+    let header =
+        "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n";
+    assert!(!parse_ipv4_route_table(header));
+    assert!(!parse_ipv4_route_table(&format!(
+        "{header}lo\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n"
+    )));
+    assert!(!parse_ipv4_route_table(&format!(
+        "{header}wlan0\t00000000\t00000000\t0201\t0\t0\t0\t00000000\t0\t0\t0\n"
+    )));
+    assert!(!parse_ipv4_route_table(&format!(
+        "{header}wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n"
+    )));
+    assert!(parse_ipv4_route_table(&format!(
+        "{header}wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n"
+    )));
+    // Split-default VPN route (0.0.0.0/1 and 128.0.0.0/1).
+    assert!(parse_ipv4_route_table(&format!(
+        "{header}wg0\t00000000\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n"
+    )));
+    assert!(parse_ipv4_route_table(&format!(
+        "{header}wg0\t00000080\t00000000\t0001\t0\t0\t0\t00000080\t0\t0\t0\n"
+    )));
+
+    // IPv6 route table parsing.
+    let v6_link_local = "fe800000000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 wlan0\n";
+    let v6_lo_default = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000100 00000001 00000000 00000001 lo\n";
+    let v6_default = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000258 00000001 00000000 00000003 wlan0\n";
+    let v6_split = "80000000000000000000000000000000 01 00000000000000000000000000000000 00 00000000000000000000000000000000 00000001 00000001 00000000 00000001 wg0\n";
+    assert!(!parse_ipv6_route_table(""));
+    assert!(!parse_ipv6_route_table(v6_link_local));
+    assert!(!parse_ipv6_route_table(v6_lo_default));
+    assert!(parse_ipv6_route_table(v6_default));
+    assert!(parse_ipv6_route_table(v6_split));
+}
+
+#[test]
+fn offline_summary_transport_failure_keeps_stats_error_clear_and_preserves_cache() {
+    let mut f = Fixture::new();
+    recorded_listening(&f.db, 9000);
+    f.db.set("stats_other_seconds", "456").unwrap();
+    f.db.set("stats_summary_at", "1").unwrap();
+    f.db.set("stats_error", "").unwrap();
+
+    // Serve sync/update and up_next/sync normally, then abruptly drop the socket on /user/stats/summary.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (path, _body) = read_request(&mut stream);
+            let resp = match path.as_str() {
+                "/user/sync/update" => Some(Response::proto(SyncUpdateResponse {
+                    last_modified: 100,
+                    records: vec![],
+                })),
+                "/up_next/sync" => Some(empty_queue()),
+                "/user/stats/summary" => None,
+                other => panic!("Unexpected path {other}"),
+            };
+            if let Some(response) = resp {
+                write!(
+                    stream,
+                    "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.status,
+                    response.body.len()
+                )
+                .unwrap();
+                stream.write_all(&response.body).unwrap();
+            }
+        }
+    });
+
+    let mut api = Api::new("test-token".into()).unwrap();
+    api.base = base.clone();
+    api.cache = base;
+    sync::run(&mut f.db, &api).unwrap();
+    server.join().unwrap();
+
+    assert_eq!(f.db.number("stats_ack_seconds").unwrap(), 9);
+    assert_eq!(f.db.number("stats_other_seconds").unwrap(), 456);
+    assert_eq!(f.db.get("stats_error").unwrap(), "");
+}
+
+#[test]
+fn listening_event_segments_tail_seek_and_shutdown_export() {
+    use chrono::TimeZone;
+    use dusky_casts::listening::{Listening, PC_STATS_FILENAME};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Db::open(dir.path().join("library.db")).unwrap();
+    let mut acc = Listening::default();
+    let base = Instant::now();
+    let midnight = chrono::Local
+        .with_ymd_and_hms(2026, 12, 18, 0, 0, 0)
+        .single()
+        .unwrap();
+
+    // Anchor at -800ms, advance at -200ms (+600ms), then finish_segment at +200ms (+400ms tail across midnight).
+    acc.sample(
+        base,
+        midnight - chrono::Duration::milliseconds(800),
+        Some((1, 0, 10.0)),
+    );
+    acc.sample(
+        base + Duration::from_millis(600),
+        midnight - chrono::Duration::milliseconds(200),
+        Some((1, 0, 10.6)),
+    );
+    acc.finish_segment(
+        base + Duration::from_millis(1000),
+        midnight + chrono::Duration::milliseconds(200),
+    );
+    assert_eq!(acc.pending()["2026-12-17"], 800);
+    assert_eq!(acc.pending()["2026-12-18"], 200);
+
+    // Single anchor sample without confirmed advancement must NOT credit a tail on finish_segment.
+    acc.sample(
+        base + Duration::from_millis(1200),
+        midnight + chrono::Duration::milliseconds(400),
+        Some((1, 0, 10.6)),
+    );
+    acc.finish_segment(
+        base + Duration::from_millis(1500),
+        midnight + chrono::Duration::milliseconds(700),
+    );
+    assert_eq!(acc.pending().values().sum::<i64>(), 1000);
+
+    // Backward seek resets anchor cleanly, and subsequent forward progress resumes crediting.
+    acc.sample(
+        base + Duration::from_millis(2000),
+        midnight + chrono::Duration::milliseconds(1200),
+        Some((1, 0, 50.0)),
+    );
+    acc.sample(
+        base + Duration::from_millis(2200),
+        midnight + chrono::Duration::milliseconds(1400),
+        Some((1, 0, 35.0)), // backward seek: not credited, becomes new anchor
+    );
+    acc.sample(
+        base + Duration::from_millis(2500),
+        midnight + chrono::Duration::milliseconds(1700),
+        Some((1, 0, 35.3)), // forward after seek: +300ms
+    );
+    assert_eq!(acc.pending().values().sum::<i64>(), 1300);
+
+    // Flush exports PC JSON; second flush within 30s keeps export_dirty until flush_for_shutdown.
+    assert!(acc.flush(&mut db).unwrap());
+    let pc_json_path = dir.path().join(PC_STATS_FILENAME);
+    assert!(pc_json_path.is_file());
+    let first_manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pc_json_path).unwrap()).unwrap();
+    assert_eq!(first_manifest["days_ms"]["2026-12-18"], 500);
+
+    acc.sample(
+        base + Duration::from_millis(2800),
+        midnight + chrono::Duration::milliseconds(2000),
+        Some((1, 0, 35.6)),
+    );
+    acc.finish_segment(
+        base + Duration::from_millis(3000),
+        midnight + chrono::Duration::milliseconds(2200),
+    );
+    assert!(acc.flush(&mut db).unwrap());
+    acc.flush_for_shutdown(&mut db).unwrap();
+    let final_manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pc_json_path).unwrap()).unwrap();
+    assert_eq!(final_manifest["days_ms"]["2026-12-18"], 1000);
+}
+
+#[test]
+fn home_folder_sentinel_is_normalized_on_import_sync_and_open() {
+    use dusky_casts::wire::api as wire;
+    let mock = Mock::new(|path, _| match path {
+        "/user/podcast/list" => Response::proto(wire::UserPodcastListResponse {
+            podcasts: vec![wire::UserPodcastResponse {
+                uuid: "home-show".into(),
+                title: "Home Show".into(),
+                folder_uuid: Some(wire::StringValue {
+                    value: sync::HOME_FOLDER.into(),
+                }),
+                ..Default::default()
+            }],
+            folders: vec![],
+        }),
+        "/mobile/podcast/full/home-show" => Response {
+            status: 200,
+            body: serde_json::to_vec(&json!({
+                "podcast": {
+                    "uuid": "home-show",
+                    "title": "Home Show",
+                    "episodes": []
+                }
+            }))
+            .unwrap(),
+        },
+        other => panic!("Unexpected endpoint {other}"),
+    });
+    let mut f = Fixture::new();
+    library::import_account(&mut f.db, &mock.api()).unwrap();
+    let folder: String =
+        f.db.conn
+            .query_row(
+                "SELECT folder_uuid FROM podcasts WHERE uuid='home-show'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(folder, "");
+
+    // Assign a folder, then sync back to HOME_FOLDER sentinel.
+    f.db.conn
+        .execute(
+            "UPDATE podcasts SET folder_uuid='custom-folder',needs_sync=0 WHERE uuid='home-show'",
+            [],
+        )
+        .unwrap();
+    sync::apply_record(
+        &f.db,
+        &Record {
+            record: Some(record::Record::Podcast(SyncUserPodcast {
+                uuid: "home-show".into(),
+                folder_uuid: Some(StringValue {
+                    value: sync::HOME_FOLDER.into(),
+                }),
+                ..Default::default()
+            })),
+        },
+    )
+    .unwrap();
+    let after_sync: String =
+        f.db.conn
+            .query_row(
+                "SELECT folder_uuid FROM podcasts WHERE uuid='home-show'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(after_sync, "");
+
+    // Reopening a DB with a pre-existing sentinel cleans it up automatically.
+    f.db.conn
+        .execute(
+            "UPDATE podcasts SET folder_uuid=?1 WHERE uuid='home-show'",
+            [sync::HOME_FOLDER],
+        )
+        .unwrap();
+    let reopened = Db::open(&f.db.path).unwrap();
+    let cleaned: String = reopened
+        .conn
+        .query_row(
+            "SELECT folder_uuid FROM podcasts WHERE uuid='home-show'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cleaned, "");
+}
+
+#[test]
+fn sql_queue_summary_pending_sync_helpers_and_delete_download() {
+    let mut f = Fixture::new();
+    let a = f.id("a");
+    let b = f.id("b");
+    f.db.conn
+        .execute(
+            "INSERT INTO episodes(uuid,podcast_id,title,audio_url,duration,added_at) VALUES ('c',1,'Gamma','https://example.invalid/c.mp3',300,1)",
+            [],
+        )
+        .unwrap();
+    let c = f.id("c");
+    f.db.change(a, "playing_status", 1).unwrap();
+    f.db.change(a, "position", 40_000).unwrap();
+
+    // Empty queue.
+    let (count, total, active, next) = f.db.queue_summary(false, None).unwrap();
+    assert_eq!(count, 0);
+    assert_eq!(total, 0.0);
+    assert!(active.is_none());
+    assert!(next.is_none());
+
+    // Cloud queue [a, b, c].
+    f.db.edit_queue_batch(&[a, b, c], 3).unwrap();
+    let (count, total, active, next) = f.db.queue_summary(false, None).unwrap();
+    assert_eq!(count, 3);
+    assert!((total - 560.0).abs() < 1e-6);
+    assert!(active.is_none());
+    assert_eq!(next.unwrap().id, a);
+
+    let (_, _, active, next) = f.db.queue_summary(false, Some(a)).unwrap();
+    assert!((active.unwrap() - 60.0).abs() < 1e-6);
+    assert_eq!(next.unwrap().id, b);
+
+    let (_, _, active, next) = f.db.queue_summary(false, Some(b)).unwrap();
+    assert!((active.unwrap() - 200.0).abs() < 1e-6);
+    assert_eq!(next.unwrap().id, c);
+
+    // Active is last item -> wraps to first non-active item (a).
+    let (_, _, active, next) = f.db.queue_summary(false, Some(c)).unwrap();
+    assert!((active.unwrap() - 300.0).abs() < 1e-6);
+    assert_eq!(next.unwrap().id, a);
+
+    // Local queue skips unavailable files.
+    f.db.conn
+        .execute(
+            "INSERT INTO podcasts(uuid,title,feed_url,added_at,subscribed) VALUES ('local-library','Local audio','local://library',0,0)",
+            [],
+        )
+        .unwrap();
+    let lpid: i64 =
+        f.db.conn
+            .query_row(
+                "SELECT id FROM podcasts WHERE uuid='local-library'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    let mut local_ids = Vec::new();
+    for (idx, avail) in [(1, 1), (2, 0), (3, 1)] {
+        let uuid = format!("local:q{idx}");
+        let url = format!("file:///tmp/q{idx}.wav");
+        f.db.conn
+            .execute(
+                "INSERT INTO episodes(uuid,podcast_id,title,audio_url,duration,added_at) VALUES (?1,?2,?3,?4,100,0)",
+                rusqlite::params![uuid, lpid, format!("L{idx}"), url],
+            )
+            .unwrap();
+        let eid = f.db.conn.last_insert_rowid();
+        f.db.conn
+            .execute(
+                "INSERT INTO local_files(path,episode_id,size,modified,available) VALUES (?1,?2,10,'1',?3)",
+                rusqlite::params![url, eid, avail],
+            )
+            .unwrap();
+        local_ids.push(eid);
+    }
+    f.db.set_local_queue(&local_ids).unwrap();
+    let (lcount, ltotal, lactive, lnext) = f.db.queue_summary(true, Some(local_ids[0])).unwrap();
+    assert_eq!(lcount, 2);
+    assert!((ltotal - 200.0).abs() < 1e-6);
+    assert!((lactive.unwrap() - 100.0).abs() < 1e-6);
+    assert_eq!(lnext.unwrap().id, local_ids[2]);
+
+    // Unacked listening seconds and has_pending_sync.
+    f.db.conn
+        .execute_batch("UPDATE episodes SET needs_sync=0; DELETE FROM queue_actions;")
+        .unwrap();
+    assert_eq!(f.db.pending_sync_count().unwrap(), 0);
+    assert_eq!(f.db.unacked_listening_seconds().unwrap(), 0);
+    assert!(!f.db.has_pending_sync().unwrap());
+
+    recorded_listening(&f.db, 65_000);
+    assert_eq!(f.db.pending_sync_count().unwrap(), 0);
+    assert_eq!(f.db.unacked_listening_seconds().unwrap(), 65);
+    assert!(f.db.has_pending_sync().unwrap());
+
+    let snap = dusky_casts::stats::snapshot(&f.db).unwrap().unwrap();
+    dusky_casts::stats::acknowledge(&f.db, &snap).unwrap();
+    assert_eq!(f.db.unacked_listening_seconds().unwrap(), 0);
+    assert!(!f.db.has_pending_sync().unwrap());
+
+    // Delete download removes file and clears DB columns, while rejecting local files.
+    let dl_file = f._dir.path().join("a.media");
+    std::fs::write(&dl_file, b"audio-bytes").unwrap();
+    f.db.conn
+        .execute(
+            "UPDATE episodes SET downloaded_path=?1,download_state=3 WHERE id=?2",
+            rusqlite::params![dl_file.to_string_lossy(), a],
+        )
+        .unwrap();
+    assert!(library::delete_download(&mut f.db, a).unwrap());
+    assert!(!dl_file.exists());
+    assert!(f.db.episode(a).unwrap().downloaded_path.is_empty());
+    assert!(!library::delete_download(&mut f.db, a).unwrap());
+    assert!(library::delete_download(&mut f.db, local_ids[0]).is_err());
+}
+
+#[test]
+fn user_version_5_migration_from_v4_creates_listening_episode_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("legacy_v4.db");
+    {
+        let db = Db::open(&db_path).unwrap();
+        db.conn
+            .execute_batch(
+                "DROP TABLE IF EXISTS listening_episode_days;
+                 PRAGMA user_version = 4;",
+            )
+            .unwrap();
+    }
+    let db = Db::open(&db_path).unwrap();
+    let version: i32 = db
+        .conn
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 5);
+    for idx in [
+        "idx_listening_episode_days_day_recent",
+        "idx_listening_episode_days_ep",
+    ] {
+        let exists: bool = db
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(exists, "missing index {idx}");
+    }
+}
+
+#[test]
+fn listened_today_tracks_podcasts_and_local_audio_across_sessions_midnight_and_locks() {
+    use chrono::TimeZone;
+    use dusky_casts::listening::Listening;
+    use std::collections::HashSet;
+
+    let mut f = Fixture::new();
+    let pod_ep = f.id("a");
+    f.db.conn
+        .execute(
+            "INSERT INTO podcasts(uuid,title,feed_url,added_at,subscribed) VALUES ('local-library','Local audio','local://library',0,0)",
+            [],
+        )
+        .unwrap();
+    let lpid: i64 =
+        f.db.conn
+            .query_row(
+                "SELECT id FROM podcasts WHERE uuid='local-library'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    f.db.conn
+        .execute(
+            "INSERT INTO episodes(uuid,podcast_id,title,description,audio_url,duration,added_at) VALUES ('local:today1',?1,'Deep Dive','folder/1454.m4a','file:///mnt/media/folder/1454.m4a',3600,0)",
+            [lpid],
+        )
+        .unwrap();
+    let local_ep = f.db.conn.last_insert_rowid();
+    f.db.conn
+        .execute(
+            "INSERT INTO local_files(path,episode_id,size,modified,available) VALUES ('file:///mnt/media/folder/1454.m4a',?1,1000,'1',1)",
+            [local_ep],
+        )
+        .unwrap();
+
+    let mut acc = Listening::default();
+    let base = Instant::now();
+    let midnight = chrono::Local
+        .with_ymd_and_hms(2026, 12, 18, 0, 0, 0)
+        .single()
+        .unwrap();
+
+    // 1. Podcast episode plays across midnight: 700ms on Dec 17, 300ms on Dec 18 (including tail).
+    acc.sample(
+        base,
+        midnight - chrono::Duration::milliseconds(700),
+        Some((pod_ep, 0, 10.0)),
+    );
+    acc.sample(
+        base + Duration::from_millis(800),
+        midnight + chrono::Duration::milliseconds(100),
+        Some((pod_ep, 0, 10.8)),
+    );
+    acc.finish_segment(
+        base + Duration::from_millis(1000),
+        midnight + chrono::Duration::milliseconds(300),
+    );
+
+    assert_eq!(acc.pending_episode_ms("2026-12-17", pod_ep), 700);
+    assert_eq!(acc.pending_episode_ms("2026-12-18", pod_ep), 300);
+    assert!(acc.has_unlisted_pending_episode("2026-12-18", &HashSet::new()));
+    assert!(!acc.has_unlisted_pending_episode("2026-12-18", &HashSet::from([pod_ep])));
+
+    // 2. Local audio plays later on Dec 18 (+500ms) + a deleted/nonexistent ID (999999) shouldn't break flush.
+    acc.sample(
+        base + Duration::from_millis(2000),
+        midnight + chrono::Duration::seconds(120),
+        Some((local_ep, 1, 20.0)),
+    );
+    acc.sample(
+        base + Duration::from_millis(2500),
+        midnight + chrono::Duration::seconds(120) + chrono::Duration::milliseconds(500),
+        Some((local_ep, 1, 20.5)),
+    );
+    acc.sample(
+        base + Duration::from_millis(3000),
+        midnight + chrono::Duration::seconds(180),
+        Some((999_999, 2, 1.0)),
+    );
+    acc.sample(
+        base + Duration::from_millis(3400),
+        midnight + chrono::Duration::seconds(180) + chrono::Duration::milliseconds(400),
+        Some((999_999, 2, 1.4)),
+    );
+
+    assert!(acc.flush(&mut f.db).unwrap());
+    assert_eq!(acc.pending_episode_ms("2026-12-18", pod_ep), 0);
+
+    // 3. Re-listen to podcast episode later on Dec 18 (+600ms) -> bumps to top & sums to 900ms.
+    acc.sample(
+        base + Duration::from_millis(4000),
+        midnight + chrono::Duration::seconds(300),
+        Some((pod_ep, 3, 12.0)),
+    );
+    acc.sample(
+        base + Duration::from_millis(4600),
+        midnight + chrono::Duration::seconds(300) + chrono::Duration::milliseconds(600),
+        Some((pod_ep, 3, 12.6)),
+    );
+    assert!(acc.flush(&mut f.db).unwrap());
+
+    // Pre-midnight slice timestamp must belong to Dec 17 (< midnight), not Dec 18.
+    let dec17 = f.db.listened_on_day("2026-12-17").unwrap();
+    assert_eq!(dec17.len(), 1);
+    assert_eq!(dec17[0].episode.id, pod_ep);
+    assert_eq!(dec17[0].listened_ms, 700);
+    assert!(dec17[0].last_listened_at < midnight.timestamp());
+
+    // Mark local file unavailable (locked encrypted drive) -> must still appear with local_available=false.
+    f.db.conn
+        .execute(
+            "UPDATE local_files SET available=0 WHERE episode_id=?1",
+            [local_ep],
+        )
+        .unwrap();
+
+    let dec18 = f.db.listened_on_day("2026-12-18").unwrap();
+    assert_eq!(dec18.len(), 2);
+    assert_eq!(dec18[0].episode.id, pod_ep);
+    assert_eq!(dec18[0].listened_ms, 900);
+    assert!(dec18[0].local_available);
+    assert_eq!(dec18[1].episode.id, local_ep);
+    assert_eq!(dec18[1].listened_ms, 500);
+    assert!(!dec18[1].local_available);
+
+    // Standard query builder `listened_day:` returns both in recent-first order and searches podcast + local path.
+    let all_today =
+        f.db.episodes("listened_day:2026-12-18", "", 0, 50, 0)
+            .unwrap();
+    assert_eq!(
+        all_today.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![pod_ep, local_ep]
+    );
+    let search_local =
+        f.db.episodes("listened_day:2026-12-18", "1454.m4a", 0, 50, 0)
+            .unwrap();
+    assert_eq!(search_local.len(), 1);
+    assert_eq!(search_local[0].id, local_ep);
+    let search_pod =
+        f.db.episodes("listened_day:2026-12-18", "Alpha", 0, 50, 0)
+            .unwrap();
+    assert_eq!(search_pod.len(), 1);
+    assert_eq!(search_pod[0].id, pod_ep);
+
+    // Unsubscribing from podcast cascades listening_episode_days while retaining aggregate listening_days.
+    let total_before: i64 =
+        f.db.conn
+            .query_row("SELECT sum(milliseconds) FROM listening_days", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+    library::unsubscribe(&mut f.db, 1).unwrap();
+    let dec18_after = f.db.listened_on_day("2026-12-18").unwrap();
+    assert_eq!(dec18_after.len(), 1);
+    assert_eq!(dec18_after[0].episode.id, local_ep);
+    let total_after: i64 =
+        f.db.conn
+            .query_row("SELECT sum(milliseconds) FROM listening_days", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+    assert_eq!(total_after, total_before);
 }

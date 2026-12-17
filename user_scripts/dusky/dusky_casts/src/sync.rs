@@ -10,8 +10,12 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::Value;
 use std::collections::HashSet;
 
-const HOME_FOLDER: &str = "973df93c-e4dc-41fb-879e-0c7b532ebb70";
+pub const HOME_FOLDER: &str = "973df93c-e4dc-41fb-879e-0c7b532ebb70";
 const USER_PODCAST: &str = "da7aba5e-f11e-f11e-f11e-da7aba5ef11e";
+
+pub fn normalize_folder_uuid(uuid: &str) -> &str {
+    if uuid == HOME_FOLDER { "" } else { uuid }
+}
 fn wrap(record: record::Record) -> Record {
     Record {
         record: Some(record),
@@ -465,11 +469,13 @@ pub fn run(db: &mut Db, api: &Api) -> Result<()> {
     records_result?;
     queue_result?;
     retry_deferred(db, api)?;
-    let summary = stats::refresh_summary(db, api);
-    db.set(
-        "stats_error",
-        &summary.err().map(|e| format!("{e:#}")).unwrap_or_default(),
-    )?;
+    match stats::refresh_summary(db, api) {
+        Ok(()) => db.set("stats_error", "")?,
+        Err(e) if !crate::api::is_offline_error(&e) => {
+            db.set("stats_error", &format!("{e:#}"))?;
+        }
+        Err(_) => {}
+    }
     db.set("last_sync_time", &(now() / 1000).to_string())?;
     Ok(())
 }
@@ -675,9 +681,10 @@ pub fn apply_record(db: &Db, r: &Record) -> Result<()> {
                         .execute("UPDATE podcasts SET subscribed=1 WHERE uuid=?", [&p.uuid])?;
                 }
                 if let Some(f) = &p.folder_uuid {
+                    let folder = normalize_folder_uuid(&f.value);
                     db.conn.execute(
                         "UPDATE podcasts SET folder_uuid=? WHERE uuid=?",
-                        params![f.value, p.uuid],
+                        params![folder, p.uuid],
                     )?;
                 }
                 if let Some(v) = &p.sort_position {

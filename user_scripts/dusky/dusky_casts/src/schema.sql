@@ -158,6 +158,17 @@ CREATE TABLE IF NOT EXISTS listening_days (
     milliseconds INTEGER NOT NULL DEFAULT 0 CHECK(milliseconds >= 0)
 );
 
+-- Per-episode daily listening attribution on this desktop (podcasts + local audio).
+CREATE TABLE IF NOT EXISTS listening_episode_days (
+    day TEXT NOT NULL,
+    episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+    milliseconds INTEGER NOT NULL DEFAULT 0 CHECK(milliseconds >= 0),
+    last_listened_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, episode_id)
+);
+CREATE INDEX IF NOT EXISTS idx_listening_episode_days_day_recent ON listening_episode_days(day, last_listened_at DESC, episode_id DESC);
+CREATE INDEX IF NOT EXISTS idx_listening_episode_days_ep ON listening_episode_days(episode_id);
+
 -- Companion iPhone daily listening synced via FTP/local link; kept separate from
 -- listening_days so Pocket Casts cloud reporting never double-counts mobile time.
 CREATE TABLE IF NOT EXISTS ios_listening_days (

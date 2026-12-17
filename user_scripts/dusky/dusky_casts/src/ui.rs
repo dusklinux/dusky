@@ -298,6 +298,25 @@ fn row_control<'a>(
     .into()
 }
 
+fn row_control_tip<'a>(
+    c: Colors,
+    name: Icon,
+    tip: &'static str,
+    msg: Option<Msg>,
+    kind: Kind,
+    size: f32,
+) -> Element<'a, Msg> {
+    tooltip(
+        row_control(c, name, msg, kind, size),
+        container(label(tip, 11, c.fg))
+            .padding([5, 8])
+            .style(move |_| theme::panel(c, c.hover, 7.0)),
+        tooltip::Position::Top,
+    )
+    .gap(5)
+    .into()
+}
+
 fn scroll_with_gutter<'a>(
     c: Colors,
     gutter: f32,
@@ -350,6 +369,13 @@ fn human_duration(value: f64) -> String {
     } else {
         format!("{sec}s")
     }
+}
+
+fn format_local_time(epoch_secs: i64) -> String {
+    chrono::DateTime::from_timestamp(epoch_secs, 0)
+        .filter(|_| epoch_secs > 0)
+        .map(|d| d.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
 }
 
 fn plain(html: &str) -> String {
@@ -409,77 +435,93 @@ impl App {
                 "Discover" => self.discover_view(),
                 "Organize" => self.organize_view(),
                 "Local files" => {
-                    let folder: Element<'_, Msg> =
-                        if !self.local_path.is_empty() && !self.editing_local_path {
-                            column![
+                    let folder: Element<'_, Msg> = if !self.local_path.is_empty()
+                        && !self.editing_local_path
+                    {
+                        container(
+                            row![
+                                icon(Icon::Folder, 15.0, c.accent),
                                 strong(
                                     format!(
                                         "Local files  ·  {}",
-                                        short_tail(&self.local_path, if compact { 30 } else { 70 })
+                                        short_tail(&self.local_path, if compact { 26 } else { 68 })
                                     ),
                                     12,
                                     c.fg
+                                )
+                                .wrapping(text::Wrapping::None)
+                                .width(Length::Fill),
+                                control(
+                                    c,
+                                    Icon::Edit,
+                                    "Change local folder",
+                                    Some(Msg::ToggleLocalPathEdit),
+                                    Kind::Quiet,
+                                    26.0
                                 ),
-                                row![
-                                    icon(Icon::Folder, 15.0, c.muted),
-                                    Space::new().width(Length::Fill),
-                                    control(
-                                        c,
-                                        Icon::Edit,
-                                        "Change local folder",
-                                        Some(Msg::ToggleLocalPathEdit),
-                                        Kind::Quiet,
-                                        26.0
-                                    ),
-                                    control(
-                                        c,
-                                        Icon::Refresh,
-                                        "Rescan local folder",
-                                        (!self.busy).then_some(Msg::ScanLocal),
-                                        Kind::Soft,
-                                        26.0
-                                    )
-                                ]
-                                .spacing(2)
-                                .align_y(Alignment::Center)
+                                control(
+                                    c,
+                                    Icon::Refresh,
+                                    "Rescan local folder",
+                                    (!self.busy).then_some(Msg::ScanLocal),
+                                    Kind::Soft,
+                                    26.0
+                                )
                             ]
-                            .spacing(1)
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        })
+                        .width(Length::Fill)
+                        .into()
+                    } else {
+                        let mut buttons = row![action(
+                            c,
+                            "Save & scan",
+                            (!self.busy).then_some(Msg::ScanLocal),
+                            Kind::Accent
+                        )]
+                        .spacing(6);
+                        if !self.local_path.is_empty() {
+                            buttons = buttons.push(action(
+                                c,
+                                "Cancel",
+                                Some(Msg::CancelLocalPathEdit),
+                                Kind::Quiet,
+                            ));
+                        }
+                        container(
+                                column![
+                                    strong("Local files", if dense { 15 } else { 18 }, c.fg),
+                                    label(
+                                        "Choose a folder. Subfolders are included; files stay in place.",
+                                        11,
+                                        c.muted
+                                    ),
+                                    text_input("/path/to/audio or ~/Podcasts", &self.local_path)
+                                        .on_input(Msg::LocalPath)
+                                        .on_submit(Msg::ScanLocal)
+                                        .size(13)
+                                        .padding([7, 10])
+                                        .style(move |_, s| theme::input(c, s)),
+                                    buttons
+                                ]
+                                .spacing(5),
+                            )
+                            .padding(Padding {
+                                top: 0.0,
+                                right: 12.0,
+                                bottom: 0.0,
+                                left: 0.0,
+                            })
                             .width(Length::Fill)
                             .into()
-                        } else {
-                            let mut buttons = row![action(
-                                c,
-                                "Save & scan",
-                                (!self.busy).then_some(Msg::ScanLocal),
-                                Kind::Accent
-                            )]
-                            .spacing(6);
-                            if !self.local_path.is_empty() {
-                                buttons = buttons.push(action(
-                                    c,
-                                    "Cancel",
-                                    Some(Msg::CancelLocalPathEdit),
-                                    Kind::Quiet,
-                                ));
-                            }
-                            column![
-                            strong("Local files", if dense { 15 } else { 18 }, c.fg),
-                            label(
-                                "Choose a folder. Subfolders are included; files stay in place.",
-                                11,
-                                c.muted
-                            ),
-                            text_input("/path/to/audio or ~/Podcasts", &self.local_path)
-                                .on_input(Msg::LocalPath)
-                                .on_submit(Msg::ScanLocal)
-                                .size(13)
-                                .padding([7, 10])
-                                .style(move |_, s| theme::input(c, s)),
-                            buttons
-                        ]
-                        .spacing(5)
-                        .into()
-                        };
+                    };
                     column![folder, self.episode_view(compact, dense, false)]
                         .spacing(if dense { 6 } else { 8 })
                         .width(Length::Fill)
@@ -497,16 +539,26 @@ impl App {
         let mut main_col = column![content]
             .spacing(if dense { 5 } else { 8 })
             .height(Length::Fill);
-        if is_auxiliary_view && (self.busy || self.failures > 0 || self.status_is_error) {
-            main_col = main_col.push(self.status_bar(compact));
+        if is_auxiliary_view
+            && ((self.busy && !self.quiet_sync) || self.failures > 0 || self.status_is_error)
+        {
+            main_col = main_col.push(
+                container(self.status_bar(compact))
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+            );
         }
         let main = container(main_col)
-            .padding(if dense {
-                [8, 14]
-            } else if compact {
-                [12, 14]
-            } else {
-                [12, 20]
+            .padding(Padding {
+                top: if dense { 8.0 } else { 12.0 },
+                right: 4.0,
+                bottom: if dense { 8.0 } else { 12.0 },
+                left: if dense || compact { 12.0 } else { 16.0 },
             })
             .width(Length::Fill)
             .height(Length::Fill);
@@ -526,7 +578,11 @@ impl App {
         } else {
             workspace
         };
-        container(column![top_region, self.player_view(compact, dense)].spacing(0))
+        let player_divider = container(Space::new())
+            .width(Length::Fill)
+            .height(1)
+            .style(move |_| theme::panel(c, theme::mix(c.surface, c.border, 0.35), 0.0));
+        container(column![top_region, player_divider, self.player_view(compact, dense)].spacing(0))
             .style(move |_| theme::panel(c, c.bg, 0.0))
             .width(Length::Fill)
             .height(Length::Fill)
@@ -661,15 +717,53 @@ impl App {
             )
         ]
         .spacing(2);
+        let footer_divider = container(Space::new())
+            .width(Length::Fill)
+            .height(1)
+            .style(move |_| theme::panel(c, theme::mix(c.sidebar, c.border, 0.32), 0.0));
         container(
             column![
-                container(brand).padding([6, 4]),
-                scroll_with_gutter(c, if compact { 0.0 } else { 12.0 }, nav).height(Length::Fill),
-                footer
+                container(brand).padding(Padding {
+                    top: 4.0,
+                    right: if compact { 4.0 } else { 8.0 },
+                    bottom: 4.0,
+                    left: 2.0,
+                }),
+                scroll_with_gutter(c, if compact { 2.0 } else { 10.0 }, nav).height(Length::Fill),
+                container(footer_divider)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: if compact { 4.0 } else { 8.0 },
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                container(footer)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: if compact { 4.0 } else { 8.0 },
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill)
             ]
-            .spacing(12),
+            .spacing(10),
         )
-        .padding(if compact { 10 } else { 14 })
+        .padding(if compact {
+            Padding {
+                top: 10.0,
+                right: 4.0,
+                bottom: 10.0,
+                left: 8.0,
+            }
+        } else {
+            Padding {
+                top: 14.0,
+                right: 4.0,
+                bottom: 12.0,
+                left: 12.0,
+            }
+        })
         .width(if compact { 64 } else { 228 })
         .height(Length::Fill)
         .style(move |_| theme::panel(c, c.sidebar, 0.0))
@@ -694,7 +788,7 @@ impl App {
         if !compact {
             contents = contents.push(
                 label(
-                    short(name, if badge.is_some() { 18 } else { 22 }),
+                    short(name, if badge.is_some() { 19 } else { 24 }),
                     13,
                     if selected { c.fg } else { c.muted },
                 )
@@ -744,23 +838,31 @@ impl App {
     pub(super) fn status_bar(&self, compact: bool) -> Element<'_, Msg> {
         let c = self.appearance.colors;
         let has_error = self.failures > 0 || self.status_is_error;
-        let status = if self.busy {
-            "Updating library"
+        let is_busy = self.busy && !self.quiet_sync;
+        let total_pending = self.pending_changes_count + i64::from(self.unacked_listening_secs > 0);
+        let status: String = if is_busy {
+            "Updating library".into()
         } else if self.failures > 0 {
-            "Sync needs attention"
+            "Sync needs attention".into()
         } else if self.status_is_error {
-            "Attention"
+            "Attention".into()
+        } else if self.offline && !self.email.is_empty() {
+            if total_pending > 0 {
+                format!("Offline · {total_pending} pending")
+            } else {
+                "Offline · saving locally".into()
+            }
         } else if self.email.is_empty() {
-            "Local library"
+            "Local library".into()
         } else {
-            "Library synced"
+            "Library synced".into()
         };
         let dot = container(Space::new()).width(6).height(6).style(move |_| {
             theme::panel(
                 c,
                 if has_error {
                     c.danger
-                } else if self.busy {
+                } else if is_busy {
                     c.accent
                 } else {
                     c.muted
@@ -987,6 +1089,8 @@ impl App {
             let avail_w = (self.window_size.width - if compact { 104.0 } else { 280.0 }).max(320.0);
             let cols = ((avail_w / 190.0).floor() as usize).clamp(2, 6);
             let art_size = ((avail_w / cols as f32) - 36.0).clamp(112.0, 148.0);
+            let title_chars = ((art_size / 6.2).round() as usize).clamp(18, 30);
+            let author_chars = ((art_size / 9.5).round() as usize).clamp(12, 22);
             let card_height = art_size + 68.0;
             let mut rows_col = column![].spacing(12);
             for chunk in filtered.chunks(cols) {
@@ -1004,9 +1108,10 @@ impl App {
                     };
                     let card_body = column![
                         container(self.cover(c, Some(&p.uuid), art_size)).center_x(Length::Fill),
-                        strong(short(&p.title, 22), 13, c.fg).wrapping(text::Wrapping::None),
+                        strong(short(&p.title, title_chars), 13, c.fg)
+                            .wrapping(text::Wrapping::None),
                         row![
-                            label(short(&p.author, 13), 11, c.muted)
+                            label(short(&p.author, author_chars), 11, c.muted)
                                 .wrapping(text::Wrapping::None)
                                 .width(Length::Fill),
                             label(badge_text, 10, badge_color)
@@ -1083,7 +1188,15 @@ impl App {
             scroll(c, list_col).height(Length::Fill).into()
         };
 
-        column![top, body]
+        let padded_top = container(top)
+            .padding(Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill);
+        column![padded_top, body]
             .spacing(10)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -1154,11 +1267,9 @@ impl App {
         .width(Length::Fill);
 
         if !desc_display.is_empty() {
-            let mut desc_row = row![label(desc_display, 12, c.muted).width(Length::Fill)]
-                .spacing(6)
-                .align_y(Alignment::Center);
+            title_block = title_block.push(label(desc_display, 12, c.muted));
             if has_long_desc {
-                desc_row = desc_row.push(chip(
+                title_block = title_block.push(chip(
                     c,
                     if self.podcast_desc_expanded {
                         "Show less"
@@ -1169,7 +1280,6 @@ impl App {
                     Kind::Quiet,
                 ));
             }
-            title_block = title_block.push(desc_row);
         }
 
         let back_chip = chip(c, "← Podcasts", Some(Msg::BackFromPodcast), Kind::Quiet);
@@ -1284,15 +1394,21 @@ impl App {
                 .into()
         };
 
-        column![
-            header_card,
-            filter_bar,
-            self.episode_view(compact, dense, true)
-        ]
-        .spacing(if dense { 6 } else { 8 })
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        let padded_header =
+            container(column![header_card, filter_bar].spacing(if dense { 6 } else { 8 }))
+                .padding(Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill);
+
+        column![padded_header, self.episode_view(compact, dense, true)]
+            .spacing(if dense { 6 } else { 8 })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn episode_view(
@@ -1304,6 +1420,7 @@ impl App {
         let c = self.appearance.colors;
         let is_local_view = matches!(self.nav.as_str(), "Local files" | "Local queue");
         let is_queue_view = matches!(self.nav.as_str(), "Up Next" | "Local queue");
+        let is_history_today = self.nav == "History" && self.history_today && !hide_podcast_meta;
         let manual_playlist_id = self
             .nav
             .strip_prefix("playlist:")
@@ -1364,7 +1481,28 @@ impl App {
         } else {
             total_remaining
         };
-        let count_text = if total_count == 0 {
+        let count_text = if is_history_today {
+            if total_count == 0 {
+                "No episodes listened today".into()
+            } else {
+                let listened_today_ms: i64 = self
+                    .view_ids
+                    .iter()
+                    .map(|id| {
+                        let base = self
+                            .today_episode_meta
+                            .get(id)
+                            .map(|(ms, _, _)| *ms)
+                            .unwrap_or(0);
+                        base.saturating_add(self.pending_episode_ms(&self.history_day, *id))
+                    })
+                    .fold(0i64, i64::saturating_add);
+                format!(
+                    "{total_count} listened today · {}",
+                    human_duration(listened_today_ms as f64 / 1000.0)
+                )
+            }
+        } else if total_count == 0 {
             if is_local_view {
                 "No files".into()
             } else {
@@ -1593,6 +1731,34 @@ impl App {
         };
 
         let mut top_bars = column![search_and_controls].spacing(if dense { 4 } else { 6 });
+        if self.nav == "History" && !hide_podcast_meta {
+            let scope_bar = row![
+                chip(
+                    c,
+                    "Completed",
+                    Some(Msg::HistoryScope(false)),
+                    if !self.history_today {
+                        Kind::Selected
+                    } else {
+                        Kind::Quiet
+                    }
+                ),
+                chip(
+                    c,
+                    "Listened today",
+                    Some(Msg::HistoryScope(true)),
+                    if self.history_today {
+                        Kind::Selected
+                    } else {
+                        Kind::Quiet
+                    }
+                ),
+                Space::new().width(Length::Fill),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center);
+            top_bars = top_bars.push(scope_bar);
+        }
         if is_local_view && self.local_drive_locked {
             top_bars = top_bars.push(
                 container(
@@ -1704,13 +1870,9 @@ impl App {
                             strong(short(cur_title, if compact { 36 } else { 80 }), 14, c.fg)
                                 .wrapping(text::Wrapping::None)
                         )
-                        .padding(0)
+                        .padding([1, 2])
                         .on_press(Msg::Info(cur.id))
-                        .style(move |_, _| theme::button_style(
-                            c,
-                            Kind::Quiet,
-                            widget::button::Status::Active
-                        )),
+                        .style(move |_, s| theme::button_style(c, Kind::Quiet, s)),
                         label(
                             format!(
                                 "{}  ·  {} / {}  ·  {} left",
@@ -1973,6 +2135,12 @@ impl App {
                     "Try a shorter search term or switch filters.",
                     false,
                 )
+            } else if is_history_today {
+                (
+                    "Nothing listened to yet today",
+                    "Play any podcast episode or local audio file to see it appear here.",
+                    false,
+                )
             } else if hide_podcast_meta {
                 (
                     "No episodes in this filter",
@@ -2022,7 +2190,15 @@ impl App {
                 Msg::Scroll(vp.absolute_offset().y, vp.bounds().height, row_stride)
             })
             .height(Length::Fill);
-        column![top_bars, scroller]
+        let padded_top_bars = container(top_bars)
+            .padding(Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill);
+        column![padded_top_bars, scroller]
             .spacing(if dense { 5 } else { 8 })
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2080,7 +2256,34 @@ impl App {
             short(&e.podcast, if compact { 28 } else { 46 })
         };
         let secondary = short(&secondary, if compact { 58 } else { 112 });
-        let meta = if (playing || e.playing_status == 1) && position > 0.0 {
+        let is_history_today = self.nav == "History" && self.history_today && !hide_podcast_meta;
+        let meta = if is_history_today
+            && let Some(&(base_ms, last_at, local_avail)) = self.today_episode_meta.get(&e.id)
+        {
+            let live_ms = base_ms.saturating_add(self.pending_episode_ms(&self.history_day, e.id));
+            let source = if is_local {
+                if secondary.is_empty() {
+                    "Local audio".to_owned()
+                } else {
+                    format!("Local · {secondary}")
+                }
+            } else {
+                secondary
+            };
+            let time_label = format_local_time(last_at);
+            let mut line = format!(
+                "{source}  ·  {} today",
+                human_duration(live_ms as f64 / 1000.0)
+            );
+            if !time_label.is_empty() {
+                line.push_str("  ·  ");
+                line.push_str(&time_label);
+            }
+            if is_local && !local_avail {
+                line.push_str("  ·  Drive locked");
+            }
+            line
+        } else if (playing || e.playing_status == 1) && position > 0.0 {
             if secondary.is_empty() {
                 if entry.date_label.is_empty() {
                     format!("{} listened", format_clock(position))
@@ -2134,10 +2337,10 @@ impl App {
             strong(primary, if dense { 13 } else { 14 }, title_color)
                 .wrapping(text::Wrapping::None),
         )
-        .padding(0)
+        .padding([1, 2])
         .on_press(Msg::Info(e.id))
         .width(Length::Fill)
-        .style(move |_, _| theme::button_style(c, Kind::Quiet, widget::button::Status::Active));
+        .style(move |_, s| theme::button_style(c, Kind::Quiet, s));
         let words = column![
             title,
             label(meta, if dense { 10 } else { 11 }, c.muted).wrapping(text::Wrapping::None)
@@ -2191,16 +2394,18 @@ impl App {
         if is_reorderable {
             actions = actions
                 .push(chip(c, "Top", Some(Msg::MoveEdge(e.id, true)), Kind::Quiet))
-                .push(row_control(
+                .push(row_control_tip(
                     c,
                     Icon::Up,
+                    "Move up",
                     Some(Msg::Move(e.id, -1)),
                     Kind::Quiet,
                     btn_sz,
                 ))
-                .push(row_control(
+                .push(row_control_tip(
                     c,
                     Icon::Down,
+                    "Move down",
                     Some(Msg::Move(e.id, 1)),
                     Kind::Quiet,
                     btn_sz,
@@ -2211,9 +2416,14 @@ impl App {
                     Some(Msg::MoveEdge(e.id, false)),
                     Kind::Quiet,
                 ))
-                .push(row_control(
+                .push(row_control_tip(
                     c,
                     Icon::Close,
+                    if manual_playlist_id.is_some() {
+                        "Remove from playlist"
+                    } else {
+                        "Remove from queue"
+                    },
                     Some(if let Some(pid) = manual_playlist_id {
                         Msg::Membership(pid, e.id, false)
                     } else {
@@ -2224,16 +2434,22 @@ impl App {
                 ));
         } else {
             actions = actions
-                .push(row_control(
+                .push(row_control_tip(
                     c,
                     Icon::Up,
+                    "Play next (top)",
                     Some(Msg::Queue(e.id, 2)),
                     Kind::Quiet,
                     btn_sz,
                 ))
-                .push(row_control(
+                .push(row_control_tip(
                     c,
                     if is_queued { Icon::Check } else { Icon::Plus },
+                    if is_queued {
+                        "Remove from queue"
+                    } else {
+                        "Add to queue (end)"
+                    },
                     Some(Msg::Queue(e.id, if is_queued { 4 } else { 3 })),
                     if is_queued {
                         Kind::Selected
@@ -2242,9 +2458,10 @@ impl App {
                     },
                     btn_sz,
                 ))
-                .push(row_control(
+                .push(row_control_tip(
                     c,
                     Icon::Queue,
+                    "Add to playlist",
                     Some(Msg::TogglePlaylistPicker(Some(e.id))),
                     if self.playlist_picker == Some(e.id) {
                         Kind::Selected
@@ -2254,15 +2471,33 @@ impl App {
                     btn_sz,
                 ));
         }
-        actions = actions.push(row_control(
+        actions = actions.push(row_control_tip(
             c,
             Icon::More,
+            "Episode details",
             Some(Msg::Info(e.id)),
             Kind::Quiet,
             btn_sz,
         ));
+        let is_downloaded = !is_local && !e.downloaded_path.is_empty();
         let duration: Element<'_, Msg> = if compact {
-            Space::new().width(0).into()
+            if is_downloaded {
+                icon(Icon::Download, 12.0, c.accent)
+            } else {
+                Space::new().width(0).into()
+            }
+        } else if is_downloaded {
+            container(
+                row![
+                    icon(Icon::Download, 12.0, c.accent),
+                    label(duration_text, 11, c.muted)
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .width(74)
+            .align_right(74)
+            .into()
         } else {
             container(label(duration_text, 11, c.muted))
                 .width(62)
@@ -2359,47 +2594,36 @@ impl App {
         .spacing(5)
         .align_y(Alignment::Center);
 
-        let is_active_local_context = self
-            .current
-            .as_ref()
-            .map(Episode::is_local)
-            .unwrap_or(matches!(self.nav.as_str(), "Local files" | "Local queue"));
-        let total_in_context = if self.queue_drawer_local {
-            self.local_queue_count
+        let (total_in_context, q_total_rem, q_active_rem, _) = if self.queue_drawer_local {
+            &self.local_queue_summary
         } else {
-            self.cloud_queue_count
+            &self.cloud_queue_summary
         };
-        let summary_text = if self.queue_drawer_local == is_active_local_context {
-            let (_, q_total_rem, q_active_rem, _) = &self.queue_summary;
-            let queue_rem = if let (Some(current), Some(active_db)) = (&self.current, *q_active_rem)
-                && player.loaded
-            {
-                let dur = if player.duration > 0.0 {
-                    player.duration
-                } else {
-                    current.duration as f64
-                };
-                (q_total_rem - active_db + (dur - player.position.max(0.0)).max(0.0)).max(0.0)
+        let queue_rem = if let (Some(current), Some(active_db)) = (&self.current, *q_active_rem)
+            && current.is_local() == self.queue_drawer_local
+            && player.loaded
+        {
+            let dur = if player.duration > 0.0 {
+                player.duration
             } else {
-                *q_total_rem
+                current.duration as f64
             };
-            if total_in_context == 0 {
-                "Queue is empty".into()
-            } else {
-                format!(
-                    "{total_in_context} queued · {} left{}",
-                    human_duration(queue_rem / speed),
-                    if (speed - 1.0).abs() > 0.01 {
-                        format!(" at {}", format_rate(speed))
-                    } else {
-                        String::new()
-                    }
-                )
-            }
-        } else if total_in_context == 0 {
+            (q_total_rem - active_db + (dur - player.position.max(0.0)).max(0.0)).max(0.0)
+        } else {
+            *q_total_rem
+        };
+        let summary_text = if *total_in_context == 0 {
             "Queue is empty".into()
         } else {
-            format!("{total_in_context} queued")
+            format!(
+                "{total_in_context} queued · {} left{}",
+                human_duration(queue_rem / speed),
+                if (speed - 1.0).abs() > 0.01 {
+                    format!(" at {}", format_rate(speed))
+                } else {
+                    String::new()
+                }
+            )
         };
 
         let mut subheader = row![
@@ -2408,7 +2632,7 @@ impl App {
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        if total_in_context > 0 {
+        if *total_in_context > 0 {
             let target = if self.queue_drawer_local {
                 ConfirmAction::ClearLocalQueue
             } else {
@@ -2424,7 +2648,15 @@ impl App {
             ));
         }
 
-        let mut body = column![header, subheader].spacing(8).height(Length::Fill);
+        let drawer_top = container(column![header, subheader].spacing(8))
+            .padding(Padding {
+                top: 0.0,
+                right: 8.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill);
+        let mut body = column![drawer_top].spacing(8).height(Length::Fill);
 
         if let Some(cur) = &self.current
             && cur.is_local() == self.queue_drawer_local
@@ -2457,13 +2689,9 @@ impl App {
                         button(
                             strong(short(cur_title, 36), 12, c.fg).wrapping(text::Wrapping::None)
                         )
-                        .padding(0)
+                        .padding([1, 2])
                         .on_press(Msg::Info(cur.id))
-                        .style(move |_, _| theme::button_style(
-                            c,
-                            Kind::Quiet,
-                            widget::button::Status::Active
-                        )),
+                        .style(move |_, s| theme::button_style(c, Kind::Quiet, s)),
                         label(
                             format!("{} / {}", format_clock(cur_pos), format_clock(cur_dur)),
                             10,
@@ -2498,7 +2726,16 @@ impl App {
                 };
                 style
             });
-            body = body.push(now_playing);
+            body = body.push(
+                container(now_playing)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 8.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+            );
         }
 
         let (row_h, row_gap) = App::drawer_row_layout();
@@ -2571,14 +2808,10 @@ impl App {
                             row_control(c, Icon::Play, Some(Msg::Play(e.id)), Kind::Soft, 24.0),
                             column![
                                 button(strong(title_text, 12, c.fg).wrapping(text::Wrapping::None))
-                                    .padding(0)
+                                    .padding([1, 2])
                                     .on_press(Msg::Info(e.id))
                                     .width(Length::Fill)
-                                    .style(move |_, _| theme::button_style(
-                                        c,
-                                        Kind::Quiet,
-                                        widget::button::Status::Active
-                                    )),
+                                    .style(move |_, s| theme::button_style(c, Kind::Quiet, s)),
                                 label(sub_text, 10, c.muted).wrapping(text::Wrapping::None)
                             ]
                             .spacing(1)
@@ -2621,7 +2854,7 @@ impl App {
             }
         }
 
-        let scroller = scroll(c, list_col)
+        let scroller = scroll_with_gutter(c, 10.0, list_col)
             .id(self.drawer_scroll_id.clone())
             .on_scroll(move |vp| {
                 Msg::DrawerScroll(vp.absolute_offset().y, vp.bounds().height, row_stride)
@@ -2631,7 +2864,12 @@ impl App {
         body = body.push(scroller);
 
         let card = container(body)
-            .padding(12)
+            .padding(Padding {
+                top: 12.0,
+                right: 4.0,
+                bottom: 12.0,
+                left: 12.0,
+            })
             .width(Length::Fixed(drawer_width))
             .height(Length::Fixed(drawer_height))
             .style(move |_| theme::drawer_box(c));
@@ -2668,9 +2906,7 @@ impl App {
         let acct = &self.account_stats;
         let signed_in = acct.signed_in;
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        let pending = self.listening.pending();
-        let pending_today = pending.get(&today).copied().unwrap_or(0);
-        let pending_total: i64 = pending.values().sum();
+        let (pending_today, pending_total) = self.pending_listening_totals(&today);
 
         let pc_today = acct.today_ms.saturating_add(pending_today);
         let ios_today = acct.ios_today_ms;
@@ -2680,6 +2916,9 @@ impl App {
         let ios_month = acct.month_ios_ms;
         let pc_all = acct.total_ms.saturating_add(pending_total);
         let ios_all = acct.ios_total_ms;
+        let unsynced_secs = acct
+            .unacked_listening_secs
+            .saturating_add(pending_total / 1000);
 
         let last_sync_label = chrono::DateTime::from_timestamp(acct.last_sync_time, 0)
             .filter(|_| acct.last_sync_time > 0)
@@ -2702,7 +2941,15 @@ impl App {
             "Local-Only Library".into()
         };
         let identity_sub = if signed_in {
-            if acct.pending_sync_count > 0 {
+            if self.offline {
+                if acct.pending_sync_count > 0 || unsynced_secs > 0 {
+                    format!(
+                        "Offline · saving locally  ·  Last sync {last_sync_label}  ·  Will sync on reconnect"
+                    )
+                } else {
+                    format!("Offline · saving locally  ·  Last sync {last_sync_label}")
+                }
+            } else if acct.pending_sync_count > 0 {
                 format!(
                     "Pocket Casts connected  ·  Last sync {last_sync_label}  ·  {} pending",
                     acct.pending_sync_count
@@ -2784,32 +3031,92 @@ impl App {
             )
         };
 
-        let kpi_row = row![
-            kpi_tile(
-                "PODCASTS",
-                acct.podcast_count.to_string(),
-                "Subscribed shows".into()
-            ),
-            kpi_tile(
-                "TODAY (PC + IPHONE)",
+        let kpi_1 = kpi_tile(
+            "PODCASTS",
+            acct.podcast_count.to_string(),
+            "Subscribed shows".into(),
+        );
+        let today_tile_content = column![
+            label("TODAY (PC + IPHONE)", 10, c.muted),
+            strong(
                 human_duration(pc_today.saturating_add(ios_today) as f64 / 1000.0),
+                18,
+                c.accent
+            ),
+            label(
                 format!(
                     "PC {} · iPhone {}",
                     human_duration(pc_today as f64 / 1000.0),
                     human_duration(ios_today as f64 / 1000.0)
-                )
-            ),
-            kpi_tile(
-                "THIS PC (ALL-TIME)",
-                human_duration(pc_all as f64 / 1000.0),
-                format!(
-                    "{} active days",
-                    acct.history.iter().filter(|(_, pc, _)| *pc > 0).count()
-                )
-            ),
-            fourth_kpi,
+                ),
+                10,
+                c.muted
+            )
         ]
-        .spacing(10);
+        .spacing(3);
+        let show_today = self.show_listened_today;
+        let kpi_2: Element<'_, Msg> = tooltip(
+            button(today_tile_content)
+                .padding([10, 12])
+                .width(Length::FillPortion(1))
+                .on_press(Msg::ToggleListenedToday)
+                .style(move |_, status| {
+                    let hovered = matches!(
+                        status,
+                        widget::button::Status::Hovered | widget::button::Status::Pressed
+                    );
+                    widget::button::Style {
+                        background: Some(iced::Background::Color(if hovered {
+                            theme::mix(c.hover, c.accent, 0.08)
+                        } else {
+                            c.hover
+                        })),
+                        text_color: c.fg,
+                        border: Border {
+                            color: if show_today || hovered {
+                                theme::mix(c.hover, c.accent, 0.35)
+                            } else {
+                                Color::TRANSPARENT
+                            },
+                            width: if show_today || hovered { 1.0 } else { 0.0 },
+                            radius: 10.0.into(),
+                        },
+                        ..Default::default()
+                    }
+                }),
+            container(label(
+                if show_today {
+                    "Click to hide episodes listened today"
+                } else {
+                    "Click to show episodes listened today"
+                },
+                11,
+                c.fg,
+            ))
+            .padding([5, 8])
+            .style(move |_| theme::panel(c, c.hover, 7.0)),
+            tooltip::Position::Bottom,
+        )
+        .gap(5)
+        .into();
+        let kpi_3 = kpi_tile(
+            "THIS PC (ALL-TIME)",
+            human_duration(pc_all as f64 / 1000.0),
+            format!(
+                "{} active days",
+                acct.history.iter().filter(|(_, pc, _)| *pc > 0).count()
+            ),
+        );
+        let kpi_row: Element<'_, Msg> = if compact {
+            column![
+                row![kpi_1, kpi_2].spacing(10),
+                row![kpi_3, fourth_kpi].spacing(10)
+            ]
+            .spacing(10)
+            .into()
+        } else {
+            row![kpi_1, kpi_2, kpi_3, fourth_kpi].spacing(10).into()
+        };
 
         let hero_top: Element<'_, Msg> = if compact {
             column![
@@ -2862,27 +3169,42 @@ impl App {
         .spacing(10);
 
         if signed_in {
+            let sync_detail = if unsynced_secs > 0 {
+                format!(
+                    "Pending changes: {}  ·  Unsynced listening: {}",
+                    acct.pending_sync_count,
+                    human_duration(unsynced_secs as f64)
+                )
+            } else {
+                format!(
+                    "Pending local changes: {}  ·  PC reported: {}",
+                    acct.pending_sync_count,
+                    human_duration(acct.own_ms as f64 / 1000.0)
+                )
+            };
             cloud_col = cloud_col.push(
                 container(
                     column![
                         row![
-                            icon(Icon::Check, 16.0, c.accent),
-                            strong("Connected", 14, c.fg),
+                            icon(
+                                if self.offline {
+                                    Icon::Sync
+                                } else {
+                                    Icon::Check
+                                },
+                                16.0,
+                                if self.offline { c.muted } else { c.accent }
+                            ),
+                            strong(if self.offline { "Offline" } else { "Connected" }, 14, c.fg)
+                                .wrapping(text::Wrapping::None),
                             Space::new().width(Length::Fill),
                             label(format!("Last sync · {last_sync_label}"), 11, c.muted)
+                                .wrapping(text::Wrapping::None)
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                         label(self.email.clone(), 13, c.muted),
-                        label(
-                            format!(
-                                "Pending local changes: {}  ·  PC reported: {}",
-                                acct.pending_sync_count,
-                                human_duration(acct.own_ms as f64 / 1000.0)
-                            ),
-                            11,
-                            c.muted
-                        )
+                        label(sync_detail, 11, c.muted)
                     ]
                     .spacing(6),
                 )
@@ -2991,7 +3313,7 @@ impl App {
 
         let ftp_card = container(
             column![
-                strong("iPhone ↔ PC Local FTP Stats", 15, c.fg),
+                strong("iPhone & PC Local FTP Stats", 15, c.fg),
                 container(
                     row![
                         icon(
@@ -3072,13 +3394,20 @@ impl App {
             .into()
         };
 
-        let period_grid = row![
-            stat_card("TODAY", pc_today, ios_today),
-            stat_card("LAST 7 DAYS", pc_week, ios_week),
-            stat_card("LAST 30 DAYS", pc_month, ios_month),
-            stat_card("ALL-TIME", pc_all, ios_all),
-        ]
-        .spacing(10);
+        let p_today = stat_card("TODAY", pc_today, ios_today);
+        let p_week = stat_card("LAST 7 DAYS", pc_week, ios_week);
+        let p_month = stat_card("LAST 30 DAYS", pc_month, ios_month);
+        let p_all = stat_card("ALL-TIME", pc_all, ios_all);
+        let period_grid: Element<'_, Msg> = if compact {
+            column![
+                row![p_today, p_week].spacing(10),
+                row![p_month, p_all].spacing(10)
+            ]
+            .spacing(10)
+            .into()
+        } else {
+            row![p_today, p_week, p_month, p_all].spacing(10).into()
+        };
 
         let ios_color = theme::mix(c.accent, c.fg, 0.48);
         let displayed_days = if self.account_show_all_days {
@@ -3211,26 +3540,34 @@ impl App {
                     bar = bar.push(Space::new().width(Length::FillPortion(rest_part)));
                 }
 
+                let breakdown_text = if *ios_ms > 0 {
+                    format!(
+                        "PC {} · iOS {}",
+                        human_duration(pc_ms as f64 / 1000.0),
+                        human_duration(*ios_ms as f64 / 1000.0)
+                    )
+                } else {
+                    format!("PC {}", human_duration(pc_ms as f64 / 1000.0))
+                };
                 history_col = history_col.push(
                     container(
                         row![
-                            strong(day.clone(), 12, c.fg).width(Length::Fixed(92.0)),
-                            container(bar).width(Length::FillPortion(3)),
-                            label(
-                                format!(
-                                    "PC {} · iOS {}",
-                                    human_duration(pc_ms as f64 / 1000.0),
-                                    human_duration(*ios_ms as f64 / 1000.0)
-                                ),
-                                11,
-                                c.muted
+                            strong(day.clone(), 12, c.fg)
+                                .wrapping(text::Wrapping::None)
+                                .width(Length::Fixed(88.0)),
+                            container(bar)
+                                .width(Length::FillPortion(3))
+                                .height(10)
+                                .style(move |_| {
+                                    theme::panel(c, theme::mix(c.bg, c.border, 0.22), 4.0)
+                                }),
+                            label(breakdown_text, 11, c.muted)
+                                .wrapping(text::Wrapping::None)
+                                .width(Length::FillPortion(2)),
+                            container(
+                                strong(human_duration(combined_ms as f64 / 1000.0), 12, c.accent)
+                                    .wrapping(text::Wrapping::None)
                             )
-                            .width(Length::FillPortion(2)),
-                            container(strong(
-                                human_duration(combined_ms as f64 / 1000.0),
-                                12,
-                                c.accent
-                            ))
                             .width(Length::Fixed(74.0))
                             .align_right(74.0)
                         ]
@@ -3244,7 +3581,151 @@ impl App {
             }
         }
 
-        let right_card = container(column![period_grid, history_col].spacing(16))
+        let today_count = acct.today_episodes.len();
+        let mut today_header = row![
+            strong(
+                if today_count > 0 {
+                    format!("Listened Today ({today_count})")
+                } else {
+                    "Listened Today".into()
+                },
+                15,
+                c.fg
+            ),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if today_count > 0 {
+            today_header = today_header.push(chip(
+                c,
+                if today_count > 8 {
+                    format!("View all {today_count} in History")
+                } else {
+                    "View in History".into()
+                },
+                Some(Msg::OpenHistoryToday),
+                Kind::Soft,
+            ));
+        }
+        today_header = today_header.push(chip(
+            c,
+            if self.show_listened_today {
+                "Hide"
+            } else {
+                "Show"
+            },
+            Some(Msg::ToggleListenedToday),
+            Kind::Quiet,
+        ));
+
+        let mut today_section = column![today_header].spacing(8);
+        if self.show_listened_today {
+            if acct.today_episodes.is_empty() {
+                let empty_msg = if pc_today > 0 {
+                    "Per-episode tracking starts with new playback after this update."
+                } else {
+                    "No episodes listened to yet today."
+                };
+                today_section =
+                    today_section.push(container(label(empty_msg, 12, c.muted)).padding([6, 4]));
+            } else {
+                let player_paused = self
+                    .player
+                    .as_ref()
+                    .map(|p| p.state().paused)
+                    .unwrap_or(true);
+                for item in acct.today_episodes.iter().take(8) {
+                    let e = &item.episode;
+                    let is_local = e.is_local();
+                    let playing = self
+                        .current
+                        .as_ref()
+                        .is_some_and(|active| active.id == e.id);
+                    let live_ms = item
+                        .listened_ms
+                        .saturating_add(self.pending_episode_ms(&today, e.id));
+                    let raw_title = if is_local && self.local_display == "file_title" {
+                        file_name(&e.description)
+                    } else {
+                        &e.title
+                    };
+                    let title_text = short(raw_title, if compact { 28 } else { 56 });
+                    let source_text = if is_local {
+                        let fname = file_name(&e.description);
+                        let stem = std::path::Path::new(fname)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(fname);
+                        if !item.local_available {
+                            "Local audio · Drive locked".to_owned()
+                        } else if self.local_display == "file_title"
+                            && !e.title.eq_ignore_ascii_case(stem)
+                        {
+                            format!("Local · {}", short(&e.title, if compact { 18 } else { 32 }))
+                        } else {
+                            "Local audio".to_owned()
+                        }
+                    } else {
+                        short(&e.podcast, if compact { 18 } else { 34 })
+                    };
+                    let time_label = format_local_time(item.last_listened_at);
+                    let sub_line = if time_label.is_empty() {
+                        source_text
+                    } else {
+                        format!("{source_text} · {time_label}")
+                    };
+                    today_section = today_section.push(
+                        container(
+                            row![
+                                self.cover(c, (!is_local).then_some(e.podcast_uuid.as_str()), 34.0),
+                                column![
+                                    button(
+                                        strong(
+                                            title_text,
+                                            12,
+                                            if playing { c.accent } else { c.fg }
+                                        )
+                                        .wrapping(text::Wrapping::None)
+                                    )
+                                    .padding([1, 2])
+                                    .on_press(Msg::Info(e.id))
+                                    .width(Length::Fill)
+                                    .style(move |_, s| theme::button_style(c, Kind::Quiet, s)),
+                                    label(sub_line, 10, c.muted).wrapping(text::Wrapping::None)
+                                ]
+                                .spacing(1)
+                                .width(Length::Fill),
+                                container(
+                                    strong(human_duration(live_ms as f64 / 1000.0), 12, c.accent)
+                                        .wrapping(text::Wrapping::None)
+                                )
+                                .width(Length::Fixed(64.0))
+                                .align_right(64.0),
+                                row_control(
+                                    c,
+                                    if playing && !player_paused {
+                                        Icon::Pause
+                                    } else {
+                                        Icon::Play
+                                    },
+                                    Some(if playing { Msg::Pause } else { Msg::Play(e.id) }),
+                                    if playing { Kind::Selected } else { Kind::Soft },
+                                    26.0
+                                )
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding([6, 10])
+                        .width(Length::Fill)
+                        .style(move |_| theme::panel(c, c.hover, 9.0)),
+                    );
+                }
+            }
+        }
+
+        let right_card = container(column![period_grid, today_section, history_col].spacing(16))
             .padding(18)
             .width(Length::Fill)
             .style(move |_| theme::panel(c, c.card, 14.0));
@@ -3269,9 +3750,12 @@ impl App {
             .into()
         };
 
-        scroll(c, container(body).max_width(1260).width(Length::Fill))
-            .height(Length::Fill)
-            .into()
+        scroll(
+            c,
+            container(container(body).max_width(1560).width(Length::Fill)).center_x(Length::Fill),
+        )
+        .height(Length::Fill)
+        .into()
     }
 
     fn discover_view(&self) -> Element<'_, Msg> {
@@ -3352,7 +3836,7 @@ impl App {
         )
         .padding(18)
         .style(move |_| theme::panel(c, c.card, 14.0));
-        column![
+        let search_bar = container(
             row![
                 text_input("Search podcasts", &self.discover)
                     .on_input(Msg::Discover)
@@ -3368,8 +3852,28 @@ impl App {
                 )
             ]
             .spacing(10),
+        )
+        .padding(Padding {
+            top: 0.0,
+            right: 12.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .width(Length::Fill);
+
+        let padded_feed = container(feed)
+            .padding(Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill);
+
+        column![
+            search_bar,
             scroll(c, results).height(Length::Fill),
-            feed
+            padded_feed
         ]
         .spacing(16)
         .into()
@@ -3464,22 +3968,25 @@ impl App {
                 Some(Msg::Played(e.id)),
                 Kind::Quiet
             ),
-            action(
-                c,
-                if e.is_local() {
-                    "Local file"
-                } else if self.downloads.contains_key(&e.id) {
-                    "Cancel download"
-                } else {
-                    "Download"
-                },
-                (!e.is_local()).then_some(if self.downloads.contains_key(&e.id) {
-                    Msg::CancelDownload(e.id)
-                } else {
-                    Msg::Download(e.id)
-                }),
-                Kind::Soft
-            )
+            if e.is_local() {
+                action(c, "Local file", None, Kind::Soft)
+            } else if self.downloads.contains_key(&e.id) {
+                action(
+                    c,
+                    "Cancel download",
+                    Some(Msg::CancelDownload(e.id)),
+                    Kind::Danger,
+                )
+            } else if !e.downloaded_path.is_empty() {
+                action(
+                    c,
+                    "Delete download",
+                    Some(Msg::DeleteDownload(e.id)),
+                    Kind::Danger,
+                )
+            } else {
+                action(c, "Download", Some(Msg::Download(e.id)), Kind::Soft)
+            }
         ]
         .spacing(8)
         .wrap();
@@ -3494,6 +4001,16 @@ impl App {
                 )
             })
             .unwrap_or_default();
+        let notes_text = if e.is_local() {
+            e.description.clone()
+        } else {
+            let cleaned = plain(&e.description);
+            if cleaned.is_empty() {
+                "No show notes available.".into()
+            } else {
+                cleaned
+            }
+        };
 
         let back_btn = button(
             row![
@@ -3514,21 +4031,10 @@ impl App {
                 hero,
                 controls,
                 label(progress, 12, c.accent),
-                container(
-                    label(
-                        if e.is_local() {
-                            e.description.clone()
-                        } else {
-                            plain(&e.description)
-                        },
-                        14,
-                        c.muted
-                    )
-                    .line_height(1.6)
-                )
-                .padding(18)
-                .width(Length::Fill)
-                .style(move |_| theme::panel(c, c.card, 14.0)),
+                container(label(notes_text, 14, c.muted).line_height(1.6))
+                    .padding(18)
+                    .width(Length::Fill)
+                    .style(move |_| theme::panel(c, c.card, 14.0)),
                 lists
             ]
             .spacing(16),
@@ -3791,7 +4297,7 @@ impl App {
                             if e.title.eq_ignore_ascii_case(stem) {
                                 String::new()
                             } else {
-                                short_tail(&e.title, if compact { 28 } else { 48 })
+                                short(&e.title, if compact { 28 } else { 48 })
                             }
                         }
                         "path" => short_tail(&e.description, if compact { 28 } else { 48 }),
@@ -3819,9 +4325,9 @@ impl App {
             button(
                 strong(title_str, if dense { 12 } else { 13 }, c.fg).wrapping(text::Wrapping::None),
             )
-            .padding(0)
+            .padding([1, 2])
             .on_press(Msg::Info(cur.id))
-            .style(move |_, _| theme::button_style(c, Kind::Quiet, widget::button::Status::Active))
+            .style(move |_, s| theme::button_style(c, Kind::Quiet, s))
             .into()
         } else {
             strong(title_str, if dense { 12 } else { 13 }, c.fg)
@@ -3942,7 +4448,12 @@ impl App {
         };
 
         let mut right = row![].spacing(8).align_y(Alignment::Center);
-        if !compact && *q_count > 0 {
+        if !compact && self.window_size.width >= 980.0 && *q_count > 0 {
+            let next_limit = if self.window_size.width < 1180.0 {
+                24
+            } else {
+                42
+            };
             let next_title = q_next
                 .as_ref()
                 .map(|e| {
@@ -3951,7 +4462,7 @@ impl App {
                     } else {
                         &e.title
                     };
-                    format!("Next: {}", short(raw, 42))
+                    format!("Next: {}", short(raw, next_limit))
                 })
                 .unwrap_or_else(|| "End of queue".into());
             let queue_meta = format!(
@@ -4098,15 +4609,21 @@ impl App {
             tooltip::Position::Top,
         )
         .gap(5);
+        let has_duration = state.duration > 0.0;
+        let seek_slider = if has_duration {
+            slider(
+                0.0..=state.duration,
+                state.position.clamp(0.0, state.duration),
+                Msg::Seek,
+            )
+        } else {
+            slider(0.0..=1.0, 0.0, |_| Msg::Noop)
+        };
         let progress = row![
             label(format_clock(state.position), 10, c.muted),
-            slider(
-                0.0..=state.duration.max(1.0),
-                state.position.min(state.duration.max(1.0)),
-                Msg::Seek
-            )
-            .height(12)
-            .style(move |_, s| theme::slider_style(c, s)),
+            seek_slider
+                .height(12)
+                .style(move |_, s| theme::slider_style(c, s)),
             end_time_btn
         ]
         .spacing(12)
@@ -4219,19 +4736,11 @@ impl App {
             .padding(if dense {
                 [7, 14]
             } else if compact {
-                [12, 16]
+                [12, 14]
             } else {
-                [12, 20]
+                [12, 16]
             })
-            .style(move |_| {
-                let mut style = theme::panel(c, c.surface, 0.0);
-                style.border = Border {
-                    width: 1.0,
-                    color: theme::mix(c.surface, c.border, 0.35),
-                    radius: 0.0.into(),
-                };
-                style
-            })
+            .style(move |_| theme::panel(c, c.surface, 0.0))
             .into()
     }
 }

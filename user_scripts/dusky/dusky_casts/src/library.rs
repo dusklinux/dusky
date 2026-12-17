@@ -150,10 +150,12 @@ pub fn import_account(db: &mut Db, api: &Api) -> Result<usize> {
         match result {
             Ok(data) => {
                 import_cache(db, &p.uuid, &data)?;
+                let raw_folder = p.folder_uuid.map(|v| v.value).unwrap_or_default();
+                let folder_uuid = crate::sync::normalize_folder_uuid(&raw_folder);
                 db.conn.execute(
                     "UPDATE podcasts SET folder_uuid=?,sort_order=?,subscribed=1 WHERE uuid=? AND needs_sync=0",
                     params![
-                        p.folder_uuid.map(|v| v.value).unwrap_or_default(),
+                        folder_uuid,
                         p.sort_position.map(|v| v.value).unwrap_or(0),
                         p.uuid
                     ],
@@ -455,6 +457,24 @@ pub fn download_to(
         params![target.to_string_lossy(), id],
     )?;
     Ok(())
+}
+
+pub fn delete_download(db: &mut Db, id: i64) -> Result<bool> {
+    let ep = db.episode(id)?;
+    anyhow::ensure!(!ep.is_local(), "Cannot delete a local audio library file");
+    if ep.downloaded_path.is_empty() {
+        return Ok(false);
+    }
+    db.conn.execute(
+        "UPDATE episodes SET downloaded_path='',download_state=0 WHERE id=?",
+        [id],
+    )?;
+    match std::fs::remove_file(&ep.downloaded_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("Removing downloaded episode file"),
+    }
+    Ok(true)
 }
 
 pub fn unsubscribe(db: &mut Db, id: i64) -> Result<()> {

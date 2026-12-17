@@ -4,9 +4,10 @@ use crate::{
     player::Player,
 };
 use anyhow::{Context, Result};
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 use serde_json::json;
 use std::{
+    collections::HashMap,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -144,27 +145,63 @@ pub fn scan(db: &mut Db, text: &str) -> Result<Scan> {
             ..Default::default()
         });
     }
+    let cached_files: HashMap<String, (i64, String, Option<i64>)> = {
+        let mut stmt = db
+            .conn
+            .prepare("SELECT path, size, modified, episode_id FROM local_files")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+
     let mut directories = vec![root.clone()];
     let mut files = Vec::new();
+    let mut walk_skipped = 0usize;
     while let Some(dir) = directories.pop() {
-        for entry in
-            std::fs::read_dir(&dir).with_context(|| format!("Reading {}", dir.display()))?
-        {
-            let entry = entry?;
-            let kind = entry.file_type()?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if dir == root => {
+                return Err(err).with_context(|| format!("Reading {}", dir.display()));
+            }
+            Err(_) => {
+                walk_skipped += 1;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                walk_skipped += 1;
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                walk_skipped += 1;
+                continue;
+            };
             if kind.is_dir() {
                 directories.push(entry.path());
                 continue;
             }
             let path = entry.path();
-            let metadata =
-                std::fs::metadata(&path).with_context(|| format!("Reading {}", path.display()))?;
+            // Skip broken symlinks or transient unreadable entries instead of aborting the scan.
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                walk_skipped += 1;
+                continue;
+            };
             if !metadata.is_file() {
                 continue;
             }
-            let url = reqwest::Url::from_file_path(&path)
-                .map_err(|_| anyhow::anyhow!("Invalid local path"))?
-                .to_string();
+            let Ok(url) = reqwest::Url::from_file_path(&path).map(|u| u.to_string()) else {
+                walk_skipped += 1;
+                continue;
+            };
             let mtime_secs = metadata.mtime();
             let modified = format!(
                 "{}:{}:{}:{}",
@@ -173,15 +210,14 @@ pub fn scan(db: &mut Db, text: &str) -> Result<Scan> {
                 metadata.ctime(),
                 metadata.ctime_nsec()
             );
-            let size = i64::try_from(metadata.len()).context("File is too large")?;
-            let previous = db
-                .conn
-                .query_row(
-                    "SELECT episode_id FROM local_files WHERE path=? AND size=? AND modified=?",
-                    params![url, size, modified],
-                    |r| r.get::<_, Option<i64>>(0),
-                )
-                .optional()?;
+            let Ok(size) = i64::try_from(metadata.len()) else {
+                walk_skipped += 1;
+                continue;
+            };
+            let previous = cached_files
+                .get(&url)
+                .filter(|(old_size, old_mod, _)| *old_size == size && *old_mod == modified)
+                .map(|(_, _, ep_id)| *ep_id);
             files.push(File {
                 url,
                 path,
@@ -206,7 +242,10 @@ pub fn scan(db: &mut Db, text: &str) -> Result<Scan> {
 
     files.sort_unstable_by(|a, b| a.url.cmp(&b.url));
     let mut probe = None;
-    let mut result = Scan::default();
+    let mut result = Scan {
+        skipped: walk_skipped,
+        ..Default::default()
+    };
     for file in &mut files {
         if let Some(old) = file.previous {
             if old.is_some() {

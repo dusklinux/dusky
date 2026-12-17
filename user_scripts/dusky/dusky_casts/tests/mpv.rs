@@ -230,3 +230,44 @@ fn live_trim_switching_updates_filter_without_restarting_mpv() {
         "mpv was not reaped"
     );
 }
+
+#[test]
+fn event_driven_listening_captures_real_mpv_playback_and_pause() {
+    use dusky_casts::listening::Listening;
+    use std::sync::{Arc, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tone.wav");
+    wave(&path);
+
+    let listening = Arc::new(Mutex::new(Listening::default()));
+    let mut p =
+        Player::start_with_listening("off", 1.0, 0.0, true, Some(listening.clone())).unwrap();
+    p.set_episode_id(Some(42));
+    p.load(path.to_str().unwrap(), 0.0, false).unwrap();
+    wait(&p, |s| s.loaded && s.position >= 1.2);
+    p.pause(true).unwrap();
+    wait(&p, |s| s.paused);
+
+    let after_first_play: i64 = listening.lock().unwrap().pending().values().sum();
+    assert!(
+        (400..=3500).contains(&after_first_play),
+        "expected ~1.2s wall listening, got {after_first_play}ms"
+    );
+
+    // Paused time must never accumulate listening duration.
+    std::thread::sleep(Duration::from_millis(300));
+    let while_paused: i64 = listening.lock().unwrap().pending().values().sum();
+    assert_eq!(while_paused, after_first_play);
+
+    // Resuming near end and reaching EOF captures the final segment cleanly.
+    p.load(path.to_str().unwrap(), 18.8, false).unwrap();
+    p.speed(2.0).unwrap();
+    wait(&p, |s| s.eof);
+    let after_eof: i64 = listening.lock().unwrap().pending().values().sum();
+    assert!(
+        after_eof > after_first_play,
+        "expected additional listening before EOF ({after_eof} <= {after_first_play})"
+    );
+    drop(p);
+}

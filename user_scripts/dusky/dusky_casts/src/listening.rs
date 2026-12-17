@@ -44,14 +44,70 @@ pub struct StatsSyncReport {
 #[derive(Default)]
 pub struct Listening {
     previous: Option<(Instant, i64, u64, f64)>,
+    advancing: bool,
     rem_ns: u64,
     pending: BTreeMap<String, i64>,
+    pending_episodes: BTreeMap<String, BTreeMap<i64, (i64, i64)>>,
     last_file_sync: Option<Instant>,
+    export_dirty: bool,
 }
 
 impl Listening {
     pub fn pending(&self) -> &BTreeMap<String, i64> {
         &self.pending
+    }
+
+    pub fn pending_totals(&self, today: &str) -> (i64, i64) {
+        let today_ms = self.pending.get(today).copied().unwrap_or(0);
+        let total_ms: i64 = self.pending.values().sum();
+        (today_ms, total_ms)
+    }
+
+    pub fn pending_episode_ms(&self, day: &str, episode_id: i64) -> i64 {
+        self.pending_episodes
+            .get(day)
+            .and_then(|episodes| episodes.get(&episode_id))
+            .map(|(ms, _)| *ms)
+            .unwrap_or(0)
+    }
+
+    pub fn has_unlisted_pending_episode(&self, day: &str, known_ids: &HashSet<i64>) -> bool {
+        self.pending_episodes.get(day).is_some_and(|episodes| {
+            episodes
+                .iter()
+                .any(|(id, (ms, _))| *ms > 0 && !known_ids.contains(id))
+        })
+    }
+
+    fn credit_elapsed(&mut self, episode_id: i64, elapsed: Duration, wall: DateTime<Local>) {
+        let total_ns = elapsed.as_nanos() as u64 + self.rem_ns;
+        let delta_ms = (total_ns / 1_000_000) as i64;
+        self.rem_ns = total_ns % 1_000_000;
+        if delta_ms <= 0 {
+            return;
+        }
+        let end = wall.timestamp_millis();
+        let mut start = end - delta_ms;
+        while start < end {
+            let next = ((start.div_euclid(1000) + 1) * 1000).min(end);
+            if let Some(date) = DateTime::from_timestamp_millis(start) {
+                let day = date.with_timezone(&Local).format("%Y-%m-%d").to_string();
+                let slice_ms = next - start;
+                *self.pending.entry(day.clone()).or_default() += slice_ms;
+                if episode_id > 0 {
+                    let last_secs = (next - 1).div_euclid(1000);
+                    let entry = self
+                        .pending_episodes
+                        .entry(day)
+                        .or_default()
+                        .entry(episode_id)
+                        .or_default();
+                    entry.0 = entry.0.saturating_add(slice_ms);
+                    entry.1 = entry.1.max(last_secs);
+                }
+            }
+            start = next;
+        }
     }
 
     pub fn sample(
@@ -70,33 +126,41 @@ impl Listening {
                     && position > old_position
                     && elapsed.as_millis() <= 2000
                 {
-                    let total_ns = elapsed.as_nanos() as u64 + self.rem_ns;
-                    let delta_ms = (total_ns / 1_000_000) as i64;
-                    self.rem_ns = total_ns % 1_000_000;
-                    if delta_ms > 0 {
-                        let end = wall.timestamp_millis();
-                        let mut start = end - delta_ms;
-                        while start < end {
-                            let next = ((start.div_euclid(1000) + 1) * 1000).min(end);
-                            if let Some(date) = DateTime::from_timestamp_millis(start) {
-                                let day = date.with_timezone(&Local).format("%Y-%m-%d").to_string();
-                                *self.pending.entry(day).or_default() += next - start;
-                            }
-                            start = next;
-                        }
+                    self.advancing = true;
+                    self.credit_elapsed(id, elapsed, wall);
+                } else {
+                    self.advancing = false;
+                    if id != old_id || generation != old_generation {
+                        self.rem_ns = 0;
                     }
-                } else if id != old_id || generation != old_generation {
-                    self.rem_ns = 0;
                 }
+            } else {
+                self.advancing = false;
             }
         } else {
+            self.advancing = false;
             self.rem_ns = 0;
         }
     }
 
-    pub fn flush(&mut self, db: &mut Db) -> Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
+    /// Close an active playback segment immediately on pause, buffering, track switch, or EOF,
+    /// crediting the final sub-second tail slice only when playback was confirmed advancing.
+    pub fn finish_segment(&mut self, instant: Instant, wall: DateTime<Local>) {
+        if let Some((before, old_id, _, _)) = self.previous.take()
+            && self.advancing
+        {
+            let elapsed = instant.saturating_duration_since(before);
+            if elapsed.as_millis() <= 1000 {
+                self.credit_elapsed(old_id, elapsed, wall);
+            }
+        }
+        self.advancing = false;
+        self.rem_ns = 0;
+    }
+
+    pub fn flush(&mut self, db: &mut Db) -> Result<bool> {
+        if self.pending.is_empty() && self.pending_episodes.is_empty() {
+            return Ok(false);
         }
         let tx = db.conn.transaction()?;
         for (day, milliseconds) in &self.pending {
@@ -105,14 +169,44 @@ impl Listening {
                 rusqlite::params![day, milliseconds],
             )?;
         }
+        for (day, episodes) in &self.pending_episodes {
+            for (episode_id, (milliseconds, last_listened_at)) in episodes {
+                tx.execute(
+                    "INSERT INTO listening_episode_days(day,episode_id,milliseconds,last_listened_at)
+                     SELECT ?1,?2,?3,?4 WHERE EXISTS (SELECT 1 FROM episodes WHERE id=?2)
+                     ON CONFLICT(day,episode_id) DO UPDATE SET
+                         milliseconds=listening_episode_days.milliseconds+excluded.milliseconds,
+                         last_listened_at=max(listening_episode_days.last_listened_at,excluded.last_listened_at)",
+                    rusqlite::params![day, episode_id, milliseconds, last_listened_at],
+                )?;
+            }
+        }
         tx.commit()?;
+        let had_day_totals = !self.pending.is_empty();
         self.pending.clear();
-        if self
-            .last_file_sync
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
-        {
+        self.pending_episodes.clear();
+        if had_day_totals {
+            self.export_dirty = true;
+            if self
+                .last_file_sync
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+            {
+                self.last_file_sync = Some(Instant::now());
+                if sync_local_stats_files_report(db).is_ok() {
+                    self.export_dirty = false;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    pub fn flush_for_shutdown(&mut self, db: &mut Db) -> Result<()> {
+        let _ = self.flush(db)?;
+        if self.export_dirty {
             self.last_file_sync = Some(Instant::now());
-            let _ = sync_local_stats_files_report(db);
+            if sync_local_stats_files_report(db).is_ok() {
+                self.export_dirty = false;
+            }
         }
         Ok(())
     }

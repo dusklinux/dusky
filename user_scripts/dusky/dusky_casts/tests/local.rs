@@ -398,3 +398,24 @@ fn local_stats_sync_ingests_legacy_ios_and_exports_primary_pc_only() {
         serde_json::from_str(&std::fs::read_to_string(&pc_primary).unwrap()).unwrap();
     assert_eq!(exported["device_name"], "Dusky Casts PC");
 }
+
+#[test]
+fn broken_symlinks_are_skipped_without_aborting_scan() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("audio");
+    std::fs::create_dir(&root).unwrap();
+    wave(&root.join("good.wav"));
+    symlink(root.join("missing_target.wav"), root.join("dangling.wav")).unwrap();
+
+    let mut db = Db::open(dir.path().join("library.db")).unwrap();
+    let first = local::scan(&mut db, root.to_str().unwrap()).unwrap();
+    assert_eq!(first.audio, 1);
+    assert_eq!(first.probed, 1);
+    assert!(first.skipped >= 1);
+
+    let cached = local::scan(&mut db, root.to_str().unwrap()).unwrap();
+    assert_eq!(cached.audio, 1);
+    assert_eq!(cached.probed, 0);
+    assert!(cached.skipped >= 1);
+}

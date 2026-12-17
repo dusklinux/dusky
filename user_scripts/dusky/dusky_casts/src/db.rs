@@ -251,6 +251,14 @@ impl Episode {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ListenedEpisode {
+    pub episode: Episode,
+    pub listened_ms: i64,
+    pub last_listened_at: i64,
+    pub local_available: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Podcast {
     pub id: i64,
     pub uuid: String,
@@ -456,12 +464,30 @@ impl Db {
                  PRAGMA user_version = 4;",
             )?;
         }
+        if version < 5 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS listening_episode_days (
+                     day TEXT NOT NULL,
+                     episode_id INTEGER NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+                     milliseconds INTEGER NOT NULL DEFAULT 0 CHECK(milliseconds >= 0),
+                     last_listened_at INTEGER NOT NULL DEFAULT 0,
+                     PRIMARY KEY (day, episode_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_listening_episode_days_day_recent ON listening_episode_days(day, last_listened_at DESC, episode_id DESC);
+                 CREATE INDEX IF NOT EXISTS idx_listening_episode_days_ep ON listening_episode_days(episode_id);
+                 PRAGMA user_version = 5;",
+            )?;
+        }
         let mut db = Self {
             conn,
             path: path.to_path_buf(),
             has_legacy_local_files: false,
             local_files_empty: true,
         };
+        db.conn.execute(
+            "UPDATE podcasts SET folder_uuid = '' WHERE folder_uuid = ?1",
+            [crate::sync::HOME_FOLDER],
+        )?;
         db.refresh_local_sort_cache();
         if db.get("sync_device_id")?.is_empty() {
             db.set("sync_device_id", &uuid::Uuid::new_v4().to_string())?;
@@ -688,6 +714,46 @@ impl Db {
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    pub fn listened_on_day(&self, day: &str) -> Result<Vec<ListenedEpisode>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT
+                e.id,
+                e.uuid,
+                p.uuid,
+                p.title,
+                e.title,
+                CASE WHEN e.uuid LIKE 'local:%' THEN e.description ELSE '' END,
+                e.audio_url,
+                e.downloaded_path,
+                e.duration,
+                e.position,
+                e.playing_status,
+                e.starred,
+                e.archived,
+                e.published_at,
+                led.milliseconds,
+                led.last_listened_at,
+                CASE WHEN e.uuid LIKE 'local:%' THEN coalesce(lf.available, 0) ELSE 1 END
+             FROM listening_episode_days led
+             JOIN episodes e ON e.id = led.episode_id
+             JOIN podcasts p ON p.id = e.podcast_id
+             LEFT JOIN local_files lf ON lf.episode_id = e.id
+             WHERE led.day = ?1 AND led.milliseconds > 0
+             ORDER BY led.last_listened_at DESC, led.episode_id DESC",
+        )?;
+        Ok(stmt
+            .query_map([day], |r| {
+                let episode = Self::episode_row(r)?;
+                Ok(ListenedEpisode {
+                    episode,
+                    listened_ms: r.get(14)?,
+                    last_listened_at: r.get(15)?,
+                    local_available: r.get::<_, i64>(16)? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn has_indexed_local_files(&self) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_files WHERE available=1 AND episode_id IS NOT NULL)",
@@ -873,57 +939,69 @@ impl Db {
         let mut conditions: Vec<&'static str> = Vec::new();
         let mut where_params: Vec<SqlValue> = Vec::new();
 
-        let (from_sql, order_sql, is_cloud_only) = match filter {
-            "Local files" => {
-                conditions.push("lf.available = 1");
-                (
-                    "FROM episodes e JOIN podcasts p ON e.podcast_id = p.id JOIN local_files lf ON lf.episode_id = e.id",
-                    self.local_order_sql()?,
-                    false,
-                )
-            }
-            "Local queue" => {
-                conditions.push("lf.available = 1");
-                (
-                    "FROM local_queue lq JOIN episodes e ON e.id = lq.episode_id JOIN podcasts p ON e.podcast_id = p.id JOIN local_files lf ON lf.episode_id = e.id",
-                    "lq.position ASC, lq.episode_id ASC".to_owned(),
-                    false,
-                )
-            }
-            "Up Next" => (
-                "FROM queue q JOIN episodes e ON e.id = q.episode_id JOIN podcasts p ON e.podcast_id = p.id",
-                "q.position ASC, q.id ASC".to_owned(),
-                true,
-            ),
-            "Downloads" => {
-                conditions.push("e.downloaded_path != ''");
-                (
-                    "FROM episodes e JOIN podcasts p ON e.podcast_id = p.id",
-                    "e.published_at DESC, e.id DESC".to_owned(),
-                    true,
-                )
-            }
-            _ => {
-                match filter {
-                    "In progress" => conditions.push("e.playing_status = 1 AND e.archived = 0"),
-                    "Starred" => conditions.push("e.starred = 1"),
-                    "Archived" => conditions.push("e.archived = 1"),
-                    "History" => conditions.push("e.playing_status = 2"),
-                    _ => conditions.push("e.archived = 0"),
+        let (from_sql, order_sql, is_cloud_only) = if let Some(day) =
+            filter.strip_prefix("listened_day:")
+        {
+            conditions.push("led.day = ? AND led.milliseconds > 0");
+            where_params.push(SqlValue::Text(day.to_owned()));
+            (
+                "FROM listening_episode_days led JOIN episodes e ON e.id = led.episode_id JOIN podcasts p ON p.id = e.podcast_id",
+                "led.last_listened_at DESC, led.episode_id DESC".to_owned(),
+                false,
+            )
+        } else {
+            match filter {
+                "Local files" => {
+                    conditions.push("lf.available = 1");
+                    (
+                        "FROM episodes e JOIN podcasts p ON e.podcast_id = p.id JOIN local_files lf ON lf.episode_id = e.id",
+                        self.local_order_sql()?,
+                        false,
+                    )
                 }
-                if podcast > 0 {
+                "Local queue" => {
+                    conditions.push("lf.available = 1");
+                    (
+                        "FROM local_queue lq JOIN episodes e ON e.id = lq.episode_id JOIN podcasts p ON e.podcast_id = p.id JOIN local_files lf ON lf.episode_id = e.id",
+                        "lq.position ASC, lq.episode_id ASC".to_owned(),
+                        false,
+                    )
+                }
+                "Up Next" => (
+                    "FROM queue q JOIN episodes e ON e.id = q.episode_id JOIN podcasts p ON e.podcast_id = p.id",
+                    "q.position ASC, q.id ASC".to_owned(),
+                    true,
+                ),
+                "Downloads" => {
+                    conditions.push("e.downloaded_path != ''");
                     (
                         "FROM episodes e JOIN podcasts p ON e.podcast_id = p.id",
                         "e.published_at DESC, e.id DESC".to_owned(),
                         true,
                     )
-                } else {
-                    conditions.push("(e.uuid NOT LIKE 'local:%' OR lf.available = 1)");
-                    (
-                        "FROM episodes e JOIN podcasts p ON e.podcast_id = p.id LEFT JOIN local_files lf ON lf.episode_id = e.id",
-                        "e.published_at DESC, e.id DESC".to_owned(),
-                        false,
-                    )
+                }
+                _ => {
+                    match filter {
+                        "In progress" => conditions.push("e.playing_status = 1 AND e.archived = 0"),
+                        "Starred" => conditions.push("e.starred = 1"),
+                        "Archived" => conditions.push("e.archived = 1"),
+                        "History" => conditions.push("e.playing_status = 2"),
+                        _ => conditions.push("e.archived = 0"),
+                    }
+                    if podcast > 0 {
+                        (
+                            "FROM episodes e JOIN podcasts p ON e.podcast_id = p.id",
+                            "e.published_at DESC, e.id DESC".to_owned(),
+                            true,
+                        )
+                    } else {
+                        conditions.push("(e.uuid NOT LIKE 'local:%' OR lf.available = 1)");
+                        (
+                            "FROM episodes e JOIN podcasts p ON e.podcast_id = p.id LEFT JOIN local_files lf ON lf.episode_id = e.id",
+                            "e.published_at DESC, e.id DESC".to_owned(),
+                            false,
+                        )
+                    }
                 }
             }
         };
@@ -1299,43 +1377,92 @@ impl Db {
         self.view_ids(nav, query, podcast)
     }
 
+    pub fn pending_sync_count(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT
+                (SELECT count(*) FROM episodes e JOIN podcasts p ON p.id=e.podcast_id WHERE e.needs_sync=1 AND p.feed_url LIKE 'pcast://%') +
+                (SELECT count(*) FROM podcasts WHERE needs_sync=1 AND feed_url LIKE 'pcast://%') +
+                (SELECT count(*) FROM folders WHERE needs_sync=1) +
+                (SELECT count(*) FROM playlists WHERE needs_sync=1) +
+                (SELECT count(*) FROM podcast_tombstones) +
+                (SELECT count(*) FROM queue_actions)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn unacked_listening_seconds(&self) -> Result<i64> {
+        let total_secs = crate::stats::total_ms(self)? / 1000;
+        let ack_secs = self.number("stats_ack_seconds")?;
+        Ok((total_secs - ack_secs).max(0))
+    }
+
+    pub fn has_pending_sync(&self) -> Result<bool> {
+        Ok(self.pending_sync_count()? > 0 || self.unacked_listening_seconds()? > 0)
+    }
+
     pub fn queue_summary(
         &self,
         local: bool,
         active_id: Option<i64>,
     ) -> Result<(usize, f64, Option<f64>, Option<Episode>)> {
-        let sql = if local {
-            "SELECT e.id,e.uuid,p.uuid,p.title,e.title,e.description,e.audio_url,e.downloaded_path,e.duration,e.position,e.playing_status,e.starred,e.archived,e.published_at FROM local_queue q JOIN episodes e ON e.id=q.episode_id JOIN podcasts p ON p.id=e.podcast_id JOIN local_files lf ON lf.episode_id=q.episode_id WHERE lf.available=1 ORDER BY q.position,q.episode_id"
+        let (from_sql, where_sql, tie_col) = if local {
+            (
+                "FROM local_queue q JOIN episodes e ON e.id = q.episode_id JOIN podcasts p ON p.id = e.podcast_id JOIN local_files lf ON lf.episode_id = q.episode_id",
+                "lf.available = 1",
+                "q.episode_id",
+            )
         } else {
-            "SELECT e.id,e.uuid,p.uuid,p.title,e.title,CASE WHEN e.uuid LIKE 'local:%' THEN e.description ELSE '' END,e.audio_url,e.downloaded_path,e.duration,e.position,e.playing_status,e.starred,e.archived,e.published_at FROM queue q JOIN episodes e ON e.id=q.episode_id JOIN podcasts p ON p.id=e.podcast_id ORDER BY q.position,q.id"
+            (
+                "FROM queue q JOIN episodes e ON e.id = q.episode_id JOIN podcasts p ON p.id = e.podcast_id",
+                "1=1",
+                "q.id",
+            )
         };
-        let rows = self
-            .conn
-            .prepare(sql)?
-            .query_map([], Self::episode_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let count = rows.len();
-        let mut total = 0.0f64;
-        let mut active = None;
-        let mut seen_active = false;
+        let (count, total, active) =
+            self.run_stats_aggregate(from_sql, where_sql, Vec::new(), true, active_id)?;
+        if count == 0 {
+            return Ok((0, 0.0, None, None));
+        }
+
+        let select_cols = "SELECT e.id,e.uuid,p.uuid,p.title,e.title,CASE WHEN e.uuid LIKE 'local:%' THEN e.description ELSE '' END,e.audio_url,e.downloaded_path,e.duration,e.position,e.playing_status,e.starred,e.archived,e.published_at";
         let mut next_ep = None;
-        for ep in &rows {
-            let duration = (ep.duration as f64).max(0.0);
-            let remaining = if ep.playing_status == 1 {
-                (duration - (ep.position as f64 / 1000.0).max(0.0)).max(0.0)
+        if let Some(aid) = active_id {
+            let active_pos: Option<(i64, i64)> = if local {
+                self.conn
+                    .query_row(
+                        "SELECT q.position, q.episode_id FROM local_queue q JOIN local_files lf ON lf.episode_id = q.episode_id WHERE lf.available = 1 AND q.episode_id = ?1",
+                        [aid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
             } else {
-                duration
+                self.conn
+                    .query_row(
+                        "SELECT q.position, q.id FROM queue q WHERE q.episode_id = ?1",
+                        [aid],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
             };
-            total += remaining;
-            if Some(ep.id) == active_id {
-                active = Some(remaining);
-                seen_active = true;
-            } else if seen_active && next_ep.is_none() {
-                next_ep = Some(ep.clone());
+            if let Some((pos, tie)) = active_pos {
+                let after_sql = format!(
+                    "{select_cols} {from_sql} WHERE {where_sql} AND (q.position > ?1 OR (q.position = ?1 AND {tie_col} > ?2)) AND e.id != ?3 ORDER BY q.position ASC, {tie_col} ASC LIMIT 1"
+                );
+                next_ep = self
+                    .conn
+                    .query_row(&after_sql, params![pos, tie, aid], Self::episode_row)
+                    .optional()?;
             }
         }
         if next_ep.is_none() {
-            next_ep = rows.into_iter().find(|ep| Some(ep.id) != active_id);
+            let fallback_sql = format!(
+                "{select_cols} {from_sql} WHERE {where_sql} AND (?1 IS NULL OR e.id != ?1) ORDER BY q.position ASC, {tie_col} ASC LIMIT 1"
+            );
+            next_ep = self
+                .conn
+                .query_row(&fallback_sql, [active_id], Self::episode_row)
+                .optional()?;
         }
         Ok((count, total, active, next_ep))
     }
