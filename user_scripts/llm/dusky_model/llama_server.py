@@ -310,7 +310,7 @@ def build_launch_plan(
     # when disabled. Non-"none" reasoning_effort is forwarded per-request by backends.py.
     args.extend(["--jinja", "--reasoning-format", "auto"])
     if cfg.generation.reasoning_effort == "none":
-        args.extend(["--reasoning", "off"])
+        args.extend(["--reasoning", "off", "--reasoning-budget", "0"])
 
     args.extend(["--host", host, "--port", str(port)])
     if cfg.llama.extra_args:
