@@ -175,14 +175,40 @@ class GpuIcdAndHybridTests(unittest.TestCase):
         anv = r.VulkanICD(Path("/usr/share/vulkan/icd.d/intel_icd.x86_64.json"), "libvulkan_intel.so", "1.4.0", "intel", False)
         nv_inactive = r.VulkanICD(Path("/usr/share/vulkan/icd.d/nvidia_icd.json_inactive"), "libGLX_nvidia.so.0", "1.4.0", "nvidia", False)
         nv_egl_inactive = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json_inactive")
+        intel_inactive = r.VulkanICD(Path("/usr/share/vulkan/icd.d/intel_icd.json_inactive"), "libvulkan_intel.so", "1.4.0", "intel", False)
 
+        # A. Inactive NVIDIA Vulkan + EGL manifests -> user-cached NVIDIA Vulkan + EGL for both discrete and auto
         with patch.object(r, "gpus", return_value=(self.intel, self.nvidia)), \
              patch.object(r, "vulkan_icds", return_value=(anv,)), \
              patch.object(r, "inactive_vulkan_icds", return_value=(nv_inactive,)), \
              patch.object(r, "find_nvidia_egl_manifest", return_value=None), \
              patch.object(r, "inactive_egl_vendors", return_value=(nv_egl_inactive,)), \
+             patch.object(r, "resolve_gpu_vulkan_info", return_value=("NVIDIA GeForce RTX 3050 Ti", "aabbcc")):
+            for mode in ("discrete", "auto"):
+                with self.subTest(mode=mode):
+                    prof_nv = self.mgr.load(
+                        "game",
+                        overrides={"runtime": {"type": "wine", "wine": {"dxvk": True}}, "graphics": {"gpu": mode}},
+                        use_cache=False,
+                    )
+                    b_nv = r.EnvironmentBuilder(prof_nv, r.resolve_paths(prof_nv), dry_run=True)
+                    b_nv.stage_gpu(under_gamescope=False)
+                    self.assertIs(b_nv.gpu, self.nvidia)
+                    self.assertTrue(b_nv.needs_nvidia_vk_cache)
+                    self.assertTrue(b_nv.needs_nvidia_egl_cache)
+                    self.assertEqual(b_nv.env["VK_DRIVER_FILES"], str(r.cached_nvidia_vulkan_manifest()))
+                    self.assertEqual(b_nv.env["__EGL_VENDOR_LIBRARY_FILENAMES"], str(r.cached_nvidia_egl_manifest()))
+                    self.assertEqual(b_nv.env["DXVK_FILTER_DEVICE_NAME"], "NVIDIA GeForce RTX 3050 Ti")
+
+        # B. Truly unrecoverable inactive/missing ICD -> discrete+DXVK raises ConfigError, auto falls back
+        with patch.object(r, "gpus", return_value=(self.intel, self.nvidia)), \
+             patch.object(r, "vulkan_icds", return_value=(anv,)), \
+             patch.object(r, "inactive_vulkan_icds", return_value=(nv_inactive,)), \
+             patch.object(r, "nvidia_vulkan_library_present", return_value=False), \
+             patch.object(r, "find_nvidia_egl_manifest", return_value=None), \
+             patch.object(r, "inactive_egl_vendors", return_value=()), \
+             patch.object(r, "nvidia_egl_library_present", return_value=False), \
              patch.object(r, "resolve_gpu_vulkan_info", return_value=("Intel(R) Iris(R) Xe", "112233")):
-            # 1. Explicit discrete + DXVK must raise ConfigError mentioning inactive manifest
             prof_dxvk = self.mgr.load(
                 "game",
                 overrides={"runtime": {"type": "wine", "wine": {"dxvk": True}}, "graphics": {"gpu": "discrete"}},
@@ -193,7 +219,6 @@ class GpuIcdAndHybridTests(unittest.TestCase):
                 b1.stage_gpu(under_gamescope=False)
             self.assertIn("nvidia_icd.json_inactive", str(ctx.exception))
 
-            # 2. Auto + DXVK falls back cleanly to Intel and propagates to gamescope + ConfigPatcher
             prof_auto = self.mgr.load(
                 "game",
                 overrides={"runtime": {"type": "wine", "wine": {"dxvk": True}}, "graphics": {"gpu": "auto"}},
@@ -207,7 +232,26 @@ class GpuIcdAndHybridTests(unittest.TestCase):
             gs_argv = r.PipelineBuilder(prof_auto, paths_auto, []).gamescope_argv(selected_gpu=b2.gpu)
             self.assertEqual(gs_argv[gs_argv.index("--prefer-vk-device") + 1], self.intel.vk_device_select)
 
-            # 3. Explicit discrete + WineD3D succeeds, sets PRIME + GLX + cached EGL, omits MaxFramesAllowed
+        # C. Non-NVIDIA GPU with inactive ICD cannot be recovered via NVIDIA cache
+        with patch.object(r, "gpus", return_value=(self.intel, self.nvidia)), \
+             patch.object(r, "vulkan_icds", return_value=()), \
+             patch.object(r, "inactive_vulkan_icds", return_value=(intel_inactive,)):
+            prof_intel = self.mgr.load(
+                "game",
+                overrides={"runtime": {"type": "wine", "wine": {"dxvk": True}}, "graphics": {"gpu": "integrated"}},
+                use_cache=False,
+            )
+            b_intel = r.EnvironmentBuilder(prof_intel, r.resolve_paths(prof_intel), dry_run=True)
+            with self.assertRaises(r.ConfigError) as ctx_intel:
+                b_intel.stage_gpu(under_gamescope=False)
+            self.assertIn("intel_icd.json_inactive", str(ctx_intel.exception))
+
+        # D. Explicit discrete + WineD3D succeeds, sets PRIME + GLX + cached EGL, omits MaxFramesAllowed
+        with patch.object(r, "gpus", return_value=(self.intel, self.nvidia)), \
+             patch.object(r, "vulkan_icds", return_value=(anv,)), \
+             patch.object(r, "inactive_vulkan_icds", return_value=(nv_inactive,)), \
+             patch.object(r, "find_nvidia_egl_manifest", return_value=None), \
+             patch.object(r, "inactive_egl_vendors", return_value=(nv_egl_inactive,)):
             prof_gl = self.mgr.load(
                 "game",
                 overrides={
@@ -226,11 +270,38 @@ class GpuIcdAndHybridTests(unittest.TestCase):
             self.assertEqual(env3["__NV_PRIME_RENDER_OFFLOAD"], "1")
             self.assertEqual(env3["__GLX_VENDOR_LIBRARY_NAME"], "nvidia")
             self.assertTrue(b3.needs_nvidia_egl_cache)
+            self.assertFalse(b3.needs_nvidia_vk_cache)
             self.assertEqual(env3["__EGL_VENDOR_LIBRARY_FILENAMES"], str(r.cached_nvidia_egl_manifest()))
             self.assertNotIn("__GL_MaxFramesAllowed", env3)
             self.assertNotIn("VK_DRIVER_FILES", env3)
             self.assertEqual(env3["MANGOHUD"], "1")
             self.assertEqual(env3["MANGOHUD_CONFIG"], "fps_limit=60,no_display")
+
+    def test_ensure_nvidia_vulkan_manifest_copies_inactive_and_synthesizes_fallback(self):
+        fake_cache = self.root / "vk_cache"
+        inactive_path = self.root / "nvidia_icd.json_inactive"
+        inactive_path.write_text(
+            '{\n    "file_format_version": "1.0.1",\n    "ICD": {"library_path": "libGLX_nvidia.so.0", "api_version": "1.4.357"}\n}\n',
+            encoding="utf-8",
+        )
+        nv_inactive = r.VulkanICD(inactive_path, "libGLX_nvidia.so.0", "1.4.357", "nvidia", False)
+        with patch.object(r, "CACHE_DIR", fake_cache), \
+             patch.object(r, "vulkan_icds", return_value=()), \
+             patch.object(r, "inactive_vulkan_icds", return_value=(nv_inactive,)):
+            out = r.ensure_nvidia_vulkan_manifest()
+            self.assertEqual(out, fake_cache / "vulkan" / "nvidia_icd.json")
+            doc = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(doc["ICD"]["library_path"], "libGLX_nvidia.so.0")
+
+        fake_cache_2 = self.root / "vk_cache2"
+        with patch.object(r, "CACHE_DIR", fake_cache_2), \
+             patch.object(r, "vulkan_icds", return_value=()), \
+             patch.object(r, "inactive_vulkan_icds", return_value=()), \
+             patch.object(r, "nvidia_vulkan_library_present", return_value=True):
+            out2 = r.ensure_nvidia_vulkan_manifest()
+            self.assertEqual(out2, fake_cache_2 / "vulkan" / "nvidia_icd.json")
+            doc2 = json.loads(out2.read_text(encoding="utf-8"))
+            self.assertEqual(doc2["ICD"]["library_path"], "libGLX_nvidia.so.0")
 
 
     def test_ensure_nvidia_egl_manifest_copies_inactive_and_synthesizes_fallback(self):

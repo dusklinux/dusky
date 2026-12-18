@@ -1317,12 +1317,26 @@ def find_nvidia_egl_manifest() -> Path | None:
     return None
 
 
-def nvidia_egl_library_present() -> bool:
-    """True if `libEGL_nvidia.so.0` is installed on the system."""
+def _nvidia_manifest_content(inactive: Path | None, fallback_doc: Mapping[str, Any]) -> str:
+    if inactive is not None:
+        with suppress(OSError, ValueError):
+            raw = inactive.read_text(encoding="utf-8")
+            doc = json.loads(raw)
+            if isinstance(doc, dict) and isinstance(doc.get("ICD"), dict) and doc["ICD"].get("library_path"):
+                return raw if raw.endswith("\n") else raw + "\n"
+    return json.dumps(dict(fallback_doc), indent=4) + "\n"
+
+
+def _nvidia_lib_present(soname: str) -> bool:
     for libdir in ("/usr/lib", "/usr/lib64", "/usr/lib/x86_64-linux-gnu"):
-        if (Path(libdir) / "libEGL_nvidia.so.0").is_file():
+        if (Path(libdir) / soname).is_file():
             return True
     return False
+
+
+def nvidia_egl_library_present() -> bool:
+    """True if `libEGL_nvidia.so.0` is installed on the system."""
+    return _nvidia_lib_present("libEGL_nvidia.so.0")
 
 
 def cached_nvidia_egl_manifest() -> Path:
@@ -1337,22 +1351,46 @@ def ensure_nvidia_egl_manifest() -> Path | None:
     inactive = next((p for p in inactive_egl_vendors() if "nvidia" in p.name.lower()), None)
     if inactive is None and not nvidia_egl_library_present():
         return None
-    content = ""
-    if inactive is not None:
-        with suppress(OSError, ValueError):
-            raw = inactive.read_text(encoding="utf-8")
-            doc = json.loads(raw)
-            if isinstance(doc, dict) and isinstance(doc.get("ICD"), dict) and doc["ICD"].get("library_path"):
-                content = raw if raw.endswith("\n") else raw + "\n"
-    if not content:
-        content = json.dumps(
-            {
-                "file_format_version": "1.0.0",
-                "ICD": {"library_path": "libEGL_nvidia.so.0"},
-            },
-            indent=4,
-        ) + "\n"
+    content = _nvidia_manifest_content(
+        inactive,
+        {"file_format_version": "1.0.0", "ICD": {"library_path": "libEGL_nvidia.so.0"}},
+    )
     target = cached_nvidia_egl_manifest()
+    _atomic_write_cache(target, content)
+    return target
+
+
+def nvidia_vulkan_library_present() -> bool:
+    """True if `libGLX_nvidia.so.0` is installed on the system."""
+    return _nvidia_lib_present("libGLX_nvidia.so.0")
+
+
+def cached_nvidia_vulkan_manifest() -> Path:
+    return CACHE_DIR / "vulkan" / "nvidia_icd.json"
+
+
+def _nvidia_vulkan_manifest_content() -> str | None:
+    inactive = next((i.manifest for i in inactive_vulkan_icds() if i.vendor == "nvidia"), None)
+    if inactive is None and not nvidia_vulkan_library_present():
+        return None
+    return _nvidia_manifest_content(
+        inactive,
+        {
+            "file_format_version": "1.0.1",
+            "ICD": {"library_path": "libGLX_nvidia.so.0", "api_version": "1.4.357"},
+        },
+    )
+
+
+def ensure_nvidia_vulkan_manifest() -> Path | None:
+    """Return an active NVIDIA Vulkan ICD manifest, materializing a user-cached copy if disabled."""
+    active = next((i.manifest for i in vulkan_icds() if i.vendor == "nvidia"), None)
+    if active is not None:
+        return active
+    content = _nvidia_vulkan_manifest_content()
+    if content is None:
+        return None
+    target = cached_nvidia_vulkan_manifest()
     _atomic_write_cache(target, content)
     return target
 
@@ -1707,6 +1745,55 @@ def _log_vulkan_loader_errors(stderr_text: str) -> None:
             Log.debug(f"vulkaninfo: {line}")
 
 
+def _isolated_vulkan_probe_env(
+    gpu: Gpu,
+    icds: str,
+    stack: ExitStack,
+) -> tuple[dict[str, str], str, bool]:
+    """Prepare an isolated env and VK_DRIVER_FILES string for probing `gpu` with vulkaninfo."""
+    env = dict(os.environ)
+    used_cached_nv = False
+    if gpu.is_nvidia:
+        nv_egl = find_nvidia_egl_manifest()
+        if nv_egl is not None:
+            env["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(nv_egl)
+        elif cached_nvidia_egl_manifest().is_file():
+            env["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(cached_nvidia_egl_manifest())
+        elif any("nvidia" in p.name.lower() for p in inactive_egl_vendors()) or nvidia_egl_library_present():
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mr-vk-")))
+            tmp_egl = tmp_dir / "10_nvidia.json"
+            inactive_egl = next((p for p in inactive_egl_vendors() if "nvidia" in p.name.lower()), None)
+            tmp_egl.write_text(
+                _nvidia_manifest_content(
+                    inactive_egl,
+                    {"file_format_version": "1.0.0", "ICD": {"library_path": "libEGL_nvidia.so.0"}},
+                ),
+                encoding="utf-8",
+            )
+            env["__EGL_VENDOR_LIBRARY_FILENAMES"] = str(tmp_egl)
+        if not icds and gpu.driver in ("nvidia", "nvidia-drm", "nvidia_drm"):
+            if cached_nvidia_vulkan_manifest().is_file():
+                icds = str(cached_nvidia_vulkan_manifest())
+                used_cached_nv = True
+            elif (vk_content := _nvidia_vulkan_manifest_content()) is not None:
+                tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="mr-vk-")))
+                tmp_vk = tmp_dir / "nvidia_icd.json"
+                tmp_vk.write_text(vk_content, encoding="utf-8")
+                icds = str(tmp_vk)
+                used_cached_nv = True
+    else:
+        env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
+        env["DISABLE_LAYER_NV_PRESENT_1"] = "1"
+        env["__NV_PRIME_RENDER_OFFLOAD"] = "0"
+        for cand in ("/usr/share/glvnd/egl_vendor.d/50_mesa.json", "/etc/glvnd/egl_vendor.d/50_mesa.json"):
+            if os.path.isfile(cand):
+                env["__EGL_VENDOR_LIBRARY_FILENAMES"] = cand
+                break
+    if icds:
+        env["VK_DRIVER_FILES"] = icds
+    return env, icds, used_cached_nv
+
+
 def resolve_gpu_vulkan_info(gpu: Gpu) -> tuple[str, str]:
     """Resolve Vulkan device name and UUID for a concrete GPU without waking suspended devices.
 
@@ -1722,23 +1809,11 @@ def resolve_gpu_vulkan_info(gpu: Gpu) -> tuple[str, str]:
     if not have("vulkaninfo"):
         return ("", "")
 
-    # Restrict loader strictly to this GPU's ICD manifests
-    icds = gpu.icd_files()
-    if not icds:
-        return ("", "")
-
-    env = dict(os.environ)
-    env["VK_DRIVER_FILES"] = icds
-    if gpu.vendor != "nvidia":
-        env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
-        env["DISABLE_LAYER_NV_PRESENT_1"] = "1"
-        env["__NV_PRIME_RENDER_OFFLOAD"] = "0"
-        for cand in ("/usr/share/glvnd/egl_vendor.d/50_mesa.json", "/etc/glvnd/egl_vendor.d/50_mesa.json"):
-            if os.path.isfile(cand):
-                env["__EGL_VENDOR_LIBRARY_FILENAMES"] = cand
-                break
-
-    res = run_cmd(["vulkaninfo", "--summary"], env=env, timeout=4.0)
+    with ExitStack() as stack:
+        env, icds, _ = _isolated_vulkan_probe_env(gpu, gpu.icd_files(), stack)
+        if not icds:
+            return ("", "")
+        res = run_cmd(["vulkaninfo", "--summary"], env=env, timeout=4.0)
     if res.err:
         _log_vulkan_loader_errors(res.err)
     if not res.ok:
@@ -4260,6 +4335,8 @@ class EnvironmentBuilder:
         self.cache_dirs: list[Path] = []
         self.needs_nvidia_egl_cache: bool = False
         self.nvidia_egl_manifest: Path | None = None
+        self.needs_nvidia_vk_cache: bool = False
+        self.nvidia_vk_manifest: Path | None = None
         self.steam_client_dir: Path | None = None
         self.resolved_dpi: int = 0
         self.want_dxvk: bool = False
@@ -4471,37 +4548,66 @@ class EnvironmentBuilder:
 
         icd_override = str(gfx.get("vulkan_icd", "auto") or "auto").strip().lower()
         icds = self._resolve_icds(gpu, icd_override)
+        using_cached_nv_vk = False
+
+        def _can_cache_nvidia_vk(dev: Gpu) -> bool:
+            if not dev.is_nvidia or dev.driver not in ("nvidia", "nvidia-drm", "nvidia_drm"):
+                return False
+            if icd_override not in ("auto", "nvidia"):
+                return False
+            has_vk_src = (
+                any(i.vendor == "nvidia" for i in inactive_vulkan_icds())
+                or nvidia_vulkan_library_present()
+            )
+            has_egl_src = (
+                find_nvidia_egl_manifest() is not None
+                or any("nvidia" in p.name.lower() for p in inactive_egl_vendors())
+                or nvidia_egl_library_present()
+            )
+            return has_vk_src and has_egl_src
 
         if needs_vulkan and not icds:
-            inactive = [i for i in inactive_vulkan_icds() if i.vendor == gpu.vendor]
-            hint = (
-                f" (disabled manifest: {', '.join(str(i.manifest) for i in inactive)})"
-                if inactive else ""
-            )
-            if mode == "auto" and icd_override == "auto":
-                fallback = next((d for d in devs if d is not gpu and d.icds(prefer_modern=True)), None)
-                if fallback is not None:
-                    Log.warn(
-                        f"GPU {gpu.describe()} has no active Vulkan ICD{hint}; "
-                        f"falling back to {fallback.describe()}"
+            if _can_cache_nvidia_vk(gpu):
+                using_cached_nv_vk = True
+                self.needs_nvidia_vk_cache = True
+                self.nvidia_vk_manifest = cached_nvidia_vulkan_manifest()
+            else:
+                inactive = [i for i in inactive_vulkan_icds() if i.vendor == gpu.vendor]
+                hint = (
+                    f" (disabled manifest: {', '.join(str(i.manifest) for i in inactive)})"
+                    if inactive else ""
+                )
+                if mode == "auto" and icd_override == "auto" and not under_gamescope:
+                    fallback = next(
+                        (d for d in devs if d is not gpu and (d.icds(prefer_modern=True) or _can_cache_nvidia_vk(d))),
+                        None,
                     )
-                    gpu = fallback
-                    icds = gpu.icds(prefer_modern=True)
+                    if fallback is not None:
+                        Log.warn(
+                            f"GPU {gpu.describe()} has no active Vulkan ICD{hint}; "
+                            f"falling back to {fallback.describe()}"
+                        )
+                        gpu = fallback
+                        icds = gpu.icds(prefer_modern=True)
+                        if not icds and _can_cache_nvidia_vk(gpu):
+                            using_cached_nv_vk = True
+                            self.needs_nvidia_vk_cache = True
+                            self.nvidia_vk_manifest = cached_nvidia_vulkan_manifest()
+                    else:
+                        Log.warn(
+                            f"no Vulkan ICD manifest matched vendor {gpu.vendor!r}{hint} -- "
+                            "leaving loader discovery untouched"
+                        )
+                elif is_wine_rt:
+                    raise ConfigError(
+                        f"[{self.p.pid}] selected GPU {gpu.describe()} has no active Vulkan ICD{hint}; "
+                        "restore its Vulkan ICD, choose another --gpu, or set dxvk=false and vkd3d=false for WineD3D"
+                    )
                 else:
                     Log.warn(
-                        f"no Vulkan ICD manifest matched vendor {gpu.vendor!r}{hint} -- "
-                        "leaving loader discovery untouched"
+                        f"no Vulkan ICD manifest matched vendor {gpu.vendor!r} "
+                        f"(override={icd_override!r}){hint} -- leaving loader discovery untouched"
                     )
-            elif is_wine_rt:
-                raise ConfigError(
-                    f"[{self.p.pid}] selected GPU {gpu.describe()} has no active Vulkan ICD{hint}; "
-                    "restore its Vulkan ICD, choose another --gpu, or set dxvk=false and vkd3d=false for WineD3D"
-                )
-            else:
-                Log.warn(
-                    f"no Vulkan ICD manifest matched vendor {gpu.vendor!r} "
-                    f"(override={icd_override!r}){hint} -- leaving loader discovery untouched"
-                )
 
         self.gpu = gpu
         hybrid = len(devs) > 1
@@ -4519,10 +4625,15 @@ class EnvironmentBuilder:
             if icds:
                 self._set("VK_DRIVER_FILES", ":".join(str(i.manifest) for i in icds))
                 self.notes["vulkan"] = ", ".join(sorted({i.library for i in icds}))
+            elif using_cached_nv_vk and self.nvidia_vk_manifest is not None:
+                self._set("VK_DRIVER_FILES", str(self.nvidia_vk_manifest))
+                inactive_nv = [i.library for i in inactive_vulkan_icds() if i.vendor == "nvidia"]
+                lib_label = ", ".join(sorted(set(inactive_nv))) if inactive_nv else "libGLX_nvidia.so.0"
+                self.notes["vulkan"] = f"{lib_label} (user-cached)"
             if hybrid:
                 self._set("MESA_VK_DEVICE_SELECT", gpu.vk_device_select)
                 self._set("MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE", "1")
-                if icds:
+                if icds or using_cached_nv_vk:
                     vk_name = gpu.vulkan_name
                     vk_uuid = gpu.device_uuid
                     if not vk_name or not vk_uuid:
@@ -4559,11 +4670,15 @@ class EnvironmentBuilder:
                     self._set("__NV_PRIME_RENDER_OFFLOAD", "1")
                     self._set("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
                     self._set("__VK_LAYER_NV_optimus", "NVIDIA_only")
-                    nv_egl = find_nvidia_egl_manifest()
-                    if nv_egl is not None:
+                nv_egl = find_nvidia_egl_manifest()
+                if nv_egl is not None:
+                    if hybrid:
                         self.nvidia_egl_manifest = nv_egl
                         self._set("__EGL_VENDOR_LIBRARY_FILENAMES", str(nv_egl))
-                    elif any("nvidia" in p.name.lower() for p in inactive_egl_vendors()) or nvidia_egl_library_present():
+                elif any("nvidia" in p.name.lower() for p in inactive_egl_vendors()) or nvidia_egl_library_present():
+                    # libGLX_nvidia Vulkan ICD also requires an active GLVND EGL
+                    # vendor manifest during loader negotiation even on single-GPU.
+                    if hybrid or using_cached_nv_vk:
                         self.needs_nvidia_egl_cache = True
                         self.nvidia_egl_manifest = cached_nvidia_egl_manifest()
                         self._set("__EGL_VENDOR_LIBRARY_FILENAMES", str(self.nvidia_egl_manifest))
@@ -5543,6 +5658,7 @@ class PipelineBuilder:
         under_gamescope: bool = False,
         shim_path: Path | None = None,
         nvidia_egl_manifest: Path | None = None,
+        nvidia_vk_manifest: Path | None = None,
     ) -> list[str]:
         sb = self.p.sect("sandbox")
         argv: list[str] = [
@@ -5605,10 +5721,11 @@ class PipelineBuilder:
             add_bind(CACHE_DIR / "shaders" / self.p.pid, ensure_dir=True)
         if shim_path is not None:
             add_bind(shim_path, "--ro-bind-try", allow_missing=True)
-        if nvidia_egl_manifest is not None:
-            with suppress(ValueError):
-                if nvidia_egl_manifest.is_relative_to(CACHE_DIR):
-                    add_bind(nvidia_egl_manifest.parent, "--ro-bind-try", allow_missing=True)
+        for manifest_path in (nvidia_egl_manifest, nvidia_vk_manifest):
+            if manifest_path is not None:
+                with suppress(ValueError):
+                    if manifest_path.is_relative_to(CACHE_DIR):
+                        add_bind(manifest_path.parent, "--ro-bind-try", allow_missing=True)
 
         if bool(sb.get("bind_gpu", True)):
             argv += ["--dev-bind-try", "/dev/dri", "/dev/dri"]
@@ -5737,6 +5854,7 @@ class PipelineBuilder:
         proton_build: ProtonBuild | None = None,
         use_umu: bool = False,
         nvidia_egl_manifest: Path | None = None,
+        nvidia_vk_manifest: Path | None = None,
         selected_gpu: Gpu | None = None,
     ) -> tuple[list[str], Path]:
         exe = self.resolve_executable()
@@ -5824,6 +5942,7 @@ class PipelineBuilder:
                         under_gamescope=under_gamescope,
                         shim_path=shim_path,
                         nvidia_egl_manifest=nvidia_egl_manifest,
+                        nvidia_vk_manifest=nvidia_vk_manifest,
                     ),
                     *pipeline,
                 ]
@@ -6273,6 +6392,13 @@ class GameSession:
             else:
                 env.pop("__EGL_VENDOR_LIBRARY_FILENAMES", None)
 
+        if envb.needs_nvidia_vk_cache:
+            vk_manifest = ensure_nvidia_vulkan_manifest()
+            if vk_manifest is not None:
+                env["VK_DRIVER_FILES"] = str(vk_manifest)
+            else:
+                env.pop("VK_DRIVER_FILES", None)
+
         if envb.shim_needed:
             compiled = ensure_runner_shim()
             if compiled is None or not compiled.is_file():
@@ -6371,6 +6497,7 @@ class GameSession:
                     proton_build=envb.proton_build,
                     use_umu=envb.use_umu,
                     nvidia_egl_manifest=envb.nvidia_egl_manifest,
+                    nvidia_vk_manifest=envb.nvidia_vk_manifest,
                     selected_gpu=envb.gpu,
                 )
             except ConfigError as exc:
@@ -6611,20 +6738,16 @@ TUNABLES: Final = (
 
 def _probe_gpu_vulkan_health(gpu: Gpu) -> tuple[Health, str]:
     """Run an isolated `vulkaninfo --summary` probe for `doctor` diagnostics."""
-    icds = gpu.icds(prefer_modern=True)
-    if not icds:
-        return Health.WARN, "no active Vulkan ICD"
-    if not have("vulkaninfo"):
-        return Health.INFO, "vulkaninfo not installed"
-    env = dict(os.environ)
-    env["VK_DRIVER_FILES"] = ":".join(str(i.manifest) for i in icds)
-    if not gpu.is_nvidia:
-        env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
-        env["DISABLE_LAYER_NV_PRESENT_1"] = "1"
-        env["__NV_PRIME_RENDER_OFFLOAD"] = "0"
-    res = run_cmd(["vulkaninfo", "--summary"], env=env, timeout=4.0)
+    icds = ":".join(str(i.manifest) for i in gpu.icds(prefer_modern=True))
+    with ExitStack() as stack:
+        env, effective_icds, used_cached_nv = _isolated_vulkan_probe_env(gpu, icds, stack)
+        if not effective_icds:
+            return Health.WARN, "no active Vulkan ICD"
+        if not have("vulkaninfo"):
+            return Health.INFO, "vulkaninfo not installed"
+        res = run_cmd(["vulkaninfo", "--summary"], env=env, timeout=4.0)
     if res.ok and (f"0x{gpu.device_id:04x}" in res.out.lower() or "deviceName" in res.out):
-        return Health.OK, "loader negotiation ok"
+        return Health.OK, "loader negotiation ok (user-cached)" if used_cached_nv else "loader negotiation ok"
     err_lines = [ln.strip() for ln in res.err.splitlines() if "ERROR" in ln]
     detail = err_lines[0] if err_lines else res.message
     return Health.WARN, f"vulkaninfo failed: {detail[:180]}"
@@ -6716,11 +6839,22 @@ def collect_checks() -> list[Check]:
             detail += f" | {vk_msg}"
         else:
             inactive = [i for i in inactive_vulkan_icds() if i.vendor == g.vendor]
-            state = Health.WARN
-            if inactive:
-                detail += " | inactive ICD: " + ", ".join(str(i.manifest) for i in inactive)
+            if g.is_nvidia and g.driver in ("nvidia", "nvidia-drm", "nvidia_drm") and (
+                inactive or nvidia_vulkan_library_present()
+            ):
+                vk_state, vk_msg = _probe_gpu_vulkan_health(g)
+                state = Health.OK if vk_state is Health.OK else Health.WARN
+                src_note = (
+                    "inactive ICD: " + ", ".join(str(i.manifest) for i in inactive)
+                    if inactive else "ICD: libGLX_nvidia.so.0"
+                )
+                detail += f" | {src_note} | {vk_msg}"
             else:
-                detail += " | no Vulkan ICD matched"
+                state = Health.WARN
+                if inactive:
+                    detail += " | inactive ICD: " + ", ".join(str(i.manifest) for i in inactive)
+                else:
+                    detail += " | no Vulkan ICD matched"
         add(Check("gpu", f"{g.vendor_name} {g.card}", state, detail))
     if len([g for g in devs if not g.is_software]) > 1:
         chosen = select_gpu("discrete")
@@ -6760,9 +6894,17 @@ def collect_checks() -> list[Check]:
                   f"{icd.library} api={icd.api_version} vendor={icd.vendor}"
                   + (" [32-bit]" if icd.is_32bit else "")))
     for icd in inactive_vulkan_icds():
-        add(Check("vulkan", icd.manifest.name, Health.WARN,
-                  f"disabled manifest ({icd.library}, vendor={icd.vendor}) -- "
-                  "rename back to .json to re-enable Vulkan on this GPU"))
+        if icd.vendor == "nvidia":
+            msg = (
+                f"disabled manifest ({icd.library}, vendor={icd.vendor}) -- "
+                "runner will use a user-cached copy for NVIDIA offload"
+            )
+        else:
+            msg = (
+                f"disabled manifest ({icd.library}, vendor={icd.vendor}) -- "
+                "rename back to .json to re-enable Vulkan on this GPU"
+            )
+        add(Check("vulkan", icd.manifest.name, Health.WARN, msg))
     for egl_path in inactive_egl_vendors():
         add(Check("egl", egl_path.name, Health.WARN,
                   f"disabled GLVND EGL vendor manifest ({egl_path}) -- "
@@ -8090,6 +8232,7 @@ def cmd_env(mgr: ProfileManager, ns: argparse.Namespace) -> int:
             proton_build=builder.proton_build,
             use_umu=builder.use_umu,
             nvidia_egl_manifest=builder.nvidia_egl_manifest,
+            nvidia_vk_manifest=builder.nvidia_vk_manifest,
             selected_gpu=builder.gpu,
         )
     if ns.as_json:
