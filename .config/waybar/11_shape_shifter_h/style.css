@@ -104,8 +104,8 @@ window#waybar > box {
 #custom-updates-trigger, #custom-updates, #custom-mpris-trigger,
 #network, #custom-net-speed, #bluetooth, #pulseaudio.output,
 #backlight, #cpu, #memory, #battery {
-  padding: 0px 10px;
-  margin: 3px 2px;
+  padding: 0px 10px 0px 8px;
+  margin: 4px 1px;
   border-radius: 100px;
   background-color: @glass_module;
   border: 1px solid alpha(@outline_variant, 0.25);
