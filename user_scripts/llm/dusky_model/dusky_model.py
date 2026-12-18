@@ -991,20 +991,39 @@ def main(argv: list[str] | None = None) -> int:
         return _print_result(resp, as_json=as_json)
 
     if cmd in {"ptt-start", "ptt-toggle"}:
+        def _notify_if_hotkey_error(result: dict[str, Any]) -> None:
+            if result.get("ok") or as_json or sys.stdout.isatty():
+                return
+            notify_bin = shutil.which("notify-send")
+            if not notify_bin:
+                return
+            msg = str(result.get("error") or "Push-to-Talk failed")
+            try:
+                subprocess.run(
+                    [notify_bin, "-u", "normal", "-a", "dusky_model", "Dusky Model PTT", msg],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+
         if not running:
             cfg = load_config(cfg_file)
             if cfg.audio.listen_mode != "ptt":
-                return _print_result(
-                    {
-                        "ok": False,
-                        "error": "listen_mode is 'vad'; switch with: dusky_model mode ptt",
-                        "state": "idle",
-                    },
-                    as_json=as_json,
-                )
+                err_resp = {
+                    "ok": False,
+                    "error": "listen_mode is 'vad'; switch with: dusky_model mode ptt",
+                    "state": "idle",
+                }
+                _notify_if_hotkey_error(err_resp)
+                return _print_result(err_resp, as_json=as_json)
         rpc_cmd = "ptt_start" if cmd == "ptt-start" else "ptt_toggle"
         resp = send_rpc({"cmd": rpc_cmd}, cfg_file=cfg_file, wake=True)
         _warn_if_config_mismatch(resp, cfg_file, explicit_config=explicit_config)
+        _notify_if_hotkey_error(resp)
         return _print_result(resp, as_json=as_json)
 
     if cmd == "stop":
