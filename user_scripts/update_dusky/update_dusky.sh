@@ -270,7 +270,7 @@ declare -ra UPDATE_SEQUENCE=(
 #    "S | 380_nvidia_open_source.sh"
     "U | 383_configure_hyprland_gpu.py --auto"
 #    "S | 385_waydroid_setup.sh"
-    "U | 390_clipboard_persistance.py --ram --quiet"
+    "U | 390_clipboard_persistance.py --ram --if-unset --quiet"
 #    "S | 395_intel_media_sdk_check.sh"
 #    "U | 405_spicetify_matugen_setup.sh"
 #    "U | 410_waybar_swap_config.py --state"

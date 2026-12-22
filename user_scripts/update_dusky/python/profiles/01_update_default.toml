@@ -153,7 +153,7 @@ tasks = [
     "U | once | 383_configure_hyprland_gpu.py --auto",
     # "S | 385_waydroid_setup.sh",
     "U | once:forever | clipboard_upgrade.py",
-    "U | once | 390_clipboard_persistance.py --ram --quiet",
+    "U | once | 390_clipboard_persistance.py --ram --if-unset --quiet",
     # "S | once | 395_intel_media_sdk_check.sh",
     # "U | 405_spicetify_matugen_setup.sh",
     # "U | 410_waybar_swap_config.py --state",
