@@ -7,6 +7,8 @@ shopt -s inherit_errexit
 # ==============================================================================
 
 readonly DELIM=':::'
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+readonly SCRIPT_DIR
 
 readonly -a MENU_COMMAND=(
     rofi
@@ -218,7 +220,7 @@ get_binds() {
 build_rows() {
     local cache=$1
     local delim=$2
-    local categorizer="${HOME}/user_scripts/hypr/input/rofi_keybinds/categorize_binds.py"
+    local categorizer="${SCRIPT_DIR}/categorize_binds.py"
 
     get_binds "$delim" | "$categorizer" "$cache" "$delim"
 }
@@ -251,8 +253,10 @@ main() {
 
     mapfile -t records <<< "$data"
 
-    local script_path="${HOME}/user_scripts/hypr/input/keybinds_cheatsheet.py"
-    local cheatsheet_cmd="kitty --class DuskyKeybindsCheatsheet --title \"Dusky Keybinds Cheatsheet\" -e python3 ${script_path}"
+    local script_path="${SCRIPT_DIR}/../keybinds_cheatsheet.py"
+    local cheatsheet_cmd
+    printf -v cheatsheet_cmd 'kitty --class DuskyKeybindsCheatsheet --title %q -e python3 %q' \
+        "Dusky Keybinds Cheatsheet" "$script_path"
     local cheatsheet_row="󰌌  <span background=\"#fab387\" foreground=\"#11111b\" weight=\"bold\"> CHEATSHEET </span> <span weight=\"bold\">Dusky Keybinds Cheatsheet</span>${DELIM}exec${DELIM}${cheatsheet_cmd}"
     records=("$cheatsheet_row" "${records[@]}")
 
@@ -277,14 +281,25 @@ main() {
     argument=${fields[2]:-}
     local description=${fields[3]:-}
 
-    local dispatch_helper="${HOME}/user_scripts/hypr/input/rofi_keybinds/dispatch_hypr_bind.lua"
+    local dispatch_helper="${SCRIPT_DIR}/dispatch_hypr_bind.lua"
 
     if [[ $dispatcher == "header" ]]; then
         exit 0
     elif [[ $dispatcher == "exec" || $dispatcher == "exec_cmd" ]]; then
         eval "$argument" >/dev/null 2>&1 &
     elif [[ -x $dispatch_helper ]]; then
-        "$dispatch_helper" "$description" "$dispatcher" "$argument" || die "Failed to dispatch keybinding: ${description:-$dispatcher}"
+        local dispatch_err=''
+        local dispatch_rc=0
+        dispatch_err=$("$dispatch_helper" "$description" "$dispatcher" "$argument" 2>&1 >/dev/null) || dispatch_rc=$?
+        if [[ -n $dispatch_err ]]; then
+            printf '%s\n' "$dispatch_err" >&2
+        fi
+        if (( dispatch_rc != 0 )); then
+            local err_summary=${dispatch_err%%$'\n'*}
+            local die_msg="Failed to dispatch keybinding: ${description:-$dispatcher}"
+            [[ -n $err_summary ]] && die_msg+=$'\n'"${err_summary}"
+            die "$die_msg"
+        fi
     elif [[ -n $argument ]]; then
         hyprctl dispatch "$dispatcher" "$argument" || die "Failed to dispatch: $dispatcher $argument"
     else
