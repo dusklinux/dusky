@@ -346,9 +346,12 @@ def main():
     group.add_argument("--disk", action="store_true")
     group.add_argument("--status", action="store_true", help="print active storage mode (ram or disk) without modifying state")
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--if-unset", action="store_true", help="keep the saved storage mode; switch only if none has been saved")
     parser.add_argument("--migrate", action="store_true", help="copy the other history only if the destination does not exist")
     args = parser.parse_args()
     QUIET = args.quiet
+    if args.if_unset and not (args.ram or args.disk):
+        parser.error("--if-unset requires --ram or --disk")
     if args.status:
         if args.migrate:
             parser.error("--status cannot be combined with --migrate")
@@ -373,6 +376,9 @@ def main():
             parser.error("Select 1 or 2")
         mode = "disk" if choice == "2" else "ram"
     try:
+        if args.if_unset and (regular_file(db_env_file()) or regular_file(state_file())):
+            say("Clipboard storage already configured; keeping saved mode")
+            return 0
         switch(mode, args.migrate)
     except (OSError, ValueError, SwitchError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
