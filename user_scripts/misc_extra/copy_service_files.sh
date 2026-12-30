@@ -38,7 +38,7 @@ readonly SERVICES_CONFIG=(
 
     # dusky update checker
     "$HOME/user_scripts/update_dusky/update_checker/service/update_checker.service | disable"
-    "$HOME/user_scripts/update_dusky/update_checker/service/update_checker.timer | disable"
+    "$HOME/user_scripts/update_dusky/update_checker/service/update_checker.timer | enable"
 
 
     # Lock-key and firmware-controlled keyboard-backlight OSD
