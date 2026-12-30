@@ -53,7 +53,11 @@ while (( $# )); do
     shift
 done
 
-config_file="$HOME/.config/hypr/edit_here/source/appearance.lua"
+config_home="$HOME/.config"
+if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
+    config_home="$XDG_CONFIG_HOME"
+fi
+config_file="$config_home/hypr/edit_here/source/appearance.lua"
 [[ -f "$config_file" && -r "$config_file" && -w "$config_file" ]] || {
     printf 'Appearance config is missing or not writable: %s\n' "$config_file" >&2
     exit 1
@@ -62,7 +66,7 @@ command -v hyprctl >/dev/null || { printf 'hyprctl is required.\n' >&2; exit 1; 
 # Hold one lock through config edits, restore metadata and daemon reloads.
 exec {toggle_lock_fd}>"${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/dusky-blur-opacity-${UID}.lock"
 flock "$toggle_lock_fd"
-exec python - "$config_file" "$action" "$only" <<'PYTHON'
+exec python3 - "${BASH_SOURCE[0]}" "$config_file" "$action" "$only" <<'PYTHON'
 import json
 import math
 import os
@@ -74,12 +78,19 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path.home() / "user_scripts" / "dusky_tui"))
+script_path, config_path_arg, action_arg, only_arg = sys.argv[1:5]
+home = Path.home()
+xdg_config = os.environ.get("XDG_CONFIG_HOME", "")
+config_home = Path(xdg_config) if xdg_config.startswith("/") else home / ".config"
+hypr_root = (config_home / "hypr").resolve()
+base_config_path = hypr_root / "source/appearance.lua"
+
+script_tui = Path(script_path).resolve().parent.parent / "dusky_tui"
+sys.path.insert(0, str(script_tui if script_tui.is_dir() else home / "user_scripts" / "dusky_tui"))
 from python.engines.lua import HyprlandLuaEngine
 
-home = Path.home()
 cache_path = home / "dusky/settings/blur_opacity_toggle/restore.json"
-indicator_path = home / ".config/dusky/settings/opacity_blur"
+indicator_path = config_home / "dusky/settings/opacity_blur"
 groups = {
     "blur": ["decoration/blur/enabled"],
     "shadow": ["decoration/shadow/enabled"],
@@ -90,6 +101,13 @@ groups = {
                 "window_rule/single_window_style/opacity", "window_rule/maximized_window_style/opacity",
                 "window_rule/special_magic_style/opacity"],
 }
+OPTIONAL_EFFECTS = ("glow", "wobble", "motion-blur")
+OPTIONAL_OPACITY_KEYS = (
+    "decoration/fullscreen_opacity",
+    "window_rule/single_window_style/opacity",
+    "window_rule/maximized_window_style/opacity",
+    "window_rule/special_magic_style/opacity",
+)
 
 
 def stop(signum, _frame):
@@ -190,11 +208,11 @@ def ui_files():
     seen = set()
     candidates = []
     for directory, template in [("templates", True), ("generated", False)]:
-        parent = home / ".config/matugen" / directory
+        parent = config_home / "matugen" / directory
         suffix = "template" if template else "generated"
         candidates.extend([(parent / ("mako.ini" if template else "mako-colors.ini"), "mako-" + suffix),
                            (parent / "rofi-colors.rasi", "rofi-" + suffix)])
-    candidates.extend((path, "waybar") for path in (home / ".config/waybar").rglob("style.css"))
+    candidates.extend((path, "waybar") for path in (config_home / "waybar").rglob("style.css"))
     for path, kind in candidates:
         if not path.is_file():
             continue
@@ -272,17 +290,45 @@ def run_optional(command):
 
 
 def main():
-    action, only = sys.argv[2:4]
+    action, only = action_arg, only_arg
     master = not only
     selected = list(groups) if master else list(dict.fromkeys(only.split(",")))
     if any(name not in groups for name in selected):
         raise ValueError("--only accepts: " + ",".join(groups))
-    engine = HyprlandLuaEngine(sys.argv[1])
+    engine = HyprlandLuaEngine(config_path_arg)
+    engine.module_root = hypr_root
     state = engine.load_state()
+    if not engine.loaded_files:
+        raise RuntimeError(f"Failed to load appearance config: {config_path_arg}")
+    writable_keys = set(state)
+    skippable = {}
+    if master:
+        skippable.update({groups[name][0]: False for name in OPTIONAL_EFFECTS})
+    if master or "opacity" in selected:
+        skippable.update(dict.fromkeys(OPTIONAL_OPACITY_KEYS, 1.0))
     keys = [key for name in selected for key in groups[name]]
     missing = [key for key in keys if key not in state]
+    if missing and all(key in skippable for key in missing):
+        if base_config_path.is_file():
+            base_engine = HyprlandLuaEngine(str(base_config_path))
+            base_engine.module_root = hypr_root
+            base_state = base_engine.load_state()
+            if base_engine.loaded_files:
+                for key in missing:
+                    default = skippable[key]
+                    base_val = base_state.get(key, default)
+                    is_inactive = (not bool(base_val)) if isinstance(default, bool) else (not opacity_active([base_val]))
+                    if is_inactive:
+                        state[key] = default
+        else:
+            for key in missing:
+                state[key] = skippable[key]
+        missing = [key for key in keys if key not in state]
     if missing:
-        raise ValueError("Missing appearance settings: " + ", ".join(missing))
+        raise ValueError(
+            "Missing appearance settings: " + ", ".join(missing)
+            + "; update appearance.lua or run 005_hypr_custom_config_setup.py --force --appearance."
+        )
     validate_snapshot({"config": {key: state[key] for key in keys}, "ui": {}}, keys)
     cache = {"version": 1, "master": None, "opacity": None}
     if cache_path.exists():
@@ -317,7 +363,7 @@ def main():
             target = ("off" if active[name] else "on") if action == "toggle" else action
             if name != "opacity":
                 # Without a master snapshot, keep optional effects as configured.
-                if master and name in {"glow", "wobble", "motion-blur"}:
+                if master and name in OPTIONAL_EFFECTS:
                     desired[groups[name][0]] = state[groups[name][0]]
                 else:
                     desired[groups[name][0]] = target == "on"
@@ -345,16 +391,11 @@ def main():
         desired_ui[key] = ui_values(updated, kind)
         if updated != text:
             edits.append((path, updated.encode("utf-8", "surrogateescape")))
-    # Targeted choices made while the master is suspended become restore choices.
-    if not master and cache["master"] is not None:
-        cache["master"]["config"].update(desired)
-        if "opacity" in selected:
-            cache["master"]["ui"].update(desired_ui)
-    # Save original choices before mutation; retain them if any later step fails.
+    # Save newly captured snapshots before mutation; retain them if any later step fails.
     save_cache(cache)
     changes = []
     for uid, value in desired.items():
-        if state[uid] != value:
+        if uid in writable_keys and state[uid] != value:
             scope, key = uid.rsplit("/", 1)
             kind = "bool" if isinstance(value, bool) else "string" if isinstance(value, str) else "float"
             raw = ("true" if value else "false") if kind == "bool" else str(value)
@@ -369,7 +410,13 @@ def main():
     errors = subprocess.check_output(["hyprctl", "configerrors"], text=True).strip()
     if errors:
         raise RuntimeError("Hyprland configuration errors: " + errors)
-    state.update(desired)
+    writable_desired = {uid: value for uid, value in desired.items() if uid in writable_keys}
+    state.update(writable_desired)
+    # Targeted choices made while the master is suspended become restore choices only after commit.
+    if not master and cache["master"] is not None:
+        cache["master"]["config"].update(writable_desired)
+        if "opacity" in selected:
+            cache["master"]["ui"].update(desired_ui)
     restoring_master = master and cache["master"] is not None
     if master and action == "on":
         cache["master"] = None
