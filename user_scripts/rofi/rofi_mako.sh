@@ -10,26 +10,45 @@ HISTORY=$(makoctl history -j 2>/dev/null || echo "[]")
 BLACKLIST_FILE="${XDG_RUNTIME_DIR:-/tmp}/mako_rofi_blacklist"
 BLACKLIST_RAW=$(cat "$BLACKLIST_FILE" 2>/dev/null || echo "")
 
-IGNORED_APPS_TOML="${XDG_CONFIG_HOME:-$HOME/.config}/dusky/tray/ignored_apps.toml"
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || SCRIPT_DIR=""
+IGNORED_APPS_CANDIDATES=()
+if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
+    IGNORED_APPS_CANDIDATES+=("${XDG_CONFIG_HOME}/dusky/tray/ignored_apps.toml")
+elif [[ -n "${HOME:-}" ]]; then
+    IGNORED_APPS_CANDIDATES+=("${HOME}/.config/dusky/tray/ignored_apps.toml")
+fi
+if [[ -n "${HOME:-}" ]]; then
+    IGNORED_APPS_CANDIDATES+=("${HOME}/.local/share/dusky/dusky_tray/ignored_apps.toml")
+fi
+IGNORED_APPS_CANDIDATES+=("/usr/share/dusky_tray/ignored_apps.toml")
+if [[ -n "$SCRIPT_DIR" ]]; then
+    IGNORED_APPS_CANDIDATES+=("${SCRIPT_DIR}/../dusky/dusky_tray/ignored_apps.toml")
+fi
 
-IGNORED_JSON=$(python3 -c '
-import tomllib, json, sys, os
-from pathlib import Path
+IGNORED_APPS_TOML=""
+for candidate in "${IGNORED_APPS_CANDIDATES[@]}"; do
+    if [[ -f "$candidate" ]]; then
+        IGNORED_APPS_TOML="$candidate"
+        break
+    fi
+done
 
-p = Path(os.path.expanduser(sys.argv[1]))
-if p.is_file():
-    try:
-        with open(p, "rb") as f:
-            d = tomllib.load(f)
-            apps = d.get("ignored", {}).get("apps", [])
-            print(json.dumps(apps))
-            sys.exit(0)
-    except Exception:
-        pass
-print("[]")
-' "$IGNORED_APPS_TOML" 2>/dev/null)
+IGNORED_JSON="[]"
+if [[ -n "$IGNORED_APPS_TOML" && -r "$IGNORED_APPS_TOML" ]]; then
+    IGNORED_JSON=$(python3 -S -c '
+import json, sys, tomllib
 
-[[ -z "$IGNORED_JSON" ]] && IGNORED_JSON="[]"
+with open(sys.argv[1], "rb") as f:
+    data = tomllib.load(f)
+ignored = data.get("ignored")
+apps = ignored.get("apps") if isinstance(ignored, dict) else []
+if isinstance(apps, list):
+    print(json.dumps([a for a in apps if isinstance(a, str)]))
+else:
+    print("[]")
+' "$IGNORED_APPS_TOML" 2>/dev/null || echo "[]")
+    [[ -z "$IGNORED_JSON" ]] && IGNORED_JSON="[]"
+fi
 
 if systemctl --user is-enabled --quiet dusky_notif_time.service 2>/dev/null; then
     TIMES_FILE="${XDG_RUNTIME_DIR:-/tmp}/dusky_notif_times.json"
@@ -40,17 +59,31 @@ else
 fi
 
 # 1. Parse JSON: Tag sources, sanitize Pango, and format for Rofi
-MENU_PAYLOAD=$(jq -r -n \
+MENU_PAYLOAD=$(jq -j -n \
   --argjson active "$ACTIVE" \
   --argjson history "$HISTORY" \
   --argjson ignored "$IGNORED_JSON" \
   --argjson times "$TIMES_RAW" \
   --arg bl "$BLACKLIST_RAW" '
   
+  def extract_notifs:
+    (if type == "object" and (.data | type) == "array" then .data
+     elif type == "array" then .
+     else [] end)
+    | [ .[] | if type == "array" then .[] else . end | select(type == "object") ];
+
+  def app_name:
+    .app_name // .["app-name"];
+
+  def is_empty_menu_notice:
+    .summary == "󰎟 Notifications"
+    and .body == "No notifications in buffer."
+    and ((app_name // "") == "" or (app_name // "") == "notify-send");
+
   # SAFELY define all the apps and modules we want to ignore
   def is_ignored($list):
     . as $app |
-    if $app == null or $app == "" then false
+    if ($app | type) != "string" or $app == "" then false
     else
       ($list | any(
         . as $pat |
@@ -69,11 +102,12 @@ MENU_PAYLOAD=$(jq -r -n \
         . 
       end;
 
-  def clean_app: 
-      if .app_name == "notify-send" or .app_name == "mako" or .app_name == null then 
-        "" 
-      else 
-        "[\(.app_name | escape_pango)] " 
+  def clean_app:
+      (app_name) as $app |
+      if $app == "notify-send" or $app == "mako" or $app == null or $app == "" then
+        ""
+      else
+        "[\($app | escape_pango)] "
       end;
 
   def clean_time($t_dict):
@@ -91,28 +125,28 @@ MENU_PAYLOAD=$(jq -r -n \
   ($bl | split("\n") | map(select(. != ""))) as $blacklisted_ids
 
   # Tag objects with their origin buffer so we know if DBus URLs are still alive
-  | ($active | map(. + {__source: "active"})) as $a
-  | ($history | map(. + {__source: "history"})) as $h
+  | ($active | extract_notifs | map(. + {__source: "active"})) as $a
+  | ($history | extract_notifs | map(. + {__source: "history"})) as $h
 
   | ($a + $h) 
   | unique_by(.id) 
   | sort_by(.id) 
   | reverse 
   | .[] 
-  | select(.summary != null and .summary != "" and .summary != "󰎟 Notifications") 
+  | select(.summary != null and .summary != "" and (is_empty_menu_notice | not))
   
   # Apply the ignore filter securely
-  | select(.app_name | is_ignored($ignored) | not)
+  | select((app_name) | is_ignored($ignored) | not)
   
   # Filter out blacklisted IDs
   | select((.id | tostring) as $id_str | $blacklisted_ids | index($id_str) | not)
   
-  # Output Format: ID [TAB] APP [TAB] SOURCE [TAB] UI_STRING [RECORD_SEPARATOR]
-  | "\(.id)\t\(.desktop_entry // .app_name // "" | gsub("\t";" "))\t\(.__source)\t<b>\(clean_app)\(.summary | gsub("<[^>]+>"; "") | escape_pango)</b>\(clean_time($times))\(clean_body)\u001e"
+  # Output Format: ID [US] APP [US] SOURCE [US] UI_STRING [RS]
+  | "\(.id)\u001f\(.desktop_entry // .["desktop-entry"] // app_name // "" | gsub("[\u001e\u001f\t]";" "))\u001f\(.__source)\u001f\(("<b>\(clean_app)\(.summary | gsub("<[^>]+>"; "") | escape_pango)</b>\(clean_time($times))\(clean_body)") | gsub("[\u001e\u001f]"; " "))\u001e"
 ')
 
 if [[ -z "$MENU_PAYLOAD" ]]; then
-    notify-send -t 1500 "󰎟 Notifications" "No notifications in buffer."
+    notify-send -a "notify-send" -t 1500 "󰎟 Notifications" "No notifications in buffer."
     exit 0
 fi
 
@@ -122,7 +156,7 @@ APP_ARRAY=()
 SRC_ARRAY=()
 MENU_STRING=""
 
-while IFS=$'\t' read -r -d $'\x1e' id app source text; do
+while IFS=$'\x1f' read -r -d $'\x1e' id app source text; do
     [[ -z "$id" ]] && continue
     ID_ARRAY+=("$id")
     APP_ARRAY+=("$app")
