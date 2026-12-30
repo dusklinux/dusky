@@ -2,6 +2,15 @@
 # Execution constraints for ultimate reliability and safety
 set -euo pipefail
 
+_src="${BASH_SOURCE[0]}"
+if [[ -L "$_src" || "$_src" != /* ]]; then
+    _src=$(readlink -f -- "$_src")
+fi
+SCRIPT_DIR="${_src%/*}"
+
+# shellcheck source=user_scripts/waybar/mako_common.sh
+source "${SCRIPT_DIR}/mako_common.sh"
+
 # Parse arguments
 MODE="horizontal"
 for arg in "$@"; do
@@ -28,113 +37,49 @@ for arg in "$@"; do
             # The Mako package ships this Type=dbus unit; restart also starts it
             # when inactive and waits until the notification bus name is acquired.
             systemctl --user restart mako.service
+            mako_signal_waybar
             exit 0
             ;;
     esac
 done
 
 # Fetch buffers safely with DBus IPC timeout protection (prevents Waybar thread locks)
-# We default to '[]' to ensure jq always gets valid JSON even if DBus is temporarily locked
-ACTIVE=$(timeout 1 makoctl list -j 2>/dev/null || echo "[]")
+if ! ACTIVE=$(timeout 1 makoctl list -j 2>/dev/null); then
+    ACTIVE="[]"
+fi
 ACTIVE=${ACTIVE:-[]}
 
-HISTORY=$(timeout 1 makoctl history -j 2>/dev/null || echo "[]")
+if ! HISTORY=$(timeout 1 makoctl history -j 2>/dev/null); then
+    HISTORY="[]"
+fi
 HISTORY=${HISTORY:-[]}
 
 # Fetch mode and evaluate DND purely in-memory
 MAKO_MODE=$(timeout 1 makoctl mode 2>/dev/null || true)
 DND_STATE=""
-if [[ "$MAKO_MODE" =~ "do-not-disturb" ]]; then
+if [[ $'\n'"$MAKO_MODE"$'\n' == *$'\n'"do-not-disturb"$'\n'* ]]; then
     DND_STATE="true"
 fi
 
-# Define blacklist target and read securely
+# Define blacklist target and read safely
 BLACKLIST_FILE="${XDG_RUNTIME_DIR:-/tmp}/mako_rofi_blacklist"
 BLACKLIST_RAW=""
 if [[ -f "$BLACKLIST_FILE" && -r "$BLACKLIST_FILE" ]]; then
     { BLACKLIST_RAW=$(<"$BLACKLIST_FILE"); } 2>/dev/null || true
 fi
 
-# Read ignored apps from the shared tray/rofi configuration with packaged fallback
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || SCRIPT_DIR=""
-IGNORED_APPS_CANDIDATES=()
-if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
-    IGNORED_APPS_CANDIDATES+=("${XDG_CONFIG_HOME}/dusky/tray/ignored_apps.toml")
-elif [[ -n "${HOME:-}" ]]; then
-    IGNORED_APPS_CANDIDATES+=("${HOME}/.config/dusky/tray/ignored_apps.toml")
-fi
-if [[ -n "${HOME:-}" ]]; then
-    IGNORED_APPS_CANDIDATES+=("${HOME}/.local/share/dusky/dusky_tray/ignored_apps.toml")
-fi
-IGNORED_APPS_CANDIDATES+=("/usr/share/dusky_tray/ignored_apps.toml")
-if [[ -n "$SCRIPT_DIR" ]]; then
-    IGNORED_APPS_CANDIDATES+=("${SCRIPT_DIR}/../dusky/dusky_tray/ignored_apps.toml")
-fi
-
-IGNORED_APPS_TOML=""
-for candidate in "${IGNORED_APPS_CANDIDATES[@]}"; do
-    if [[ -f "$candidate" ]]; then
-        IGNORED_APPS_TOML="$candidate"
-        break
-    fi
-done
-
-IGNORED_JSON="[]"
-if [[ -n "$IGNORED_APPS_TOML" && -r "$IGNORED_APPS_TOML" ]]; then
-    IGNORED_JSON=$(python3 -S -c '
-import json, sys, tomllib
-
-with open(sys.argv[1], "rb") as f:
-    data = tomllib.load(f)
-ignored = data.get("ignored")
-apps = ignored.get("apps") if isinstance(ignored, dict) else []
-if isinstance(apps, list):
-    print(json.dumps([a for a in apps if isinstance(a, str)]))
-else:
-    print("[]")
-' "$IGNORED_APPS_TOML" 2>/dev/null || echo "[]")
-    IGNORED_JSON=${IGNORED_JSON:-[]}
-fi
+# Load ignored apps from shared tray/rofi TOML with runtime stat cache
+mako_load_ignored_json "${SCRIPT_DIR}/../dusky/dusky_tray/ignored_apps.toml"
 
 # Unified O(1) JSON Processing & Native Serialization via jq
 jq -c -n \
-    --argjson active "$ACTIVE" \
-    --argjson history "$HISTORY" \
-    --argjson ignored "$IGNORED_JSON" \
+    --arg active_raw "$ACTIVE" \
+    --arg history_raw "$HISTORY" \
+    --arg ignored_raw "$IGNORED_JSON" \
     --arg bl "$BLACKLIST_RAW" \
     --arg dnd "$DND_STATE" \
-    --arg mode "$MODE" '
-    
-    # Safely extract notification arrays (handles flat arrays, {"data": [...]}, and {"data": [[...]]})
-    def extract_notifs:
-        (if type == "object" and (.data | type) == "array" then .data
-         elif type == "array" then .
-         else [] end)
-        | [ .[] | if type == "array" then .[] else . end | select(type == "object") ];
-
-    def app_name:
-        .app_name // .["app-name"];
-
-    def is_empty_menu_notice:
-        .summary == "󰎟 Notifications"
-        and .body == "No notifications in buffer."
-        and ((app_name // "") == "" or (app_name // "") == "notify-send");
-
-    # Match exact app names and trailing-* prefix patterns from ignored_apps.toml
-    def is_ignored($list):
-        . as $app |
-        if ($app | type) != "string" or $app == "" then false
-        else
-            ($list | any(
-                . as $pat |
-                if ($pat | endswith("*")) then
-                    ($app | startswith($pat[0:-1]))
-                else
-                    ($app == $pat)
-                end
-            ))
-        end;
-        
+    --arg mode "$MODE" \
+    "${MAKO_JQ_COMMON}"'
     # Helper for vertical alignment centering
     def pad3:
         tostring |
@@ -146,19 +91,24 @@ jq -c -n \
 
     "󰂛" as $dnd_icon | "󰂚" as $norm_icon |
 
-    # 1. Construct O(1) lookup dictionary for blacklisted IDs
-    ($bl | split("\n") | map(select(length > 0)) | reduce .[] as $id ({}; .[$id] = true)) as $blacklist_dict
-    
-    # 2. Calculate true pending count in a single filtered pass using extracted flat arrays
-    | (($active | extract_notifs) + ($history | extract_notifs))
+    (try ($active_raw | fromjson) catch [] | to_notif_array) as $active
+    | (try ($history_raw | fromjson) catch [] | to_notif_array) as $history
+    | (try ($ignored_raw | fromjson) catch [] | if type == "array" then map(select(type == "string")) else [] end) as $ignored
+    | ($bl | to_blacklist_dict) as $blacklist_dict
+
+    # Calculate true pending count in a single filtered pass
+    | ($active + $history)
     | unique_by(.id)
-    | map(select(.summary != null and .summary != "" and (is_empty_menu_notice | not)))
-    
-    # Apply the ignore and blacklist filters securely in one pass
-    | map(select((app_name | is_ignored($ignored) | not) and ($blacklist_dict[.id | tostring] | not)))
+    | map(select(
+        (.summary | type) == "string"
+        and .summary != ""
+        and (is_empty_menu_notice | not)
+        and (.app_name | is_ignored($ignored) | not)
+        and ($blacklist_dict[.id | tostring] | not)
+    ))
     | length as $count
-    
-# 3. Native JSON structural generation based on parsed arguments
+
+    # Native JSON structural generation based on parsed arguments
     | if ($dnd != "") then
         {
             "text": (if $mode == "vertical" then (if $count == 0 then ($dnd_icon | pad3) else ($count | pad3) + "\n" + ($dnd_icon | pad3) end) else (if $count == 0 then $dnd_icon else "\($dnd_icon) \($count)" end) end),

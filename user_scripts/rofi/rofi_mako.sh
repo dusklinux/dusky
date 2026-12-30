@@ -1,154 +1,107 @@
 #!/usr/bin/env bash
 
-# Fetch active and history buffers
-ACTIVE=$(makoctl list -j 2>/dev/null || echo "[]")
-HISTORY=$(makoctl history -j 2>/dev/null || echo "[]")
+_src="${BASH_SOURCE[0]}"
+if [[ -L "$_src" || "$_src" != /* ]]; then
+    _src=$(readlink -f -- "$_src")
+fi
+SCRIPT_DIR="${_src%/*}"
 
-[[ -z "$ACTIVE" ]] && ACTIVE="[]"
-[[ -z "$HISTORY" ]] && HISTORY="[]"
+# shellcheck source=user_scripts/waybar/mako_common.sh
+source "${SCRIPT_DIR}/../waybar/mako_common.sh"
+
+# Fetch active and history buffers with DBus IPC timeout protection
+if ! ACTIVE=$(timeout 1 makoctl list -j 2>/dev/null); then
+    ACTIVE="[]"
+fi
+ACTIVE=${ACTIVE:-[]}
+
+if ! HISTORY=$(timeout 1 makoctl history -j 2>/dev/null); then
+    HISTORY="[]"
+fi
+HISTORY=${HISTORY:-[]}
 
 BLACKLIST_FILE="${XDG_RUNTIME_DIR:-/tmp}/mako_rofi_blacklist"
-BLACKLIST_RAW=$(cat "$BLACKLIST_FILE" 2>/dev/null || echo "")
-
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" 2>/dev/null && pwd) || SCRIPT_DIR=""
-IGNORED_APPS_CANDIDATES=()
-if [[ "${XDG_CONFIG_HOME:-}" == /* ]]; then
-    IGNORED_APPS_CANDIDATES+=("${XDG_CONFIG_HOME}/dusky/tray/ignored_apps.toml")
-elif [[ -n "${HOME:-}" ]]; then
-    IGNORED_APPS_CANDIDATES+=("${HOME}/.config/dusky/tray/ignored_apps.toml")
-fi
-if [[ -n "${HOME:-}" ]]; then
-    IGNORED_APPS_CANDIDATES+=("${HOME}/.local/share/dusky/dusky_tray/ignored_apps.toml")
-fi
-IGNORED_APPS_CANDIDATES+=("/usr/share/dusky_tray/ignored_apps.toml")
-if [[ -n "$SCRIPT_DIR" ]]; then
-    IGNORED_APPS_CANDIDATES+=("${SCRIPT_DIR}/../dusky/dusky_tray/ignored_apps.toml")
+BLACKLIST_RAW=""
+if [[ -f "$BLACKLIST_FILE" && -r "$BLACKLIST_FILE" ]]; then
+    { BLACKLIST_RAW=$(<"$BLACKLIST_FILE"); } 2>/dev/null || true
 fi
 
-IGNORED_APPS_TOML=""
-for candidate in "${IGNORED_APPS_CANDIDATES[@]}"; do
-    if [[ -f "$candidate" ]]; then
-        IGNORED_APPS_TOML="$candidate"
-        break
-    fi
-done
+# Load ignored apps from shared tray/rofi TOML with runtime stat cache
+mako_load_ignored_json "${SCRIPT_DIR}/../dusky/dusky_tray/ignored_apps.toml"
 
-IGNORED_JSON="[]"
-if [[ -n "$IGNORED_APPS_TOML" && -r "$IGNORED_APPS_TOML" ]]; then
-    IGNORED_JSON=$(python3 -S -c '
-import json, sys, tomllib
-
-with open(sys.argv[1], "rb") as f:
-    data = tomllib.load(f)
-ignored = data.get("ignored")
-apps = ignored.get("apps") if isinstance(ignored, dict) else []
-if isinstance(apps, list):
-    print(json.dumps([a for a in apps if isinstance(a, str)]))
-else:
-    print("[]")
-' "$IGNORED_APPS_TOML" 2>/dev/null || echo "[]")
-    [[ -z "$IGNORED_JSON" ]] && IGNORED_JSON="[]"
-fi
-
+TIMES_RAW="{}"
 if systemctl --user is-enabled --quiet dusky_notif_time.service 2>/dev/null; then
     TIMES_FILE="${XDG_RUNTIME_DIR:-/tmp}/dusky_notif_times.json"
-    TIMES_RAW=$(cat "$TIMES_FILE" 2>/dev/null || echo "{}")
-    [[ -z "$TIMES_RAW" ]] && TIMES_RAW="{}"
-else
-    TIMES_RAW="{}"
+    if [[ -f "$TIMES_FILE" && -r "$TIMES_FILE" ]]; then
+        { TIMES_RAW=$(<"$TIMES_FILE"); } 2>/dev/null || true
+    fi
+    TIMES_RAW=${TIMES_RAW:-"{}"}
 fi
 
 # 1. Parse JSON: Tag sources, sanitize Pango, and format for Rofi
 MENU_PAYLOAD=$(jq -j -n \
-  --argjson active "$ACTIVE" \
-  --argjson history "$HISTORY" \
-  --argjson ignored "$IGNORED_JSON" \
-  --argjson times "$TIMES_RAW" \
-  --arg bl "$BLACKLIST_RAW" '
-  
-  def extract_notifs:
-    (if type == "object" and (.data | type) == "array" then .data
-     elif type == "array" then .
-     else [] end)
-    | [ .[] | if type == "array" then .[] else . end | select(type == "object") ];
-
-  def app_name:
-    .app_name // .["app-name"];
-
-  def is_empty_menu_notice:
-    .summary == "󰎟 Notifications"
-    and .body == "No notifications in buffer."
-    and ((app_name // "") == "" or (app_name // "") == "notify-send");
-
-  # SAFELY define all the apps and modules we want to ignore
-  def is_ignored($list):
-    . as $app |
-    if ($app | type) != "string" or $app == "" then false
-    else
-      ($list | any(
-        . as $pat |
-        if ($pat | endswith("*")) then
-          ($app | startswith($pat[0:-1]))
+    --arg active_raw "$ACTIVE" \
+    --arg history_raw "$HISTORY" \
+    --arg ignored_raw "$IGNORED_JSON" \
+    --arg times_raw "$TIMES_RAW" \
+    --arg bl "$BLACKLIST_RAW" \
+    "${MAKO_JQ_COMMON}"'
+    def escape_pango:
+        if type == "string" then
+            gsub("&"; "&amp;")
+            | gsub("<"; "&lt;")
+            | gsub(">"; "&gt;")
+            | gsub("\""; "&quot;")
+            | gsub("'\''"; "&apos;")
         else
-          ($app == $pat)
-        end
-      ))
-    end;
+            ""
+        end;
 
-  def escape_pango: 
-      if type == "string" then 
-        gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;") | gsub("\""; "&quot;") | gsub("'\''"; "&apos;")
-      else 
-        . 
-      end;
+    def non_empty_str:
+        if type == "string" and . != "" then . else null end;
 
-  def clean_app:
-      (app_name) as $app |
-      if $app == "notify-send" or $app == "mako" or $app == null or $app == "" then
-        ""
-      else
-        "[\($app | escape_pango)] "
-      end;
+    def clean_app:
+        (.app_name | non_empty_str) as $app |
+        if $app == null or $app == "notify-send" or $app == "mako" then
+            ""
+        else
+            "[\($app | escape_pango)] "
+        end;
 
-  def clean_time($t_dict):
-      ($t_dict[.id | tostring]) as $t |
-      if $t == null or $t == "" then "" else " <span alpha=\"50%\" size=\"smaller\">• \($t)</span>" end;
+    def clean_time($t_dict):
+        ($t_dict[.id | tostring] | non_empty_str) as $t |
+        if $t == null then "" else " <span alpha=\"50%\" size=\"smaller\">• \($t | escape_pango)</span>" end;
 
-  def clean_body:
-      if .body == null or .body == "" then
-        "\n<span alpha=\"50%\" size=\"smaller\"><i>No additional details</i></span>"
-      else
-        "\n<span alpha=\"75%\" size=\"smaller\">\((.body) | gsub("<[^>]+>"; "") | escape_pango | gsub("\n"; " ") | sub("^\\s+"; ""))</span>"
-      end;
+    def clean_body:
+        (.body | non_empty_str) as $b |
+        if $b == null then
+            "\n<span alpha=\"50%\" size=\"smaller\"><i>No additional details</i></span>"
+        else
+            "\n<span alpha=\"75%\" size=\"smaller\">\($b | gsub("<[^>]+>"; "") | escape_pango | gsub("[\r\n]+"; " ") | sub("^\\s+"; ""))</span>"
+        end;
 
-  # Parse blacklist into an array
-  ($bl | split("\n") | map(select(. != ""))) as $blacklisted_ids
+    (try ($active_raw | fromjson) catch [] | to_notif_array | map(. + {__source: "active"})) as $a
+    | (try ($history_raw | fromjson) catch [] | to_notif_array | map(. + {__source: "history"})) as $h
+    | (try ($ignored_raw | fromjson) catch [] | if type == "array" then map(select(type == "string")) else [] end) as $ignored
+    | (try ($times_raw | fromjson) catch {} | if type == "object" then . else {} end) as $times
+    | ($bl | to_blacklist_dict) as $blacklist_dict
 
-  # Tag objects with their origin buffer so we know if DBus URLs are still alive
-  | ($active | extract_notifs | map(. + {__source: "active"})) as $a
-  | ($history | extract_notifs | map(. + {__source: "history"})) as $h
+    | ($a + $h)
+    | unique_by(.id)
+    | sort_by(.id)
+    | reverse
+    | .[]
+    | select(
+        (.summary | type) == "string"
+        and .summary != ""
+        and (is_empty_menu_notice | not)
+        and (.app_name | is_ignored($ignored) | not)
+        and ($blacklist_dict[.id | tostring] | not)
+    )
 
-  | ($a + $h) 
-  | unique_by(.id) 
-  | sort_by(.id) 
-  | reverse 
-  | .[] 
-  | select(.summary != null and .summary != "" and (is_empty_menu_notice | not))
-  
-  # Apply the ignore filter securely
-  | select((app_name) | is_ignored($ignored) | not)
-  
-  # Filter out blacklisted IDs
-  | select((.id | tostring) as $id_str | $blacklisted_ids | index($id_str) | not)
-  
-  # Output Format: ID [US] APP [US] SOURCE [US] UI_STRING [RS]
-  | "\(.id)\u001f\(.desktop_entry // .["desktop-entry"] // app_name // "" | gsub("[\u001e\u001f\t]";" "))\u001f\(.__source)\u001f\(("<b>\(clean_app)\(.summary | gsub("<[^>]+>"; "") | escape_pango)</b>\(clean_time($times))\(clean_body)") | gsub("[\u001e\u001f]"; " "))\u001e"
+    # Output Format: ID [US] APP [US] SOURCE [US] UI_STRING [RS]
+    | "\(.id)\u001f\(((.desktop_entry | non_empty_str) // (.app_name | non_empty_str) // "") | gsub("[\u001e\u001f\t\r\n]"; " "))\u001f\(.__source)\u001f\(("<b>\(clean_app)\(.summary | gsub("<[^>]+>"; "") | escape_pango | gsub("[\r\n]+"; " "))</b>\(clean_time($times))\(clean_body)") | gsub("[\u001e\u001f]"; " "))\u001e"
 ')
-
-if [[ -z "$MENU_PAYLOAD" ]]; then
-    notify-send -a "notify-send" -t 1500 "󰎟 Notifications" "No notifications in buffer."
-    exit 0
-fi
 
 # 2. Safely parse the payload into parallel arrays
 ID_ARRAY=()
@@ -156,13 +109,20 @@ APP_ARRAY=()
 SRC_ARRAY=()
 MENU_STRING=""
 
-while IFS=$'\x1f' read -r -d $'\x1e' id app source text; do
-    [[ -z "$id" ]] && continue
-    ID_ARRAY+=("$id")
-    APP_ARRAY+=("$app")
-    SRC_ARRAY+=("$source")
-    MENU_STRING+="${text}"$'\x1e'
-done <<< "$MENU_PAYLOAD"
+if [[ -n "$MENU_PAYLOAD" ]]; then
+    while IFS=$'\x1f' read -r -d $'\x1e' id app source text; do
+        [[ -z "$id" ]] && continue
+        ID_ARRAY+=("$id")
+        APP_ARRAY+=("$app")
+        SRC_ARRAY+=("$source")
+        MENU_STRING+="${text}"$'\x1e'
+    done <<< "$MENU_PAYLOAD"
+fi
+
+if (( ${#ID_ARRAY[@]} == 0 )); then
+    notify-send -a "notify-send" -t 1500 "󰎟 Notifications" "No notifications in buffer."
+    exit 0
+fi
 
 # 3. Execute Rofi
 SELECTED_INDEX=$(printf '%s' "$MENU_STRING" | rofi -dmenu -i -no-show-icons -no-custom -p "󰎟 Notifications" \
@@ -180,45 +140,42 @@ ROFI_EXIT=$?
 # 4. Handle Execution safely and asynchronously
 case $ROFI_EXIT in
     0)
-        # Verify SELECTED_INDEX is a valid positive integer
-        if [[ "$SELECTED_INDEX" =~ ^[0-9]+$ ]]; then
+        # Verify SELECTED_INDEX is a valid array index
+        if [[ "$SELECTED_INDEX" =~ ^[0-9]+$ ]] && (( SELECTED_INDEX < ${#ID_ARRAY[@]} )); then
             SELECTED_ID="${ID_ARRAY[$SELECTED_INDEX]}"
             SELECTED_APP="${APP_ARRAY[$SELECTED_INDEX]}"
             SELECTED_SRC="${SRC_ARRAY[$SELECTED_INDEX]}"
-            
+
             if [[ "$SELECTED_SRC" == "active" ]]; then
                 # 1. Trigger DBus action for live notifications (handles URLs flawlessly)
                 makoctl invoke -n "$SELECTED_ID" default 2>/dev/null
+                # 2. Dismiss active notification without pushing it into Mako history
+                makoctl dismiss --no-history -n "$SELECTED_ID" 2>/dev/null
             else
-                # 2. Fallback for expired history items (Brings app to front safely)
+                # Fallback for expired history items (brings app to front safely)
                 if [[ -n "$SELECTED_APP" && "$SELECTED_APP" != "notify-send" && "$SELECTED_APP" != "mako" ]]; then
                     # Grouped and backgrounded cleanly to prevent Rofi/Hyprland hanging
                     { gtk-launch "$SELECTED_APP" || hyprctl dispatch exec "$SELECTED_APP"; } >/dev/null 2>&1 &
                 fi
             fi
-            
-            # 3. Dismiss from screen and Blacklist from UI
-            makoctl dismiss -n "$SELECTED_ID" 2>/dev/null
-            echo "$SELECTED_ID" >> "$BLACKLIST_FILE"
+
+            # 3. Blacklist from UI (also covers active items that expired mid-click) and refresh Waybar
+            printf '%s\n' "$SELECTED_ID" >> "$BLACKLIST_FILE"
+            mako_signal_waybar
         fi
         ;;
     11)
-        # Alt+Y Wipe
-        rm -f "$BLACKLIST_FILE"
-        
-        if systemctl --user is-active --quiet mako.service; then
-            systemctl --user restart mako.service
-        else
-            pkill -x mako && dusky-run -- mako &
-        fi
+        # Alt+Y Wipe: delegate to waybar/mako.sh --clear (handles service restart & Waybar signal)
+        bash "${SCRIPT_DIR}/../waybar/mako.sh" --clear
         ;;
     12)
         # Alt+T Toggle Do Not Disturb
-        if makoctl mode | grep -qw "do-not-disturb"; then
-            makoctl mode -r do-not-disturb
+        if timeout 1 makoctl mode 2>/dev/null | grep -qxF "do-not-disturb"; then
+            makoctl mode -r do-not-disturb 2>/dev/null
             notify-send -a "mako" -u normal "󰂚  Do Not Disturb" "Disabled"
         else
-            makoctl mode -a do-not-disturb
+            makoctl mode -a do-not-disturb 2>/dev/null
         fi
+        mako_signal_waybar
         ;;
 esac
