@@ -47,15 +47,21 @@ hl.window_rule({
 
 --- Browsers: Opaque Web Apps (Streaming & Design) ---
 -- Forces 100% full opacity & disables blur for video streaming, media players & design web apps
-hl.window_rule({
-    name = "opaque-browser-webapps",
-    match = {
-        class = "^(firefox.*|org\\.mozilla\\.firefox|chromium.*|Chromium.*|zen.*|Zen.*|google-chrome.*|Google-chrome.*|brave.*|Brave.*|helium.*|Helium.*|librewolf.*|LibreWolf.*|org\\.mozilla\\.librewolf|microsoft-edge.*|msedge.*|vivaldi.*|qutebrowser.*|org\\.qutebrowser\\.qutebrowser)$",
-        title = ".*(YouTube|Figma|Pixabay|Netflix|Twitch|Rumble|Apple TV|Hulu|HBO|Max|Disney|Prime Video|Spotify|SoundCloud|Canva|Photopea|Unsplash|Pexels|Jellyfin|Plex|Stremio|Kick).*"
-    },
-    opacity = "1.0 override 1.0 override",
-    opaque = true
-})
+do
+    local webapp_end = [[(?:(?:\(\d+\+?\)\s+|▶\s+)?|.+\s+[—–·•|-]\s+)(?:YouTube(?:\s+(?:Music|TV|Studio|Kids))?|Figma|Pixabay|Netflix|Twitch|Rumble|Apple TV\+?|Hulu|HBO(?:\s+Max)?|Max|Disney\+(?:\s+Hotstar)?|(?:Amazon\s+)?Prime Video|Spotify|SoundCloud|Canva|Photopea|Unsplash|Pexels|Jellyfin(?:\s+Web)?|Plex(?:\s+Web)?|Stremio(?:\s+Web)?|Kick)|.+\s+(?:on|with)\s+SoundCloud|.+\s+on\s+Unsplash|.+:\s+(?:Amazon\s+)?Prime Video]]
+    local webapp_prefix = [[Spotify\s+[–—-]\s+Web Player(?::\s+Music for everyone)?|Photopea\s+\|\s+Online Photo Editor|Figma:\s+The Collaborative Interface Design Tool\.?|Canva:\s+Visual Suite for Everyone|Netflix(?:\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)?\s+[–—-]\s+Watch (?:TV )?Shows Online,\s+Watch Movies Online|SoundCloud\s+[–—-]\s+Hear the world['’]s sounds|Stremio(?:\s+Web)?\s+[–—-]\s+Freedom to Stream|Kick\s+[–—|-]\s+Live Streaming(?:\s+Platform)?|Prime Video:\s+(?:[^—–|\s-]|-[^—–|\s])[^—–|\s]*(?:\s+(?:[^—–|\s-]|-[^—–|\s])[^—–|\s]*)*]]
+    local browser_suffix = [[(?:\s+-\s+(?:Audio playing|Audio muted|High memory usage(?:\s+-\s+[\d.,]+\s*[KMGT]?i?B)?|Memory usage(?::|\s+-)\s+[\d.,]+\s*[KMGT]?i?B))*(?:\s+[—–-]\s+(?:Mozilla Firefox|Firefox(?:\s+(?:Developer Edition|Nightly|Beta|ESR))?|Zen(?:\s+(?:Browser|Twilight))?|LibreWolf|Google Chrome|Chromium|Brave|Helium|Microsoft\s+Edge|Vivaldi|qutebrowser|Private Browsing|Incognito|InPrivate)(?:\s+(?:[—–-]\s+(?:Private Browsing|Incognito|InPrivate|Guest|Private|Profile\s+\d+)|\((?:Private Browsing|Incognito|InPrivate|Guest)\)|Private Browsing|Incognito|InPrivate))?)?]]
+
+    hl.window_rule({
+        name = "opaque-browser-webapps",
+        match = {
+            class = "^(firefox.*|org\\.mozilla\\.firefox|chromium.*|Chromium.*|zen.*|Zen.*|google-chrome.*|Google-chrome.*|brave.*|Brave.*|helium.*|Helium.*|librewolf.*|LibreWolf.*|org\\.mozilla\\.librewolf|microsoft-edge.*|msedge.*|vivaldi.*|qutebrowser.*|org\\.qutebrowser\\.qutebrowser)$",
+            title = "^(?:" .. webapp_end .. "|" .. webapp_prefix .. ")" .. browser_suffix .. "$"
+        },
+        opacity = "1.0 override 1.0 override",
+        opaque = true
+    })
+end
 
 --- Opaque Rules for Specific Apps (Commented Out) ---
 -- These are kept as-is from your backup. Uncomment to force global opacity for
