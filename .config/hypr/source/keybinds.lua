@@ -89,7 +89,7 @@ hl.bind(
 
 hl.bind(
     "SUPER + CTRL + SPACE",
-    hl.dsp.exec_cmd("pkill rofi; " .. dusky_scripts .. "rofi/emoji.sh"),
+    hl.dsp.exec_cmd("pkill rofi; " .. dusky_scripts .. "rofi/emoji.py"),
     { description = "Search Emojis" }
 )
 

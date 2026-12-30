@@ -823,7 +823,7 @@ show_tools_menu() {
                 run_term_hold "dusky_phonon_tui" python3 "$SCRIPTS_DIR/tts_stt/dusky_phonon/tui_phonon.py"
                 ;;
             '  Emoji Picker')
-                run_app "$SCRIPTS_DIR/rofi/emoji.sh"
+                run_app "$SCRIPTS_DIR/rofi/emoji.py"
                 ;;
             '  Screenshot')
                 run_app "$SCRIPTS_DIR/rofi/dusky_rofi_screenshot.sh"
