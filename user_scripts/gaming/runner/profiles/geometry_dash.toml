@@ -33,7 +33,7 @@ sync_mode = "auto"
 dxvk = true
 
 [graphics]
-gpu = "auto"
+gpu = "integrated"
 
 [graphics.gamescope]
 enabled = false

@@ -36,7 +36,7 @@ dxvk = true
 vkd3d = true
 
 [graphics]
-gpu = "discrete"
+gpu = "integrated"
 
 [graphics.gamescope]
 enabled = false
