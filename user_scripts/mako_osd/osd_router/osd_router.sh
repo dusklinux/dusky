@@ -274,7 +274,7 @@ media_remember() {
 media() {
     local action=$1 listing clients ordered name owner remembered='' ipc previous='' snapshot=''
     local status track metadata can_control can_play can_pause can_next can_prev
-    local destination='' player='' best=99 rank command expected='' old_track old_metadata deadline now
+    local destination='' player='' best=99 rank command expected='' old_status old_track old_metadata deadline now
     local player_file=$RUNTIME_DIR/osd_media_player.txt
     local context_file=$RUNTIME_DIR/osd_media_context.json
     local -a playing=()
@@ -356,7 +356,7 @@ media() {
         Next) [[ $can_next == true ]] || { media_error "No Next Track: $player"; return 1; } ;;
         Previous) [[ $can_prev == true ]] || { media_error "No Previous Track: $player"; return 1; } ;;
     esac
-    old_track=$track old_metadata=$metadata
+    old_status=$status old_track=$track old_metadata=$metadata
     snapshot=''
     if [[ $destination == mpv:* ]]; then
         snapshot=$(python3 "$MEDIA_IPC" control "$destination" "$command") || { media_error "Media Command Failed: $player"; return 1; }
@@ -372,7 +372,8 @@ media() {
         if [[ -n $expected ]]; then
             [[ $status != "$expected" ]] || break
         elif [[ $track != "$old_track" || $metadata != "$old_metadata" || $status == Stopped ]]; then
-            break
+            # Some players report Paused while they load the next track.
+            [[ $old_status == Playing && $status == Paused ]] || break
         fi
         now=${EPOCHREALTIME/./}
         if (( now >= deadline )); then

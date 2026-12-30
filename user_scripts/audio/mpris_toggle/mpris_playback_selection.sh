@@ -421,7 +421,7 @@ _control_source() {
 }
 
 _perform_action() {
-    local action=$1 i=$2 backend=${backends[$2]} lock_fd=${3:-} expected='' old_track old_title old_artist deadline now
+    local action=$1 i=$2 backend=${backends[$2]} lock_fd=${3:-} expected='' old_status old_track old_title old_artist deadline now
     # Coordinate with the global OSD key and other selector invocations.
     if [[ -z $lock_fd ]]; then
         exec {lock_fd}> "$RUNTIME_DIR/osd_media.lock"
@@ -440,7 +440,7 @@ _perform_action() {
         if [[ $status == Playing ]]; then expected=Paused; else expected=Playing; fi
     elif [[ $action == stop ]]; then expected=Stopped
     fi
-    old_track=$track_id old_title=$title old_artist=$artist
+    old_status=$status old_track=$track_id old_title=$title old_artist=$artist
     if ! _control_source "$action" "$backend"; then
         _report 'Playback Control Failed' "${apps[i]}: $action failed or is unsupported."
         exec {lock_fd}>&-
@@ -458,7 +458,8 @@ _perform_action() {
         if [[ -n $expected ]]; then
             [[ $status != "$expected" ]] || break
         elif [[ $track_id != "$old_track" || $title != "$old_title" || $artist != "$old_artist" || $status == Stopped ]]; then
-            break
+            # Some players report Paused while they load the next track.
+            [[ $old_status == Playing && $status == Paused ]] || break
         fi
         now=${EPOCHREALTIME/./}
         if (( now >= deadline )); then
