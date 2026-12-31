@@ -4182,7 +4182,7 @@ VERIFY_HINTS: Final[dict[str, str]] = {
     "X86_64_VERSION": "depends on GENERIC_CPU and a compiler that knows x86-64-v levels",
     "ZRAM_MULTI_COMP": "requires ZRAM=y|m",
     "RCU_LAZY": "requires RCU_NOCB_CPU (RCU_EXPERT)",
-    "PREEMPT_DYNAMIC": "requires HAVE_PREEMPT_DYNAMIC and !PREEMPT_RT",
+    "PREEMPT_DYNAMIC": "requires architecture lazy/dynamic preemption support and !PREEMPT_RT (HAVE_PREEMPT_DYNAMIC removed in Linux 7.4)",
     "MPTCP_IPV6": "requires IPV6=y",
     "TRIM_UNUSED_KSYMS": "requires !COMPILE_TEST and MODULES",
     "INIT_STACK_ALL_ZERO": "requires a compiler supporting -ftrivial-auto-var-init=zero",
@@ -4377,19 +4377,23 @@ def build_env(p: KernelProfile, d: Derived, facts: HostFacts, epoch: float) -> d
         env["CC"] = "gcc"
         env["HOSTCC"] = "gcc"
         env["LD"] = "ld.bfd"
+    compiler = "clang" if d.toolchain == "llvm" else "gcc"
     if p.g("compiler", "ccache") and have("ccache"):
         CCACHE_DIR.mkdir(parents=True, exist_ok=True)
-        env["CC"] = "ccache clang" if d.toolchain == "llvm" else "ccache gcc"
+        env["CC"] = f"ccache {compiler}"
         env["CCACHE_BASEDIR"] = str(SRC_DIR)
         env["CCACHE_DIR"] = str(CCACHE_DIR)
+        env.setdefault("CCACHE_NOHASHDIR", "true")
+        env.setdefault("CCACHE_SLOPPINESS", "file_macro,locale,time_macros")
     kcflags = list(d.kcflags)
     if p.g("compiler", "optimize") == "o3":
         kcflags.append("-O3")
     # Preserve x86 kernel no-FPU contract when explicit -march enables vector features.
     if kcflags:
         kcflags += ["-mno-sse", "-mno-sse2", "-mno-mmx", "-mno-avx", "-mno-avx2"]
+        if p.g("compiler", "optimize") == "o3" and compiler_has_flag(compiler, "-fno-tree-vectorize"):
+            kcflags.append("-fno-tree-vectorize")
         # Match upstream X86_NATIVE_CPU: general kernel code cannot use APX EGPR yet.
-        compiler = "clang" if d.toolchain == "llvm" else "gcc"
         if compiler_has_flag(compiler, "-mno-apx-features=egpr"):
             kcflags.append("-mno-apx-features=egpr")
     if kcflags:
