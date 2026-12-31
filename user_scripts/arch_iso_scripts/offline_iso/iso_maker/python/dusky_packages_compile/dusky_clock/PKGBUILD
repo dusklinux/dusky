@@ -1,10 +1,10 @@
 pkgname=dusky_clock
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Dusky Clock native Rust clocks, alarms, stopwatch, and timers for Hyprland'
 arch=('x86_64')
 license=('custom')
-depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd')
+depends=('glibc' 'libgcc' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd')
 makedepends=('cargo' 'python')
 options=('!debug')
 

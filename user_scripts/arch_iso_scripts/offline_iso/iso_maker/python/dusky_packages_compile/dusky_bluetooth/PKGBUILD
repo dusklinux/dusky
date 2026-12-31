@@ -1,10 +1,10 @@
 pkgname=dusky_bluetooth
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Dusky Bluetooth native Rust Bluetooth manager for Hyprland'
 arch=('x86_64')
 license=('custom')
-depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd' 'bluez')
+depends=('glibc' 'libgcc' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd' 'bluez')
 optdepends=(
   'pipewire: Bluetooth audio profile discovery via pw-dump'
   'wireplumber: Bluetooth audio profile switching via wpctl'

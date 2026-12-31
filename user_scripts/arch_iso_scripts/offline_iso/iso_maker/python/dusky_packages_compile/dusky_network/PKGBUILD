@@ -1,10 +1,10 @@
 pkgname=dusky_network
 pkgver=1.0.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Dusky shared network meter for Waybar and Dusky Glance'
 arch=('x86_64')
 license=('custom')
-depends=('glibc' 'gcc-libs')
+depends=('glibc' 'libgcc')
 makedepends=('cargo' 'python')
 options=('!debug' '!strip')
 source=()

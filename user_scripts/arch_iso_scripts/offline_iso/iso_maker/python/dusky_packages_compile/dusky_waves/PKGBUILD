@@ -1,10 +1,10 @@
 pkgname=dusky_waves
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Dusky Waves native Rust Wayland/Hyprland wlr-layer-shell audio visualizer'
 arch=('x86_64')
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'wayland' 'libglvnd' 'mesa' 'vulkan-icd-loader' 'cava')
+depends=('glibc' 'libgcc' 'wayland' 'libglvnd' 'mesa' 'vulkan-icd-loader' 'cava')
 makedepends=('cargo' 'python' 'pkgconf')
 options=('!debug')
 

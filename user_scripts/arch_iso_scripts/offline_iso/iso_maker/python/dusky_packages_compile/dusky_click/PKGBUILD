@@ -1,10 +1,10 @@
 pkgname=dusky_click
 pkgver=1.0.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Dusky Click native Rust procedural keyboard sound synthesizer for Hyprland'
 arch=('x86_64')
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'pipewire' 'systemd-libs')
+depends=('glibc' 'libgcc' 'pipewire' 'systemd-libs')
 makedepends=('cargo' 'python' 'pkgconf')
 options=('!debug')
 

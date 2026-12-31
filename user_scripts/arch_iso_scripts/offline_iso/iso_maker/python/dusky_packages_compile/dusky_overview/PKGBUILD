@@ -1,10 +1,10 @@
 pkgname=dusky_overview
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Dusky Overview workspace switcher for Hyprland'
 arch=('x86_64')
 license=('MIT')
-depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd')
+depends=('glibc' 'libgcc' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd')
 makedepends=('cargo' 'python')
 options=('!debug')
 build() {

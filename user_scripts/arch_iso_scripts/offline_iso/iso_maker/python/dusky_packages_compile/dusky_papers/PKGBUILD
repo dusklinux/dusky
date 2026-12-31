@@ -1,10 +1,10 @@
 pkgname=dusky_papers
 pkgver=1.1.0
-pkgrel=2
+pkgrel=3
 pkgdesc='Dusky Papers wallpaper browser for Hyprland'
 arch=('x86_64')
 license=('custom')
-depends=('glibc' 'gcc-libs' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd')
+depends=('glibc' 'libgcc' 'wayland' 'libxkbcommon' 'vulkan-icd-loader' 'mesa' 'libglvnd')
 makedepends=('cargo' 'python')
 build() {
   cp -aL -- "$DUSKY_PACKAGE_SOURCE" "$srcdir/project"
