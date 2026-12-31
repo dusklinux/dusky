@@ -3676,6 +3676,16 @@ def _ops_memory(mx: Matrix, p: KernelProfile, d: Derived) -> None:
                 "DEBUG_ATOMIC_SLEEP", "DEBUG_PREEMPT", "DEBUG_KMEMLEAK", "DEBUG_OBJECTS", "DEBUG_STACK_USAGE", "LATENCYTOP", "DEBUG_MISC", "PRINTK_INDEX",
                 "SLUB_DEBUG_ON", "HWPOISON_INJECT", "FAULT_INJECTION", "DEBUG_PER_CPU_MAPS", "DEBUG_TIMEKEEPING", "DEBUG_SG", "DEBUG_PLIST"):
         mx.n(sym)
+    if lean:
+        for sym in (
+            "ACPI_DEBUG", "BT_DEBUGFS", "CFG80211_DEBUGFS", "CMA_DEBUGFS", "DEBUG_BOOT_PARAMS",
+            "DEBUG_MEMORY_INIT", "DEBUG_RODATA_TEST", "DEBUG_SHIRQ", "DM_DEBUG", "DVB_TEST_DRIVERS",
+            "IWLWIFI_DEBUG", "IWLWIFI_DEBUGFS", "MAC80211_DEBUGFS", "MEDIA_TEST_SUPPORT",
+            "MODULE_DEBUGFS", "NETFS_DEBUG", "NTFS_DEBUG", "PCIE_DW_DEBUGFS", "PNP_DEBUG_MESSAGES",
+            "PRINTK_CALLER", "RUNTIME_TESTING_MENU", "SHRINKER_DEBUG", "SND_DEBUG",
+            "V4L_TEST_DRIVERS", "VFIO_DEBUGFS", "VIRTIO_DEBUG", "X86_DECODER_SELFTEST",
+        ):
+            mx.n(sym, optional=True, why="lean: disable unused debug/selftest bloat")
     kfence = not extreme and not lean and not tiny
     mx.flag("KFENCE", kfence, why="pool is only reserved when kfence.sample_interval > 0")
     if kfence:

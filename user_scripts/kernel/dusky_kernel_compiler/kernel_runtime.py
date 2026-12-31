@@ -36,6 +36,8 @@ def tuning_values(s: dict) -> dict[str, object]:
         "proc/sys/net/ipv4/tcp_fastopen": 3 if s["network"]["tcp_fastopen"] else 0,
         "proc/sys/kernel/split_lock_mitigate": int(s["gaming"]["split_lock_mitigate"]),
     }
+    if m["swap_backend"] == "zram":
+        values["proc/sys/vm/page-cluster"] = 0
     if m["dirty_bytes_mb"]:
         values["proc/sys/vm/dirty_bytes"] = m["dirty_bytes_mb"] << 20
         values["proc/sys/vm/dirty_background_bytes"] = (m["dirty_bytes_mb"] << 20) // 4
