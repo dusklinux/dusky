@@ -167,6 +167,7 @@ CATEGORIES: MappingProxyType[str, Category] = MappingProxyType({
             App("ghostty", "com.mitchellh.ghostty.desktop", "Ghostty", False),
             App("konsole", "org.kde.konsole.desktop", "Konsole", False),
             App("gnome-terminal", "org.gnome.Terminal.desktop", "GNOME Terminal", False),
+            App("witty", "com.witty_terminal.witty.desktop", "Witty", False),
         ),
     ),
 })
@@ -567,7 +568,7 @@ def launch_expression(kind: str, app: App, terminal: str, *, strict: bool = True
             suffix = f'" --class " .. {variable} .. " -e "' if editor else '" -e "'
         case "wezterm":
             suffix = f'" start --class " .. {variable} .. " -- "' if editor else '" start -- "'
-        case "ghostty" | "konsole":
+        case "ghostty" | "konsole" | "witty":
             suffix = '" -e "'
         case "gnome-terminal":
             suffix = '" -- "'
