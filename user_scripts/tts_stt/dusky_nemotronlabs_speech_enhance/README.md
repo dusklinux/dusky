@@ -107,8 +107,10 @@ usernames or device IDs):
 * Runtime sockets, locks & ephemeral ICDs (`0700`):
   `$XDG_RUNTIME_DIR/dusky_enhance/` (`control.sock`, `launch.lock`,
   `instance.lock`, `vk_icd/`).
-* State, logs, job receipts & default `--record` outputs:
-  `~/.local/state/dusky_enhance/`.
+* State, logs, PCM spools, job receipts & default `--record` outputs:
+  `/mnt/zram1/dusky_enhance/` when `/mnt/zram1` is mounted and writable
+  (avoids SSD write amplification), falling back to
+  `$XDG_STATE_HOME/dusky_enhance/` (`~/.local/state/dusky_enhance/`).
 
 ## Use
 

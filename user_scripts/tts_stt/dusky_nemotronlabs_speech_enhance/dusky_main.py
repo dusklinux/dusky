@@ -27,6 +27,7 @@ from typing import Any
 
 from dusky_hardware import (
     cleanup_vk_driver_dir,
+    default_state_dir,
     gpu_runtime_status,
     normalize_gpu_device_pref,
 )
@@ -110,7 +111,7 @@ DEFAULT_CONFIG: frozendict[str, Any] = frozendict({
     "warmup": False,
     "idle_timeout_seconds": 30,
     "job_timeout_seconds": 180,
-    "state_dir": "~/.local/state/dusky_enhance",
+    "state_dir": str(default_state_dir()),
     "notifications": True,
     "capture_target": "",
     "auto_play": False,

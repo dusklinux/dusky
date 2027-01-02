@@ -106,6 +106,7 @@ def _ensure_python_315() -> None:
 _ensure_python_315()
 
 from dusky_hardware import (  # noqa: E402
+    default_state_dir,
     detect_gpus,
     has_vulkan_gpu,
     normalize_gpu_device_pref,
@@ -144,9 +145,7 @@ APP_DIR = Path(
     os.environ.get("DUSKY_ENHANCE_APP_DIR", Path.home() / "contained_apps/uv/dusky_enhance")
 ).expanduser()
 BIN_DIR = Path.home() / ".local/bin"
-DEFAULT_STATE_DIR = (
-    Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")).expanduser() / "dusky_enhance"
-)
+DEFAULT_STATE_DIR = default_state_dir()
 CACHE_DIR = (
     Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")).expanduser() / "dusky_enhance"
 )

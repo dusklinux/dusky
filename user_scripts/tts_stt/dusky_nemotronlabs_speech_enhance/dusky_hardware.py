@@ -79,6 +79,16 @@ def _pci_sort_key(pci_id: str) -> tuple[int, int, int, int, str]:
     )
 
 
+def default_state_dir() -> Path:
+    """Prefer mounted writable /mnt/zram1/dusky_enhance to avoid SSD write amplification."""
+    zram_root = Path("/mnt/zram1")
+    if zram_root.is_dir() and os.path.ismount(zram_root) and os.access(zram_root, os.W_OK | os.X_OK):
+        return zram_root / "dusky_enhance"
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg_state).expanduser() if xdg_state else Path.home() / ".local/state"
+    return base / "dusky_enhance"
+
+
 def normalize_pci_bdf(raw: str) -> str:
     text = raw.strip().casefold()
     if PCI_BDF_RE.match(text):

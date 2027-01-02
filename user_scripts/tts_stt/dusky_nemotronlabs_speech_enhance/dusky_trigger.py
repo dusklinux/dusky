@@ -26,6 +26,7 @@ lazy import urllib.parse
 lazy from datetime import datetime
 
 lazy from dusky_hardware import (
+    default_state_dir,
     detect_gpus,
     gpu_runtime_status,
     normalize_gpu_device_pref,
@@ -77,8 +78,8 @@ def read_config() -> JsonObject:
 
 
 def state_dir() -> Path:
-    raw = str(read_config().get("state_dir", "~/.local/state/dusky_enhance"))
-    return Path(raw).expanduser()
+    raw = str(read_config().get("state_dir") or "").strip()
+    return Path(raw).expanduser() if raw else default_state_dir()
 
 
 def runtime_dir() -> Path:

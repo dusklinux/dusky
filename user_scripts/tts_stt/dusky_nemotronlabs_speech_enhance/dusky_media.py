@@ -21,6 +21,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypedDict
 
+from dusky_hardware import default_state_dir
 from dusky_worker import (
     PCM_BYTES_PER_SAMPLE,
     EnhanceOptions,
@@ -957,7 +958,8 @@ def enhance_media_item(
     chunk_s = float(eff.get("chunk_size_in_seconds", 5.0))
     hop_p = float(eff.get("hop_length_portion", 0.5))
     model_variant = str(eff.get("model_variant", "re-use") or "re-use").strip()
-    state_dir = Path(str(eff.get("state_dir", "~/.local/state/dusky_enhance"))).expanduser()
+    raw_state_dir = str(eff.get("state_dir") or "").strip()
+    state_dir = Path(raw_state_dir).expanduser() if raw_state_dir else default_state_dir()
     state_dir.mkdir(parents=True, exist_ok=True, parent_mode=0o755)
 
     media = probe_media(in_path)
